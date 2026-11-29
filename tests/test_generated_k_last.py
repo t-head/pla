@@ -437,6 +437,22 @@ int main() {
 }
 ''')
 
+    def test_long_kda_mtp_streaming_workspace(self):
+        self.compile_and_run(r'''
+#include "src/decode/k-last/k_last_shared_layout.h"
+#include <cassert>
+#include <initializer_list>
+int main() {
+    for (int steps : {252, 253, 4097}) {
+        const pla::KLastSharedLayout cached(2, 128, 4, 32, 1, true, true, steps);
+        const pla::KLastSharedLayout streamed(2, 128, 4, 32, 1, true, true, 0);
+        assert(cached.total_bytes > 256 * 1024);
+        assert(streamed.total_bytes < 8 * 1024);
+        assert(streamed.total_bytes == streamed.v_mtp);
+    }
+}
+''')
+
 
 if __name__ == "__main__":
     unittest.main()

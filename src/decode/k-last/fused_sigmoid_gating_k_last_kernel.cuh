@@ -128,7 +128,7 @@ __device__ __forceinline__ void k_last_prefetch_state4(
     }
 }
 
-template <typename alog_t, typename scalar_t, int WARP_NUM, int BV, int HV_PER_CTA, int STAGE_NUM, bool IS_KDA, bool USE_LOWER_BOUND, bool MTP_VERIFY, bool use_initial_state=true, typename state_t=float>
+template <typename alog_t, typename scalar_t, int WARP_NUM, int BV, int HV_PER_CTA, int STAGE_NUM, bool IS_KDA, bool USE_LOWER_BOUND, bool MTP_VERIFY, bool use_initial_state=true, typename state_t=float, bool STREAM_MTP=false>
 __global__ void fused_sigmoid_gating_delta_kernel(
     const alog_t* __restrict__ A_log,
     const scalar_t* __restrict__ a,
@@ -256,7 +256,7 @@ __global__ void fused_sigmoid_gating_delta_kernel(
 
     extern __shared__ __align__(16) unsigned char smem_bytes[];
     const pla::KLastSharedLayout layout(
-        STAGE_NUM, K, WARP_NUM, BV, HV_PER_CTA, IS_KDA, MTP_VERIFY, T_max, sizeof(scalar_t));
+        STAGE_NUM, K, WARP_NUM, BV, HV_PER_CTA, IS_KDA, MTP_VERIFY, STREAM_MTP ? 0 : T_max, sizeof(scalar_t));
     state_t* smem_h_flat = reinterpret_cast<state_t*>(smem_bytes + layout.h);
     float* smem_q = reinterpret_cast<float*>(smem_bytes + layout.q);
     float* smem_k = reinterpret_cast<float*>(smem_bytes + layout.k);
@@ -642,6 +642,7 @@ __global__ void fused_sigmoid_gating_delta_kernel(
     // Q/K loaded once per timestep, V prefetched into smem, states in registers
     // =========================================================================
     else {
+        if constexpr (!STREAM_MTP) {
         // === MTP prologue precompute (computed ONCE per timestep, shared by all warps) ===
         // Eliminates the WARP_NUM-fold redundant l2norm/scale of q,k and __expf/softplus of
         // bg,beta that previously ran per-(hv_step,t) inside every warp. Raw q,k are async
@@ -821,6 +822,8 @@ __global__ void fused_sigmoid_gating_delta_kernel(
         }
 #endif
 
+        } // Full-chain input staging. Streaming MTP keeps only recurrent state.
+
         #pragma unroll
         for (int hv_step = 0; hv_step < HV_PER_CTA; ++hv_step) {
             int i_hv = hv_base + hv_step;
@@ -846,7 +849,7 @@ __global__ void fused_sigmoid_gating_delta_kernel(
             // -> race. Every provided-but-invalid slot already early-returns, so
             // reaching here with h0_idx<0 is exactly (and only) the None case;
             // h0_idx>=0 is the sole production path and stays behaviour-identical.
-            if constexpr (use_initial_state) {
+            if constexpr (use_initial_state && !STREAM_MTP) {
                 cp_async_commit();
                 cp_async_wait<0>();
 #ifdef __HGGC_ARCH__
@@ -886,17 +889,57 @@ __global__ void fused_sigmoid_gating_delta_kernel(
                 }
 
                 // --- Read precomputed normalized q,k from shared (computed once in prologue) ---
-                float4 q_vec = *reinterpret_cast<const float4*>(smem_q_mtp + t * 128 + k_idx);
-                float4 k_vec = *reinterpret_cast<const float4*>(smem_k_mtp + t * 128 + k_idx);
+                float4 q_vec, k_vec;
 
                 // --- Read precomputed beta, bg from shared (computed once in prologue) ---
-                float b_beta = smem_beta_mtp[t * HV_PER_CTA + hv_step];
+                float b_beta;
                 float bg_sc;
                 float4 bg_vec;
-                if constexpr (!IS_KDA) {
-                    bg_sc = smem_bg_mtp[t * HV_PER_CTA + hv_step];
+                if constexpr (STREAM_MTP) {
+                    static_assert(IS_KDA && MTP_VERIFY);
+                    // Match the staged prologue's arithmetic and reduction order,
+                    // but retain no allocation proportional to the chain length.
+                    const uint2 qr = *reinterpret_cast<const uint2*>(q + t_idx * stride_q + i_h * 128 + k_idx);
+                    const uint2 kr = *reinterpret_cast<const uint2*>(k + t_idx * stride_k + i_h * 128 + k_idx);
+                    const float2 q01 = TypeConverter<scalar_t>::convert(qr.x), q23 = TypeConverter<scalar_t>::convert(qr.y);
+                    const float2 k01 = TypeConverter<scalar_t>::convert(kr.x), k23 = TypeConverter<scalar_t>::convert(kr.y);
+                    q_vec = make_float4(q01.x, q01.y, q23.x, q23.y);
+                    k_vec = make_float4(k01.x, k01.y, k23.x, k23.y);
+                    float q_norm = scale, k_norm = 1.f;
+                    if (use_qk_l2norm) {
+                        float qq = q01.x*q01.x + q01.y*q01.y + q23.x*q23.x + q23.y*q23.y;
+                        float kk = k01.x*k01.x + k01.y*k01.y + k23.x*k23.x + k23.y*k23.y;
+                        #pragma unroll
+                        for (int offset = 16; offset > 0; offset /= 2) {
+                            qq += __shfl_down_sync(0xffffffff, qq, offset);
+                            kk += __shfl_down_sync(0xffffffff, kk, offset);
+                        }
+                        q_norm = rsqrtf(__shfl_sync(0xffffffff, qq, 0) + 1e-6f) * scale;
+                        k_norm = rsqrtf(__shfl_sync(0xffffffff, kk, 0) + 1e-6f);
+                    }
+                    q_vec.x *= q_norm; q_vec.y *= q_norm; q_vec.z *= q_norm; q_vec.w *= q_norm;
+                    k_vec.x *= k_norm; k_vec.y *= k_norm; k_vec.z *= k_norm; k_vec.w *= k_norm;
+                    const float beta_raw = static_cast<float>(b[t_idx * stride_b + i_hv]);
+#ifdef __HGGC_ARCH__
+                    b_beta = __ppu_sgmdf(beta_raw);
+#else
+                    b_beta = 1.f / (1.f + __expf(-beta_raw));
+#endif
+                    const uint2 ar = *reinterpret_cast<const uint2*>(a + t_idx * stride_a + i_hv * 128 + k_idx);
+                    const float2 a01 = TypeConverter<scalar_t>::convert(ar.x), a23 = TypeConverter<scalar_t>::convert(ar.y);
+                    const float4 dt = *reinterpret_cast<const float4*>(dt_bias + i_hv * 128 + k_idx);
+                    const float alog = static_cast<float>(A_log[i_hv]);
+                    bg_vec = make_float4(
+                        compute_bg<USE_LOWER_BOUND>(a01.x, dt.x, alog, softplus_beta_or_lower_bound, softplus_threshold),
+                        compute_bg<USE_LOWER_BOUND>(a01.y, dt.y, alog, softplus_beta_or_lower_bound, softplus_threshold),
+                        compute_bg<USE_LOWER_BOUND>(a23.x, dt.z, alog, softplus_beta_or_lower_bound, softplus_threshold),
+                        compute_bg<USE_LOWER_BOUND>(a23.y, dt.w, alog, softplus_beta_or_lower_bound, softplus_threshold));
                 } else {
-                    bg_vec = *reinterpret_cast<const float4*>(smem_bg_mtp + (t * HV_PER_CTA + hv_step) * 128 + k_idx);
+                    q_vec = *reinterpret_cast<const float4*>(smem_q_mtp + t * 128 + k_idx);
+                    k_vec = *reinterpret_cast<const float4*>(smem_k_mtp + t * 128 + k_idx);
+                    b_beta = smem_beta_mtp[t * HV_PER_CTA + hv_step];
+                    if constexpr (!IS_KDA) bg_sc = smem_bg_mtp[t * HV_PER_CTA + hv_step];
+                    else bg_vec = *reinterpret_cast<const float4*>(smem_bg_mtp + (t * HV_PER_CTA + hv_step) * 128 + k_idx);
                 }
 
                 // --- V is preloaded into smem_v_mtp in prologue; read from smem in v_i loop ---
@@ -1016,7 +1059,11 @@ __global__ void fused_sigmoid_gating_delta_kernel(
                         }
                     }
 
-                    float v_val = static_cast<float>(smem_v_mtp[(t * HV_PER_CTA + hv_step) * BV + warp_id + v_i * WARP_NUM]);
+                    float v_val;
+                    if constexpr (STREAM_MTP)
+                        v_val = static_cast<float>(v[t_idx * stride_v + i_hv * 128 + v_base + warp_id + v_i * WARP_NUM]);
+                    else
+                        v_val = static_cast<float>(smem_v_mtp[(t * HV_PER_CTA + hv_step) * BV + warp_id + v_i * WARP_NUM]);
 
                     if constexpr (IS_KDA) {
                         h_val.x *= bg_vec.x; h_val.y *= bg_vec.y; h_val.z *= bg_vec.z; h_val.w *= bg_vec.w;

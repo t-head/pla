@@ -50,6 +50,7 @@
 #include "generated/fused_sigmoid_gating_dispatch_k_last.h"
 #include "generated/tuned_dispatch.h"
 #include "kda_tc02.h"
+#include "k_last_mtp_streaming.h"
 
 #define CHECK_DTYPE(x, dataType) TORCH_CHECK(x.dtype() == dataType, #x "'s data type should be " #dataType)
 
@@ -426,6 +427,21 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last(
         }
     }
 
+    // The ordinary MTP prologue caches every draft token in shared memory.
+    // Use the same recurrence with streamed inputs when that allocation does
+    // not fit this device. Neither the model dimensions nor chain length select
+    // a special case, and ordinary short-chain kernels remain unchanged.
+    const pla::KLastSharedLayout cached_layout(tp.sn, K, tp.wn, tp.bv, tp.hv_per_cta,
+        is_kda, mtp_verify, T_max);
+    const bool stream_mtp = is_kda && mtp_verify && cached_layout.total_bytes >
+        at::cuda::getDeviceProperties(q.get_device())->sharedMemPerBlock;
+    if (stream_mtp) {
+        tp.bv = pla::K_LAST_STREAM_BV;
+        tp.wn = pla::K_LAST_STREAM_WARPS;
+        tp.sn = pla::K_LAST_STREAM_STAGES;
+        tp.hv_per_cta = 1;
+    }
+
     int hv_per_h = HV / H;
     TORCH_CHECK(tp.bv > 0 && tp.wn > 0 && tp.sn > 0 && V % tp.bv == 0,
                 "invalid k-last tile parameters");
@@ -457,11 +473,12 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last(
     }
 
     const pla::KLastSharedLayout shared_layout(tp.sn, K, tp.wn, tp.bv, tp.hv_per_cta,
-        is_kda, mtp_verify, T_max);
+        is_kda, mtp_verify, stream_mtp ? 0 : T_max);
     TORCH_CHECK(shared_layout.total_bytes <= std::numeric_limits<int>::max(), "shared allocation exceeds int range");
     const int shared_mem_size = static_cast<int>(shared_layout.total_bytes);
 
-    k_last_launcher_t launcher = get_k_last_launcher_dispatch(
+    k_last_launcher_t launcher = stream_mtp ? pla::get_k_last_streaming_launcher(
+        q.scalar_type(), A_log.scalar_type(), state_dtype) : get_k_last_launcher_dispatch(
         tp.bv, tp.wn, tp.sn, tp.hv_per_cta,
         q.scalar_type(), A_log.scalar_type(), mtp_verify, state_dtype);
     TORCH_CHECK(launcher != nullptr, "No kernel instantiation for BV=", tp.bv, " WN=", tp.wn, " SN=", tp.sn, " HV_PER_CTA=", tp.hv_per_cta);

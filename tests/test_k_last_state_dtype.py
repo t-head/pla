@@ -796,14 +796,18 @@ def test_decode_512_updates(batch, heads, dtype, packed):
     (32, 8, 4, False), (11, 19, 2, False),
     # Allocated checkpoint steps straddle the compact metadata field limit.
     (1, 3, 252, False), (1, 3, 253, False),
+    # GQA keeps this regression on the general launcher on either generation.
+    (1, (3, 6), 252, False), (1, (3, 6), 253, False),
+    (3, (2, 4), 65, True),
 ])
 @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize('packed', [False, True])
 @pytest.mark.parametrize('weak', [False, True])
 def test_kda_readonly_chain(batch, heads, steps, ragged, dtype, packed, weak):
+    query_heads, value_heads = heads if isinstance(heads, tuple) else (heads, heads)
     args, backing, lengths, ids, cache_ids = make_case(
         dtype, torch.bfloat16, True, 'ragged' if ragged else 'verify',
-        H=heads, HV=heads, B=batch, T=steps, seed=231123, padded=True)
+        H=query_heads, HV=value_heads, B=batch, T=steps, seed=231123, padded=True)
     args['dt_bias'] = args['dt_bias'].float()
     args['lower_bound'] = -5.
     if weak:
@@ -811,7 +815,7 @@ def test_kda_readonly_chain(batch, heads, steps, ragged, dtype, packed, weak):
         args['b'].fill_(8.)
     if packed:
         mixed = torch.cat([args[n] for n in ('q', 'k', 'v')], dim=2)
-        args['q'], args['k'], args['v'] = mixed.split(heads, dim=2)
+        args['q'], args['k'], args['v'] = mixed.split([query_heads, query_heads, value_heads], dim=2)
         args['initial_state_source'] = args['initial_state_source'].contiguous()
     if batch > 1:
         cache_ids[0] = -1
@@ -820,8 +824,8 @@ def test_kda_readonly_chain(batch, heads, steps, ragged, dtype, packed, weak):
     expected, initial, cache = reference(args, lengths, ids, cache_ids, dtype=torch.float64, device='cpu')
     if not ragged and not packed:
         for name in ('q', 'k', 'v', 'a'):
-            args[name] = args[name].view(batch, steps, heads, 128)
-        args['b'] = args['b'].view(batch, steps, heads)
+            args[name] = args[name].view(batch, steps, args[name].size(-2), 128)
+        args['b'] = args['b'].view(batch, steps, value_heads)
         args['cu_seqlens'] = None
         args['out'] = torch.empty_like(args['v'])
         expected = expected.view_as(args['v'])

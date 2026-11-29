@@ -177,6 +177,7 @@ if "pla.decode" in NAMESPACES:
         # cannot live in a device TU compiled against the native headers
         'src/decode/k-last/fused_kda_decode_ref_host.cpp',
         'src/decode/k-last/kda_tc02.cu',
+        'src/decode/k-last/k_last_mtp_streaming.cu',
         'src/decode/k-last/fused_kda_decode_mega.cu',
         'src/decode/k-last/fused_kda_decode_mega_host.cpp',
     ] + generated_sources
