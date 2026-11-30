@@ -230,11 +230,12 @@ def _run_case(N, S, H, dtype, is_sglang, pad_last, seed,
 
     if page_pad > 0:
         # Simulate vLLM's page-packed layout: each slot carries conv_state
-        # data before the ssm_state region, so stride(0) > H*D*D.
+        # data beside the ssm_state region, so stride(0) > H*D*D.
         state_elems = H * D * D
         page_elems = state_elems + page_pad
         pool_raw = torch.randn(
             max_slots * page_elems, dtype=torch.float32, device=device)
+        pool_raw.view(max_slots, page_elems)[:, state_elems:].fill_(12345.0)
         pool = torch.as_strided(
             pool_raw, (max_slots, H, D, D), (page_elems, D * D, D, 1))
         assert pool.stride(0) > state_elems, "page_pad must make stride(0) > H*V*K"
@@ -250,7 +251,14 @@ def _run_case(N, S, H, dtype, is_sglang, pad_last, seed,
     A_log, dt_bias = _make_gate_params(H)
     cu = torch.tensor([0, *seq_lens], dtype=torch.int32, device=device).cumsum(0)
 
-    ref_pool, tri_pool = pool.clone(), pool.clone()
+    if page_pad > 0:
+        ref_raw, tri_raw = pool_raw.clone(), pool_raw.clone()
+        ref_pool = torch.as_strided(ref_raw, pool.shape, pool.stride())
+        tri_pool = torch.as_strided(tri_raw, pool.shape, pool.stride())
+    else:
+        ref_pool, tri_pool = pool.clone(), pool.clone()
+    assert ref_pool.stride() == pool.stride(), "reference pool stride changed"
+    assert tri_pool.stride() == pool.stride(), "submitted pool stride changed"
     ref_out = _reference(q, k, v, raw_g, raw_beta, A_log, dt_bias,
                          ref_pool, cu, indices, num_accepted, scale, is_sglang)
 
@@ -267,6 +275,12 @@ def _run_case(N, S, H, dtype, is_sglang, pad_last, seed,
     tag = "sglang" if is_sglang else "vllm"
     assert_close(f"{tag}_o", ref_out, tri_out, 0.02)
     assert_close(f"{tag}_state", ref_pool, tri_pool, 0.02)
+    if page_pad > 0:
+        gaps = pool_raw.view(max_slots, page_elems)[:, state_elems:]
+        assert torch.equal(ref_raw.view(max_slots, page_elems)[:, state_elems:], gaps), \
+            "reference wrote into page gaps"
+        assert torch.equal(tri_raw.view(max_slots, page_elems)[:, state_elems:], gaps), \
+            "kernel wrote into page gaps"
 
     if pad_last and N > 1:
         # A padded request must emit exact zeros.

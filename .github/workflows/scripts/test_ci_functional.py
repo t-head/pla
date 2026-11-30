@@ -30,8 +30,11 @@ class FunctionalCITests(unittest.TestCase):
 
     def test_inventory_matches_checkin_counts_and_assets(self):
         selected = cases()
-        self.assertEqual(Counter(case.phase for case in selected), {"decode": 25, "prefill": 17})
-        self.assertEqual(len({case.name for case in selected}), 42)
+        self.assertEqual(Counter(case.phase for case in selected), {"decode": 36, "prefill": 28})
+        self.assertEqual(len({case.name for case in selected}), 64)
+        for board, prefill_count in (("OAM-810E", 24), ("ZW-M890P", 27)):
+            self.assertEqual(Counter(case.phase for case in cases(board)),
+                             {"decode": 36, "prefill": prefill_count})
         runner.validate_inventory(selected)
         self.assertEqual(sum("--kernel=cuda" in case.argv for case in selected), 1)
         self.assertFalse(any("--max-cases" in arg for case in selected for arg in case.argv))
@@ -191,16 +194,130 @@ class FunctionalCITests(unittest.TestCase):
         self.assertEqual(cwd, runner.ROOT / "tests")
         self.assertEqual(command[1:3], ["-m", "pytest"])
 
-    def test_real_gate_case_runs_full_scripts_from_tests_dir(self):
-        case = next(case for case in cases() if case.name == "real-gate-prefill")
-        self.assertEqual(case.phase, "prefill")
-        self.assertEqual(case.argv,
-                         ("test_kimi_k3_real_gate_prefill.py",
-                          "test_qwen38_real_gate_prefill.py"))
-        command, cwd, _ = runner.prepare(case, self.root)
-        self.assertEqual(cwd, runner.ROOT / "tests")
-        self.assertIn("test_kimi_k3_real_gate_prefill.py", command)
-        self.assertIn("test_qwen38_real_gate_prefill.py", command)
+    def test_real_gate_cases_require_each_full_script(self):
+        for model, script in (("kimi", "test_kimi_k3_real_gate_prefill.py"),
+                              ("qwen", "test_qwen38_real_gate_prefill.py")):
+            case = next(case for case in cases() if case.name == f"real-gate-{model}-prefill")
+            self.assertEqual(case.phase, "prefill")
+            self.assertEqual(case.argv, (script,))
+            command, cwd, _ = runner.prepare(case, self.root)
+            self.assertEqual(cwd, runner.ROOT / "tests")
+            self.assertIn(script, command)
+
+    def test_board_specific_precision_and_default_backend_are_selected(self):
+        tc01 = {case.name for case in cases("OAM-810E")}
+        tc02 = {case.name for case in cases("ZW-M890P")}
+        for phase in ("master", "master-short", "master-cp", "prepare-diagonal"):
+            self.assertIn(f"flashkda-{phase}", tc02)
+            self.assertNotIn(f"flashkda-{phase}", tc01)
+        self.assertIn("flashkda-tc01-auto-cp", tc01)
+        self.assertNotIn("flashkda-tc01-auto-cp", tc02)
+        for suffix in ("reference", "monolithic-cp", "device-targets"):
+            self.assertNotIn(f"flashkda-tc01-{suffix}", tc01 | tc02)
+        for name in ("flashkda-default-dispatch", "kda-model-tp-serving-device",
+                     "kda-model-tp-serving-trusted"):
+            case = next(case for case in cases() if case.name == name)
+            self.assertFalse(case.legacy)
+            self.assertEqual(case.boards, runner.BOARDS)
+        serving = next(case for case in cases() if case.name == "kda-model-tp-serving-trusted")
+        self.assertIn("--reference=fla", serving.argv)
+        self.assertIn("--kda-indexed-state", serving.argv)
+        self.assertIn("--kda-trusted-host-offsets", serving.argv)
+        device = next(case for case in cases() if case.name == "kda-model-tp-serving-device")
+        self.assertIn("--kda-exact-b1-cu", device.argv)
+        self.assertNotIn("--kda-trusted-host-offsets", device.argv)
+
+    def test_flashqla_canonical_expectations_follow_board_policy(self):
+        path = runner.ROOT / "scripts/prefill/flashqla/e2e_acc_full.py"
+        main = next(node for node in ast.parse(path.read_text()).body
+                    if isinstance(node, ast.If) and ast.unparse(node.test) == "__name__ == '__main__'")
+        start = next(i for i, node in enumerate(main.body) if isinstance(node, ast.Assign)
+                     and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "props")
+        end = next(i for i in range(start, len(main.body)) if isinstance(main.body[i], ast.For))
+        code = compile(ast.Module(body=main.body[start:end], type_ignores=[]), str(path), "exec")
+        for minor, expected in ((0, "serial"), (9, "cp")):
+            torch = SimpleNamespace(float16="fp16", bfloat16="bf16", cuda=SimpleNamespace(
+                current_device=lambda: 0,
+                get_device_properties=lambda _: SimpleNamespace(major=8, minor=minor)))
+            namespace = {"torch": torch}
+            exec(code, namespace)
+            rows = namespace["CP_CASES"]
+            self.assertEqual([row[-1] for row in rows[:3]], [expected] * 3)
+            self.assertTrue(all(row[-1] == "serial" for row in rows[3:]))
+
+    def test_full_replay_suites_and_window_boundaries_are_not_filtered(self):
+        for case in cases():
+            if case.name.startswith("gdn-replayssm-"):
+                self.assertFalse(any(arg.startswith("--test=") for arg in case.argv))
+        windows = next(case for case in cases() if case.name == "kda-mtp-windows")
+        self.assertIn("--num-specs=0,1,2,3,4,5,6,7", windows.argv)
+        self.assertIn("--index-dtypes=int32,int64", windows.argv)
+        fp16 = next(case for case in cases() if case.name == "kda-mega-fusion-fp16")
+        self.assertIn("--dtype=fp16", fp16.argv)
+
+    def test_model_tp_representatives_preserve_every_source(self):
+        for name, phase, families in (("model-tp-k_last", "decode", ("gdn", "kda")),
+                                      ("flashqla-model-tp", "prefill", ("gdn",)),
+                                      ("kda-model-tp-serving-device", "prefill", ("kda",))):
+            case = next(case for case in cases() if case.name == name)
+            expected = {str(path.relative_to(runner.ROOT)) for family in families
+                        for path in (runner.ROOT / "caselist" / phase).glob(f"*_{family}_op.list")}
+            self.assertEqual(set(case.lists), expected)
+            directory = self.root / name
+            directory.mkdir()
+            command, _, records = runner.prepare(case, directory)
+            self.assertEqual(len(list((directory / "lists").iterdir())), len(expected))
+            for source in case.lists:
+                original = [line for line in (runner.ROOT / source).read_text().splitlines()
+                            if line.lstrip().startswith("[")]
+                selected = (directory / "lists" / Path(source).name).read_text().splitlines()
+                self.assertEqual(selected, original[:2])
+                self.assertTrue(selected)
+            if case.report == "jsonl":
+                self.assertEqual(records, 2 * len(expected))
+                self.assertIn(f"--expected-records={records}", command)
+            else:
+                self.assertIn(f"--caselist={directory / 'lists'}", command)
+
+    def test_all_skipped_pytest_group_fails_but_partial_skip_is_reported(self):
+        for passed in (False, True):
+            name = f"pytest-{passed}"
+            xml = ('<testsuite><testcase name="optional"><skipped/></testcase>'
+                   + ('<testcase name="required"/>' if passed else '') + '</testsuite>')
+
+            def execute(command, cwd, env, log, timeout):
+                log.write_text("pytest fixture")
+                (log.parent / "pytest.xml").write_text(xml)
+                return 0
+
+            with patch.object(runner, "execute", execute), redirect_stdout(io.StringIO()):
+                result = runner.run_case(Case(name, "prefill", ("fixture.py",), report="pytest"),
+                                         self.root, 5)
+            self.assertEqual(result["status"], "PASS" if passed else "FAIL")
+
+    def test_summary_rejects_skipped_required_group(self):
+        self.make_reports()
+        path = self.root / runner.BOARDS[0] / "prefill" / "results.json"
+        report = json.loads(path.read_text())
+        row = next(row for row in report["results"] if row["name"] == "real-gate-kimi-prefill")
+        row.update(status="SKIP", children=[runner.item("missing-device", "SKIP")])
+        path.write_text(json.dumps(report))
+        with patch.dict(os.environ, {}, clear=True), redirect_stdout(io.StringIO()):
+            self.assertEqual(runner.summarize(self.root), 1)
+
+    def test_validate_inventory_checks_every_pytest_script(self):
+        with self.assertRaises(FileNotFoundError):
+            runner.validate_inventory([Case("missing", "decode",
+                ("test_ppu_build.py", "missing_accuracy_test.py"), report="pytest")])
+
+    def test_cpu_contract_entries_are_selected(self):
+        by_name = {case.name: case for case in cases()}
+        self.assertEqual(set(by_name["cpu-accuracy-contracts"].argv), {
+            "test_ppu_build.py", "test_kda_build_modes.py", "test_gdn_replay_namespaces.py",
+            "test_accuracy_guards.py", "test_prefill_metrics.py"})
+        capture = by_name["instrument-cpu-contract"]
+        self.assertEqual(capture.argv, ("test_instrument_graph_capture.py",))
+        self.assertEqual(capture.report, "pytest")
 
     def test_failure_does_not_prevent_next_group(self):
         with redirect_stdout(io.StringIO()):
@@ -236,7 +353,7 @@ class FunctionalCITests(unittest.TestCase):
                 records = [{"name": "environment", "status": "PASS",
                             "children": [runner.item("environment", "PASS")]}]
                 records += [{"name": case.name, "status": "PASS",
-                             "children": [runner.item(case.name, "PASS")]} for case in cases()
+                             "children": [runner.item(case.name, "PASS")]} for case in cases(board)
                             if case.phase == phase]
                 runner.save_report({"board": board, "phase": phase, "results": records}, output)
 

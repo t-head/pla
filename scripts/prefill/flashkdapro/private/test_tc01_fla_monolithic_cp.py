@@ -143,7 +143,7 @@ def correlated_inputs(tokens=8192, heads=4, seed=20261001,
     return tuple(value.cuda() for value in (q, k, v, g, beta, a_log, dt_bias, cu))
 
 
-def naive_fp32_reference(data):
+def naive_fp32_reference(data, initial=None):
     """Token recurrence on CPU FP32, without chunk inverse or TensorCell math."""
     q, k, v, g, beta, a_log, dt_bias, _ = (value.cpu().float() for value in data)
     tokens, heads, dim = q.shape
@@ -151,7 +151,8 @@ def naive_fp32_reference(data):
     k = k / (k.square().sum(-1, keepdim=True) + 1e-6).sqrt()
     beta = beta.sigmoid()
     decay = (-5.0 * (a_log.exp().view(1, heads, 1) * (g + dt_bias)).sigmoid()).exp()
-    state = torch.zeros(heads, dim, dim, dtype=torch.float32)  # [H,K,V]
+    state = (torch.zeros(heads, dim, dim, dtype=torch.float32) if initial is None else
+             initial[0].detach().cpu().float().transpose(-1, -2).contiguous().clone())
     output = torch.empty_like(q)
     old_threads = torch.get_num_threads()
     torch.set_num_threads(1)
