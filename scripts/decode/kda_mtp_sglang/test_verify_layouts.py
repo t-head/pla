@@ -44,7 +44,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "pri
 
 import torch
 
-from _common import Cfg, build_verify_inputs, gpu_banner
+from _common import Cfg, build_verify_inputs, gpu_banner, index_view, layout_copy
+from _reference import score, verify_reference
 from pla.decode.kda_mtp_sglang import fused_kda_decode_mtp_dspark
 
 
@@ -146,8 +147,93 @@ def run_case(batch, heads, steps):
           "read-only inputs/state, padding/spare scratch, graph replay, alignment fallback")
 
 
+def run_state_case(dtype, steps, onorm=False, inner=False, ring_rows=4,
+                   index_dtype=torch.int64):
+    cfg = Cfg(bs=3, pool=8, ring_pool=ring_rows, scratch_pool=7, heads=2,
+              num_spec=steps - 1, ring_len=max(steps, 16), onorm=onorm,
+              checkpoint_dtype=dtype)
+    direct = build_verify_inputs(cfg)
+    direct["ssm_state_indices"] = index_view([4, 1, -1], index_dtype)
+    direct["replayssm_ring_indices"] = index_view([2, 0, -1], index_dtype)
+    direct["intermediate_state_indices"] = index_view([5, 3, -1, 6], index_dtype)
+    direct["cu_seqlens"] = index_view([0, steps, 2 * steps, 3 * steps], index_dtype)
+    guarded = []
+    for key in ("recurrent_state", "replayssm_rawv", "replayssm_rawk",
+                "replayssm_g", "replayssm_beta", "intermediate_conv_q",
+                "intermediate_conv_k", "intermediate_conv_v"):
+        layout = "inner" if inner and key.startswith("replayssm_") else "pitched"
+        direct[key], storage, mask = layout_copy(direct[key], layout)
+        guarded.append((storage, mask, storage.clone()))
+    initial = clone_inputs(direct)
+    oracle = verify_reference(initial, cfg)
+    dense = clone_inputs(direct)
+    expected = fused_kda_decode_mtp_dspark(**dense)
+    got = fused_kda_decode_mtp_dspark(**direct)
+    torch.cuda.synchronize()
+    error = score(got, oracle["out"], "typed verify")
+    assert error["finite"] and error["max_rel"] <= 6e-3, error
+    if not inner:
+        assert torch.equal(got, expected), "pitched state changed output"
+    for name, reference in (("rawv", "ring_rawv"), ("rawk", "ring_rawk"),
+                            ("g", "ring_g"), ("beta", "ring_beta")):
+        key = f"replayssm_{name}"
+        value = direct[key][[2, 0], :, :steps]
+        error = score(value, oracle[reference][[2, 0], :, :steps], key)
+        assert error["finite"] and error["max_rel"] <= (6e-3 if name in ("rawv", "rawk") else 5e-6), error
+        if not inner:
+            assert torch.equal(direct[key], dense[key]), key
+        spare_rows = [row for row in range(ring_rows) if row not in (2, 0)]
+        assert torch.equal(direct[key][spare_rows], initial[key][spare_rows]), "spare ring row"
+        assert torch.equal(direct[key][:, :, steps:], initial[key][:, :, steps:]), "spare ring step"
+    for name in "qkv":
+        key = f"intermediate_conv_{name}"
+        assert torch.equal(direct[key], dense[key]), key
+    for key in ("recurrent_state", "cs_q", "cs_k", "cs_v"):
+        assert torch.equal(direct[key], initial[key]), f"{key} mutated"
+    if dtype == torch.bfloat16:
+        expanded = clone_inputs(initial)
+        expanded["recurrent_state"] = initial["recurrent_state"].float()
+        if inner:
+            for name in ("rawv", "rawk", "g", "beta"):
+                key = f"replayssm_{name}"
+                expanded[key] = layout_copy(expanded[key], "inner")[0]
+        fp32_out = fused_kda_decode_mtp_dspark(**expanded)
+        torch.cuda.synchronize()
+        assert torch.equal(got, fp32_out), "BF16 verify did not use exact FP32 expansion"
+        for name in ("rawv", "rawk", "g", "beta"):
+            assert torch.equal(direct[f"replayssm_{name}"], expanded[f"replayssm_{name}"]), name
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        fused_kda_decode_mtp_dspark(**direct, out=got)
+    direct["ssm_state_indices"].copy_(torch.tensor([1, -1, 4], device="cuda"))
+    direct["replayssm_ring_indices"].copy_(torch.tensor([0, -1, 2], device="cuda"))
+    direct["intermediate_state_indices"][:3].copy_(torch.tensor([3, -1, 5], device="cuda"))
+    written = [f"replayssm_{n}" for n in ("rawv", "rawk", "g", "beta")]
+    written += [f"intermediate_conv_{n}" for n in "qkv"]
+    for key in written:
+        direct[key].copy_(initial[key])
+    eager = fused_kda_decode_mtp_dspark(**direct).clone()
+    eager_writes = {key: direct[key].clone() for key in written}
+    for key in written:
+        direct[key].copy_(initial[key])
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(got, eager), "graph stale state/ring/scratch indices"
+    for key in written:
+        assert torch.equal(direct[key], eager_writes[key]), f"graph {key}"
+    for storage, mask, before in guarded:
+        assert torch.equal(storage[~mask], before[~mask]), "wrote a layout hole"
+    print(f"PASS verify dtype={dtype} steps={steps} norm={onorm} inner={inner} rows={ring_rows}")
+
+
 def main():
     print(gpu_banner())
+    for dtype in (torch.float32, torch.bfloat16):
+        for steps in (*range(1, 9), 9, 16, 32):
+            for onorm in (False, True):
+                run_state_case(dtype, steps, onorm)
+        run_state_case(dtype, 4, inner=True, ring_rows=10,
+                       index_dtype=torch.int32)
     # Default policy exercises VSPLIT=2 and VSPLIT=1 respectively.
     run_case(4, 4, 4)
     run_case(32, 12, 5)

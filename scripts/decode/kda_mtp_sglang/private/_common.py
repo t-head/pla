@@ -63,6 +63,17 @@ class Cfg:
     lower_bound: float = -8.0
     onorm: bool = True
     layers: int = 1          # commit-side only: KDA layer count
+    checkpoint_dtype: torch.dtype = torch.float32
+    ring_pool: int = 0
+    scratch_pool: int = 0
+
+    @property
+    def ring_rows(self) -> int:
+        return self.ring_pool or self.slots
+
+    @property
+    def scratch_rows(self) -> int:
+        return self.scratch_pool or self.slots
 
     @property
     def draft_token_num(self) -> int:
@@ -115,9 +126,9 @@ def build_verify_inputs(cfg: Cfg) -> dict:
     dt_bias = torch.randn(dim, generator=g_, device=d, dtype=torch.float32) * 0.1
 
     recurrent_state = (torch.randn(slots, H, HEAD_DIM, HEAD_DIM, generator=g_,
-                                   device=d, dtype=torch.float32) * 0.1)
+                                   device=d, dtype=torch.float32) * 0.1).to(cfg.checkpoint_dtype)
 
-    ic = torch.zeros(slots, dtn, 3 * dim, CONV_WIN, device=d, dtype=torch.bfloat16)
+    ic = torch.zeros(cfg.scratch_rows, dtn, 3 * dim, CONV_WIN, device=d, dtype=torch.bfloat16)
     ic_q, ic_k, ic_v = (t.contiguous() for t in ic.split([dim, dim, dim], dim=-2))
 
     # slot i for request i; the kernel treats slot < 0 as CUDA-graph padding.
@@ -126,10 +137,10 @@ def build_verify_inputs(cfg: Cfg) -> dict:
     cu_seqlens = torch.arange(0, T + 1, dtn, device=d, dtype=torch.int32)
 
     rings = dict(
-        replayssm_rawv=torch.zeros(slots, H, L, HEAD_DIM, device=d, dtype=torch.bfloat16),
-        replayssm_rawk=torch.zeros(slots, H, L, HEAD_DIM, device=d, dtype=torch.bfloat16),
-        replayssm_g=torch.zeros(slots, H, L, HEAD_DIM, device=d, dtype=torch.float32),
-        replayssm_beta=torch.zeros(slots, H, L, device=d, dtype=torch.float32),
+        replayssm_rawv=torch.zeros(cfg.ring_rows, H, L, HEAD_DIM, device=d, dtype=torch.bfloat16),
+        replayssm_rawk=torch.zeros(cfg.ring_rows, H, L, HEAD_DIM, device=d, dtype=torch.bfloat16),
+        replayssm_g=torch.zeros(cfg.ring_rows, H, L, HEAD_DIM, device=d, dtype=torch.float32),
+        replayssm_beta=torch.zeros(cfg.ring_rows, H, L, device=d, dtype=torch.float32),
     )
 
     onorm = {}
@@ -165,17 +176,17 @@ def build_commit_inputs(cfg: Cfg, accept_lens=None) -> dict:
     nl, slots, dim, dtn = cfg.layers, cfg.slots, cfg.dim, cfg.draft_token_num
 
     temporal = (torch.randn(nl, slots, H, HEAD_DIM, HEAD_DIM, generator=g_,
-                            device=d, dtype=torch.float32) * 0.1)
-    rawv = _bf16(nl, slots, H, L, HEAD_DIM, gen=g_, device=d, scale=0.5)
-    rawk = _bf16(nl, slots, H, L, HEAD_DIM, gen=g_, device=d, scale=0.5)
+                            device=d, dtype=torch.float32) * 0.1).to(cfg.checkpoint_dtype)
+    rawv = _bf16(nl, cfg.ring_rows, H, L, HEAD_DIM, gen=g_, device=d, scale=0.5)
+    rawk = _bf16(nl, cfg.ring_rows, H, L, HEAD_DIM, gen=g_, device=d, scale=0.5)
     # gk is a log-decay: strictly negative, so exp(gk) contracts the state.
-    gk = -torch.rand(nl, slots, H, L, HEAD_DIM, generator=g_, device=d,
+    gk = -torch.rand(nl, cfg.ring_rows, H, L, HEAD_DIM, generator=g_, device=d,
                      dtype=torch.float32) * 0.5
-    beta = torch.rand(nl, slots, H, L, generator=g_, device=d, dtype=torch.float32)
+    beta = torch.rand(nl, cfg.ring_rows, H, L, generator=g_, device=d, dtype=torch.float32)
 
     conv = [torch.randn(nl, slots, dim, CONV_WIN, generator=g_, device=d,
                         dtype=torch.bfloat16)]
-    interm_conv = [torch.randn(nl, slots, dtn, dim, CONV_WIN, generator=g_,
+    interm_conv = [torch.randn(nl, cfg.scratch_rows, dtn, dim, CONV_WIN, generator=g_,
                                device=d, dtype=torch.bfloat16)]
 
     if accept_lens is None:
@@ -214,6 +225,38 @@ class SpecState:
             replayssm_g=ci["gk"], replayssm_beta=ci["beta"],
             conv=ci["conv"], intermediate_conv_window=ci["intermediate_conv_window"],
         )
+
+
+def index_view(values, dtype=torch.int64, device="cuda"):
+    storage = torch.full((2 * len(values),), 77, dtype=dtype, device=device)
+    view = storage[::2]
+    view.copy_(torch.as_tensor(values, dtype=dtype, device=device))
+    return view
+
+
+def layout_copy(value, layout="pitched", stacked=False, offset=8):
+    shape = tuple(value.shape)
+    strides = list(value.contiguous().stride())
+    if layout == "inner":
+        strides = [2 * s for s in strides]
+    elif layout == "envelope":
+        if not stacked:
+            raise ValueError("envelope requires a layer axis")
+        strides[0] = shape[2] * strides[2] + 8
+        strides[1] = shape[0] * strides[0] + 8
+    elif layout == "pitched":
+        row = 1 if stacked else 0
+        strides[row] += 8
+        if stacked:
+            strides[0] = shape[1] * strides[1] + 8
+    else:
+        raise ValueError(layout)
+    span = 1 + sum((n - 1) * s for n, s in zip(shape, strides))
+    storage = torch.full((offset + span + 8,), 7, dtype=value.dtype, device=value.device)
+    view = storage.as_strided(shape, strides, offset).copy_(value)
+    mask = torch.zeros(storage.numel(), dtype=torch.bool, device=value.device)
+    mask.as_strided(shape, strides, offset).fill_(True)
+    return view, storage, mask
 
 
 def gpu_banner() -> str:

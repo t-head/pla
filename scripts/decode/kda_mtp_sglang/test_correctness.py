@@ -107,6 +107,7 @@ def run_cuda(vi, cfg, out=None):
         replayssm_g=vi["replayssm_g"], replayssm_beta=vi["replayssm_beta"],
         onorm_gate=vi.get("onorm_gate"), onorm_weight=vi.get("onorm_weight"),
         onorm_eps=vi.get("onorm_eps"),
+        replayssm_ring_indices=vi.get("replayssm_ring_indices"),
         out=out,
     )
 
@@ -181,18 +182,24 @@ def conv_scatter_reference(ci, track_idx=None, track_step=None):
     src = ci["intermediate_conv_window"][0]
     dst_idx = ci["state_batch_indices"].tolist()
     step_idx = ci["last_correct_step_indices"].tolist()
+    mapping = ci.get("src_indices_raw")
+    sources = list(range(len(dst_idx))) if mapping is None else mapping.tolist()
     nl = conv.shape[0]
     for l in range(nl):
         for i, (d_i, step) in enumerate(zip(dst_idx, step_idx)):
-            if step < 0 or d_i < 0:
+            s_i = sources[i]
+            if not (0 <= step < src.shape[2] and 0 <= d_i < conv.shape[1] and
+                    0 <= s_i < src.shape[1]):
                 continue
-            conv[l, d_i] = src[l, i, step]
+            conv[l, d_i] = src[l, s_i, step]
         if track_idx is not None and track_step is not None:
             for i, (d_i, step) in enumerate(zip(track_idx.tolist(),
                                                 track_step.tolist())):
-                if step < 0 or d_i < 0:
+                s_i = sources[i]
+                if not (0 <= step < src.shape[2] and 0 <= d_i < conv.shape[1] and
+                        0 <= s_i < src.shape[1]):
                     continue
-                conv[l, d_i] = src[l, i, step]
+                conv[l, d_i] = src[l, s_i, step]
     return conv
 
 
@@ -206,7 +213,10 @@ def run_commit(ci, temporal, track_idx=None, track_step=None):
         last_correct_step_indices=ci["last_correct_step_indices"],
         mamba_track_indices=track_idx,
         mamba_steps_to_track=track_step,
-        null_block_id=-1,
+        null_block_id=ci.get("null_block_id", -1),
+        ring_indices=ci.get("ring_indices"),
+        src_indices_raw=ci.get("src_indices_raw"),
+        conv_state_layout=ci.get("conv_state_layout", "auto"),
     )
     torch.cuda.synchronize()
     return st

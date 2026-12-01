@@ -74,7 +74,8 @@ void kda_verify_dspark(torch::Tensor x_q, torch::Tensor x_k, torch::Tensor x_v,
                        double lower_bound,
                        std::optional<torch::Tensor> onorm_gate,
                        std::optional<torch::Tensor> onorm_weight,
-                       std::optional<double> onorm_eps);
+                       std::optional<double> onorm_eps,
+                       std::optional<torch::Tensor> ring_idx);
 
 // ---- commit: exact fold + conv rollback -------------------------------------
 // Defined in kda_mtp_fold_host.cpp.
@@ -84,10 +85,12 @@ void kda_fold_all_layers(torch::Tensor h0, torch::Tensor rawv,
                          torch::Tensor accept_lens,
                          std::optional<torch::Tensor> track_idx,
                          std::optional<torch::Tensor> track_step,
-                         int64_t num_k_heads, int64_t null_block_id);
+                         int64_t num_k_heads, int64_t null_block_id,
+                         std::optional<torch::Tensor> ring_idx);
 
 void kda_conv_window_scatter(torch::Tensor dst, torch::Tensor src,
-                             torch::Tensor dst_idx, torch::Tensor step_idx);
+                             torch::Tensor dst_idx, torch::Tensor step_idx,
+                             std::optional<torch::Tensor> src_idx);
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     (void)pla::bypass::enabled();
@@ -108,11 +111,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("slot_idx"), py::arg("scratch_idx"), py::arg("cu_seqlens"),
         py::arg("scale"), py::arg("lower_bound"),
         py::arg("onorm_gate") = py::none(), py::arg("onorm_weight") = py::none(),
-        py::arg("onorm_eps") = py::none());
+        py::arg("onorm_eps") = py::none(), py::arg("ring_idx") = py::none());
   m.def("fold_all_layers", &kda_fold_all_layers,
         "KDA ReplaySSM exact fold: replay the accepted prefix of the rings into "
-        "the fp32 checkpoint in place (all layers in one launch)");
+        "the fp32/bf16 checkpoint in place (all layers in one launch)",
+        py::arg("h0"), py::arg("rawv"), py::arg("rawk"), py::arg("gk"),
+        py::arg("beta"), py::arg("slot_idx"), py::arg("accept_lens"),
+        py::arg("track_idx"), py::arg("track_step"), py::arg("num_k_heads"),
+        py::arg("null_block_id"), py::arg("ring_idx") = py::none());
   m.def("conv_window_scatter", &kda_conv_window_scatter,
         "Conv-state rollback: scatter the accepted-step conv window snapshot "
-        "back into the persistent conv state (byte-exact copy)");
+        "back into the persistent conv state (byte-exact copy)",
+        py::arg("dst"), py::arg("src"), py::arg("dst_idx"), py::arg("step_idx"),
+        py::arg("src_idx") = py::none());
 }

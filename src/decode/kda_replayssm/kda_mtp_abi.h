@@ -42,6 +42,9 @@
 #include <cstdlib>
 
 #include <hggc_runtime.h>
+#if defined(__HGGCCC__)
+#include <hggc_bf16.h>
+#endif
 
 namespace pla {
 namespace kda_mtp {
@@ -73,10 +76,11 @@ struct WindowStrides {
   int64_t row, step, channel, window;
 };
 
-struct VerifyStrides {
-  int64_t x_q, x_k, x_v, g, beta;
-  ConvStrides cs_q, cs_k, cs_v;
-  WindowStrides ic_q, ic_k, ic_v;
+enum class StateDType : int { kFloat32 = 0, kBFloat16 };
+
+struct StateStrides { int64_t layer = 0, slot = 0; };
+struct RingStrides {
+  int64_t layer = 0, row = 0, head = 0, step = 0, channel = 1;
 };
 
 // Optional fused gated output RMSNorm (Kimi-K3 o_norm), applied per (token,
@@ -103,6 +107,62 @@ struct IndexArg {
   bool wide;
   int64_t stride = 1;
 };
+
+struct ReplayIO {
+  StateDType dtype = StateDType::kFloat32;
+  StateStrides state;
+  RingStrides rawv, rawk, gate, beta;
+  IndexArg rings{nullptr, false, 1};
+  int state_slots = 0, ring_rows = 0, scratch_rows = 0, tokens = 0;
+  bool state_aligned = true, dense_rings = true;
+};
+
+struct VerifyStrides {
+  int64_t x_q, x_k, x_v, g, beta;
+  ConvStrides cs_q, cs_k, cs_v;
+  WindowStrides ic_q, ic_k, ic_v;
+  ReplayIO replay{};
+};
+
+#if defined(__HGGCCC__)
+__device__ __forceinline__ int checked_index(IndexArg arg, int i) {
+  // Read words without a wide/narrow control-flow split so independent index
+  // misses can overlap. For int32 both loads address the same valid word;
+  // for int64 the high word must be the low word's sign extension.
+  const int64_t offset = (static_cast<int64_t>(i) * arg.stride) << arg.wide;
+  const int* words = static_cast<const int*>(arg.data) + offset;
+  const int low = __ldg(words);
+  const int high = __ldg(words + static_cast<int>(arg.wide));
+  return !arg.wide || high == (low < 0 ? -1 : 0) ? low : -1;
+}
+
+__device__ __forceinline__ int64_t ring_offset(
+    RingStrides s, int64_t layer, int64_t row, int head, int step, int channel = 0) {
+  return layer * s.layer + row * s.row + head * s.head + step * s.step + channel * s.channel;
+}
+
+template <typename T>
+__device__ __forceinline__ float4 state_load4(const T* p, bool aligned = true) {
+  if constexpr (sizeof(T) == sizeof(float)) {
+    if (aligned) return *reinterpret_cast<const float4*>(p);
+    return make_float4(p[0], p[1], p[2], p[3]);
+  } else {
+    return make_float4(__bfloat162float(p[0]), __bfloat162float(p[1]),
+                      __bfloat162float(p[2]), __bfloat162float(p[3]));
+  }
+}
+
+template <typename T>
+__device__ __forceinline__ void state_store4(T* p, float4 v, bool aligned = true) {
+  if constexpr (sizeof(T) == sizeof(float)) {
+    if (aligned) *reinterpret_cast<float4*>(p) = v;
+    else { p[0] = v.x; p[1] = v.y; p[2] = v.z; p[3] = v.w; }
+  } else {
+    p[0] = __float2bfloat16(v.x); p[1] = __float2bfloat16(v.y);
+    p[2] = __float2bfloat16(v.z); p[3] = __float2bfloat16(v.w);
+  }
+}
+#endif
 
 // Native replay consumes paged checkpoints and request-row records.
 struct NativeVerify {
@@ -150,7 +210,7 @@ void launch_conv_native(const int64_t* layers, IndexArg lengths,
                         hggcStream_t stream);
 
 void launch_fold(
-    float* h0, const void* rawv, const void* rawk,
+    void* h0, const void* rawv, const void* rawk,
     const float* gk, const float* beta,
     IndexArg slot_idx, IndexArg accept_lens,
     IndexArg track_idx, IndexArg track_step,
@@ -160,12 +220,12 @@ void launch_fold(
     int64_t gk_s0, int64_t gk_s1,
     int64_t beta_s0, int64_t beta_s1,
     int layers, int B, int num_k_heads, int HV, int V, int L,
-    int null_block_id, bool has_track, hggcStream_t stream);
+    int null_block_id, bool has_track, ReplayIO replay, hggcStream_t stream);
 
 void launch_conv_scatter(
     ConvDType dtype, int km1,
     const void* src, void* dst,
-    IndexArg dst_idx, IndexArg step_idx,
+    IndexArg dst_idx, IndexArg step_idx, IndexArg src_idx,
     int layers, int dim, int reqs,
     int64_t src_s0, int64_t src_s1, int64_t src_s2,
     int64_t src_s3, int64_t src_s4,
@@ -321,7 +381,7 @@ void launch_verify(
     const void* g_in, const void* beta_in,
     const float* w_q, const float* w_k, const float* w_v,
     const void* cs_q, const void* cs_k, const void* cs_v,
-    const float* a_log, const float* dt_bias, const float* h0,
+    const float* a_log, const float* dt_bias, const void* h0,
     void* out, void* ic_q, void* ic_k, void* ic_v,
     void* ring_rawv, void* ring_rawk, float* ring_g, float* ring_beta,
     IndexArg slot_idx, IndexArg scratch_idx, IndexArg cu_seqlens,

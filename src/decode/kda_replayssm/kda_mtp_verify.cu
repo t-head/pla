@@ -66,13 +66,16 @@ namespace {
 
 using BF16 = __ppu_bfloat16;
 using pla::kda_mtp::IndexArg;
+using pla::kda_mtp::ring_offset;
+using pla::kda_mtp::state_load4;
 
 // Branch-free: an int64 index's low word (== static_cast<int>, little endian)
 // is int32 element 2*i. A wide/narrow branch made the compiler drain every
 // outstanding scalar load before the next index load, serializing the cold
 // slot / cu_seqlens misses at CTA start.
 __device__ __forceinline__ int index_at(IndexArg idx, int i) {
-  return __ldg(static_cast<const int*>(idx.data) + (i << (idx.wide ? 1 : 0)));
+  return __ldg(static_cast<const int*>(idx.data) +
+               (static_cast<int64_t>(i) * idx.stride << (idx.wide ? 1 : 0)));
 }
 
 // PPU sigmoid uses the hardware __ppu_sgmdf intrinsic; the host-side fallback
@@ -234,7 +237,7 @@ using pla::kda_mtp::ConvStrides;
 using pla::kda_mtp::WindowStrides;
 using pla::kda_mtp::VerifyStrides;
 
-template <int VS, Out MODE, bool NATIVE = false, typename... Args>
+template <int VS, Out MODE, bool NATIVE = false, typename StateT = float, typename... Args>
 __global__ __launch_bounds__(THREADS) void verify_kernel(
     const BF16* __restrict__ x_q, const BF16* __restrict__ x_k,
     const BF16* __restrict__ x_v, const BF16* __restrict__ g_in,
@@ -242,7 +245,7 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
     const float* __restrict__ w_k, const float* __restrict__ w_v,
     const BF16* __restrict__ cs_q, const BF16* __restrict__ cs_k,
     const BF16* __restrict__ cs_v, const float* __restrict__ A_log,
-    const float* __restrict__ dt_bias, const float* __restrict__ h0,
+    const float* __restrict__ dt_bias, const StateT* __restrict__ h0,
     BF16* __restrict__ out, BF16* __restrict__ ic_q,
     BF16* __restrict__ ic_k, BF16* __restrict__ ic_v,
     BF16* __restrict__ ring_rawv, BF16* __restrict__ ring_rawk,
@@ -274,7 +277,7 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
     if constexpr (NATIVE)
       return arg.wide ? static_cast<const int64_t*>(arg.data)[n * arg.stride] :
                         static_cast<const int*>(arg.data)[n * arg.stride];
-    return index_at(arg, n);
+    return pla::kda_mtp::checked_index(arg, n);
   };
   const int64_t begin = read_index(cu_seqlens, i_n);
   const int64_t end = read_index(cu_seqlens, i_n + 1);
@@ -285,8 +288,15 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
         state_slot >= native.slots || begin == end) return;
   }
   const int bos = begin, n_tok = end - begin, slot = state_slot;
-  const int srow = NATIVE ? i_n : index_at(scratch_idx, i_n);
-  const int ring_row = NATIVE ? i_n : slot;
+  const int srow = NATIVE ? i_n : pla::kda_mtp::checked_index(scratch_idx, i_n);
+  const auto& replay = strides.replay;
+  const int ring_row = NATIVE ? i_n : replay.rings.data ? pla::kda_mtp::checked_index(replay.rings, i_n) : slot;
+  if constexpr (!NATIVE) {
+    if (begin < 0 || end < begin || end > replay.tokens || end - begin != T_LOOP ||
+        slot >= replay.state_slots || (slot >= 0 &&
+        (ring_row < 0 || ring_row >= replay.ring_rows ||
+         srow < 0 || srow >= replay.scratch_rows))) return;
+  }
   const long head_off = (long)i_hv * DIM;
 
   // CUDA-graph padding rows: zero the output, touch no cache.
@@ -335,11 +345,12 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
 #pragma unroll
   for (int p = 0; p < PASSES_PB; ++p) {
     const int v = v_local + (i_vs * PASSES_PB + p) * VROWS;
-    const float4* g4 = reinterpret_cast<const float4*>(
-        h0 + (NATIVE ? (long)slot * native.state_slot_stride + (long)i_hv * DIM * DIM :
-                       ((long)slot * H + i_hv) * DIM * DIM) + (long)v * DIM);
+    const StateT* row = h0 + (long)slot *
+        (NATIVE ? native.state_slot_stride : replay.state.slot) +
+        ((long)i_hv * DIM + v) * DIM;
 #pragma unroll
-    for (int i = 0; i < F4_PER_THREAD; ++i) st[p][i] = g4[k_grp + KGRPS * i];
+    for (int i = 0; i < F4_PER_THREAD; ++i)
+      st[p][i] = state_load4(row + 4 * (k_grp + KGRPS * i));
   }
 
   const float exp_A = __expf(A_log[i_hv]);
@@ -373,9 +384,9 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
                                               tok * strides.g + head_off + j]) +
                                               dt_bias[head_off + j])));
       if (ring_writer) {
-        ring_rawk[ro_base + j] = __float2bfloat16(ck);
-        ring_rawv[ro_base + j] = __float2bfloat16(cv);
-        ring_g[ro_base + j] = gk;
+        ring_rawk[NATIVE ? ro_base + j : ring_offset(replay.rawk, 0, ring_row, i_hv, t, j)] = __float2bfloat16(ck);
+        ring_rawv[NATIVE ? ro_base + j : ring_offset(replay.rawv, 0, ring_row, i_hv, t, j)] = __float2bfloat16(cv);
+        ring_g[NATIVE ? ro_base + j : ring_offset(replay.gate, 0, ring_row, i_hv, t, j)] = gk;
       }
 
       sh.q[j] = cq;
@@ -406,7 +417,8 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
     if (tid == 0) {
       sh.beta = ppu_sigmoid(__bfloat162float(beta_in[tok * strides.beta + i_hv]));
       if (ring_writer)
-        ring_beta[((long)ring_row * H + i_hv) * (long)L + t] = sh.beta;
+        ring_beta[NATIVE ? ((long)ring_row * H + i_hv) * L + t :
+                  ring_offset(replay.beta, 0, ring_row, i_hv, t)] = sh.beta;
     }
     __syncthreads();  // phase 1 done writing sh.q/k/v/decay
 
@@ -668,7 +680,8 @@ struct VerifySteps {
   }
 };
 
-template <int STEPS, int VS, bool EAGER, Out MODE, bool NATIVE = false, typename... Args>
+template <int STEPS, int VS, bool EAGER, Out MODE, bool NATIVE = false,
+          typename StateT = float, typename... Args>
 __global__ __launch_bounds__(128) void verify_steps_kernel(
     const BF16* __restrict__ x_q, const BF16* __restrict__ x_k,
     const BF16* __restrict__ x_v, const BF16* __restrict__ g_in,
@@ -682,7 +695,7 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
     float* __restrict__ ring_g, float* __restrict__ ring_beta,
     IndexArg slot_idx, IndexArg scratch_idx, IndexArg cu, int H, int L,
     float scale, float lower_bound, VerifyStrides strides,
-    const float* __restrict__ h0, Args... args) {
+    const StateT* __restrict__ h0, Args... args) {
   static_assert(!NATIVE || MODE == Out::kPlain, "native replay emits plain output");
   static_assert(sizeof...(Args) == (NATIVE || MODE != Out::kPlain ? 1 : 0),
                 "verify takes only the argument for its active layout or epilogue");
@@ -719,6 +732,19 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
     static_assert(VS == 1, "native conditioning owns all four value tiles");
     static_assert(Layout::SUMS >= 4 * STEPS, "native conditioning scratch capacity");
   }
+  const int channel = tid;
+  const long ch = h * DIM + channel;
+  float4 wq, wk, wv;
+  float a_h, bias;
+  const auto load_weights = [&]() {
+    wq = reinterpret_cast<const float4*>(w_q)[ch];
+    wk = reinterpret_cast<const float4*>(w_k)[ch];
+    wv = reinterpret_cast<const float4*>(w_v)[ch];
+    a_h = a_log[h];
+    bias = dt_bias[ch];
+  };
+  // Weight addresses are request-independent; load before bounds checks to hide index latency.
+  if constexpr (!NATIVE) load_weights();
   int slot, bos, n_tok, srow;
   if constexpr (NATIVE) {
     auto read_index = [](IndexArg arg, int i) -> int64_t {
@@ -741,20 +767,22 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
     slot = source <= native.null_block_id ? -1 : static_cast<int>(source);
     srow = n;
   } else {
-    slot = index_at(slot_idx, n);
-    bos = index_at(cu, n);
-    n_tok = index_at(cu, n + 1) - bos;
-    srow = index_at(scratch_idx, n);
+    slot = pla::kda_mtp::checked_index(slot_idx, n);
+    bos = pla::kda_mtp::checked_index(cu, n);
+    const int end = pla::kda_mtp::checked_index(cu, n + 1);
+    if (bos < 0 || end < bos || end > strides.replay.tokens) return;
+    n_tok = end - bos;
+    srow = pla::kda_mtp::checked_index(scratch_idx, n);
   }
-  // The per-channel weights do not depend on the indices: issue them now so
-  // they overlap the index misses instead of joining the slot-dependent loads.
-  const int channel = tid;
-  const long ch = h * DIM + channel;
-  const float4 wq = reinterpret_cast<const float4*>(w_q)[ch];
-  const float4 wk = reinterpret_cast<const float4*>(w_k)[ch];
-  const float4 wv = reinterpret_cast<const float4*>(w_v)[ch];
-  const float a_h = a_log[h];
-  const float bias = dt_bias[ch];
+  const auto& replay = strides.replay;
+  const int ring_row = NATIVE ? n : replay.rings.data ? pla::kda_mtp::checked_index(replay.rings, n) : slot;
+  if constexpr (!NATIVE) {
+    if (bos < 0 || n_tok != STEPS || slot >= replay.state_slots ||
+        (slot >= 0 && (ring_row < 0 || ring_row >= replay.ring_rows ||
+         srow < 0 || srow >= replay.scratch_rows))) return;
+  }
+  // Native preserves the original post-validation weight load.
+  if constexpr (NATIVE) load_weights();
   if (slot < 0) {
     if constexpr (PROTECT) {
       if (native.precision_flags && tid < 4)
@@ -771,15 +799,14 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
     return;
   }
   const int kg = tid % GROUPS, rlocal = tid / GROUPS;
-  const long state_stride = NATIVE ? native.state_slot_stride : (long)H * DIM * DIM;
-  const float4* state = reinterpret_cast<const float4*>(
-      h0 + (long)slot * state_stride + ((long)h * DIM + row0) * DIM);
+  const long state_stride = NATIVE ? native.state_slot_stride : replay.state.slot;
+  const StateT* state = h0 + (long)slot * state_stride + ((long)h * DIM + row0) * DIM;
   float4 early[EARLY > 0 ? EARLY : 1][VECTORS];
 #pragma unroll
   for (int p = 0; p < EARLY; ++p)
 #pragma unroll
     for (int i = 0; i < VECTORS; ++i)
-      early[p][i] = state[(rlocal + p * PASS_ROWS) * (DIM / 4) + kg + GROUPS * i];
+      early[p][i] = state_load4(state + (rlocal + p * PASS_ROWS) * DIM + 4 * (kg + GROUPS * i));
 
   __shared__ float partial[WARPS][Layout::SUMS];
   __shared__ float total[Layout::TOTAL];
@@ -831,10 +858,12 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
       const float b = ppu_sigmoid(beta_input);
       if (channel == 0) total[Layout::BETA_OFF + step] = b;
       if (writer) {
-        const long ri = ((long)(NATIVE ? n : slot) * H + h) * L * DIM + step * DIM + channel;
-        rawk[ri] = __float2bfloat16(k[step]);
-        rawv[ri] = __float2bfloat16(v[step]);
-        ring_g[ri] = g;
+        const long ri = ((long)n * H + h) * L * DIM + step * DIM + channel;
+        // Stepwise dispatch validates dense inner strides and preserves independent row pitches.
+        const long inner = (long)h * L * DIM + step * DIM + channel;
+        rawk[NATIVE ? ri : (long)ring_row * replay.rawk.row + inner] = __float2bfloat16(k[step]);
+        rawv[NATIVE ? ri : (long)ring_row * replay.rawv.row + inner] = __float2bfloat16(v[step]);
+        ring_g[NATIVE ? ri : (long)ring_row * replay.gate.row + inner] = g;
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
           ic_q[srow * strides.ic_q.row + step * strides.ic_q.step +
@@ -847,7 +876,9 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
               ch * strides.ic_v.channel + j * strides.ic_v.window] =
               __float2bfloat16(cv[j]);
         }
-        if (channel == 0) ring_beta[((long)(NATIVE ? n : slot) * H + h) * L + step] = b;
+        if (channel == 0)
+          ring_beta[NATIVE ? ((long)n * H + h) * L + step :
+                    (long)ring_row * replay.beta.row + (long)h * L + step] = b;
       }
     }
   }
@@ -958,7 +989,7 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
       for (int i = 0; i < VECTORS; ++i) {
         loaded[pair][i] = p < EARLY
             ? early[p < EARLY ? p : 0][i]
-            : state[(rlocal + p * PASS_ROWS) * (DIM / 4) + kg + GROUPS * i];
+            : state_load4(state + (rlocal + p * PASS_ROWS) * DIM + 4 * (kg + GROUPS * i));
         if constexpr (PROTECT) {
           if (native.precision_flags) {
             const float4 s = loaded[pair][i];
@@ -1296,13 +1327,13 @@ __global__ __launch_bounds__(128) void verify_precise_native(
 namespace pla {
 namespace kda_mtp {
 namespace {
-template <int VS, Out MODE>
+template <typename StateT, int VS, Out MODE>
 void launch_verify_vsplit(
     const void* x_q, const void* x_k, const void* x_v,
     const void* g_in, const void* beta_in,
     const float* w_q, const float* w_k, const float* w_v,
     const void* cs_q, const void* cs_k, const void* cs_v,
-    const float* a_log, const float* dt_bias, const float* h0,
+    const float* a_log, const float* dt_bias, const void* h0,
     void* out, void* ic_q, void* ic_k, void* ic_v,
     void* ring_rawv, void* ring_rawk, float* ring_g, float* ring_beta,
     IndexArg slot_idx, IndexArg scratch_idx, IndexArg cu_seqlens,
@@ -1316,7 +1347,7 @@ void launch_verify_vsplit(
       static_cast<const BF16*>(x_v), static_cast<const BF16*>(g_in),           \
       static_cast<const BF16*>(beta_in), w_q, w_k, w_v,                        \
       static_cast<const BF16*>(cs_q), static_cast<const BF16*>(cs_k),          \
-      static_cast<const BF16*>(cs_v), a_log, dt_bias, h0,                      \
+      static_cast<const BF16*>(cs_v), a_log, dt_bias, static_cast<const StateT*>(h0), \
       static_cast<BF16*>(out), static_cast<BF16*>(ic_q),                       \
       static_cast<BF16*>(ic_k), static_cast<BF16*>(ic_v),                      \
       static_cast<BF16*>(ring_rawv), static_cast<BF16*>(ring_rawk),            \
@@ -1324,16 +1355,16 @@ void launch_verify_vsplit(
       H, t_loop, ring_len, scale, lower_bound, strides
   if constexpr (MODE == Out::kPlain) {
     if (smem > 48 * 1024) {
-      hggcFuncSetAttribute(verify_kernel<VS, MODE>,
+      hggcFuncSetAttribute(verify_kernel<VS, MODE, false, StateT>,
                            hggcFuncAttributeMaxDynamicSharedMemorySize, smem);
     }
-    verify_kernel<VS, MODE><<<grid, THREADS, smem, stream>>>(PLA_VERIFY_GENERIC_ARGS);
+    verify_kernel<VS, MODE, false, StateT><<<grid, THREADS, smem, stream>>>(PLA_VERIFY_GENERIC_ARGS);
   } else {
     if (smem > 48 * 1024) {
-      hggcFuncSetAttribute(verify_kernel<VS, MODE, false, OnormArgs>,
+      hggcFuncSetAttribute(verify_kernel<VS, MODE, false, StateT, OnormArgs>,
                            hggcFuncAttributeMaxDynamicSharedMemorySize, smem);
     }
-    verify_kernel<VS, MODE, false, OnormArgs><<<grid, THREADS, smem, stream>>>(
+    verify_kernel<VS, MODE, false, StateT, OnormArgs><<<grid, THREADS, smem, stream>>>(
         PLA_VERIFY_GENERIC_ARGS, onorm);
   }
 #undef PLA_VERIFY_GENERIC_ARGS
@@ -1341,13 +1372,13 @@ void launch_verify_vsplit(
 
 // The plain output keeps its original instantiation; a normed output is staged
 // in fp32 for onorm_kernel.
-template <int VS, typename... Args>
+template <typename StateT, int VS, typename... Args>
 void launch_verify_generic(const OnormArgs& onorm, hggcStream_t stream,
                            Args... args) {
   if (onorm.gate == nullptr)
-    launch_verify_vsplit<VS, Out::kPlain>(args..., onorm, stream);
+    launch_verify_vsplit<StateT, VS, Out::kPlain>(args..., onorm, stream);
   else
-    launch_verify_vsplit<VS, Out::kStage>(args..., onorm, stream);
+    launch_verify_vsplit<StateT, VS, Out::kStage>(args..., onorm, stream);
 }
 
 void launch_onorm(void* out, const OnormArgs& onorm, int rows, int H,
@@ -1384,12 +1415,13 @@ bool verify_steps_eager_at(int64_t ctas, int device) {
 }
 }  // namespace
 
-void launch_verify(
+template <typename StateT>
+void launch_verify_typed(
     const void* x_q, const void* x_k, const void* x_v,
     const void* g_in, const void* beta_in,
     const float* w_q, const float* w_k, const float* w_v,
     const void* cs_q, const void* cs_k, const void* cs_v,
-    const float* a_log, const float* dt_bias, const float* h0,
+    const float* a_log, const float* dt_bias, const void* h0,
     void* out, void* ic_q, void* ic_k, void* ic_v,
     void* ring_rawv, void* ring_rawk, float* ring_g, float* ring_beta,
     IndexArg slot_idx, IndexArg scratch_idx, IndexArg cu_seqlens,
@@ -1399,7 +1431,8 @@ void launch_verify(
   const bool norm = onorm.gate != nullptr;
   const int rows = N * t_loop * H;
   int device = -1;
-  if (use_verify_fast(H, N, t_loop) && hggcGetDevice(&device) == hggcSuccess &&
+  if (strides.replay.dense_rings && use_verify_fast(H, N, t_loop) &&
+      hggcGetDevice(&device) == hggcSuccess &&
       reinterpret_cast<uintptr_t>(w_q) % 16 == 0 &&
       reinterpret_cast<uintptr_t>(w_k) % 16 == 0 &&
       reinterpret_cast<uintptr_t>(w_v) % 16 == 0) {
@@ -1415,14 +1448,14 @@ void launch_verify(
       static_cast<BF16*>(ic_k), static_cast<BF16*>(ic_v),                      \
       static_cast<BF16*>(ring_rawv), static_cast<BF16*>(ring_rawk),            \
       ring_g, ring_beta, slot_idx, scratch_idx, cu_seqlens,                    \
-      H, ring_len, scale, lower_bound, strides, h0
+      H, ring_len, scale, lower_bound, strides, static_cast<const StateT*>(h0)
 #define PLA_VERIFY_STEPS_MODES(STEPS, VS, EAGER, NORM_MODE)                    \
   {                                                                            \
     if (norm)                                                                  \
-      verify_steps_kernel<STEPS, VS, EAGER, NORM_MODE, false, OnormArgs>       \
+      verify_steps_kernel<STEPS, VS, EAGER, NORM_MODE, false, StateT, OnormArgs> \
           <<<dim3(H, N, VS), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);  \
     else                                                                       \
-      verify_steps_kernel<STEPS, VS, EAGER, Out::kPlain>                       \
+      verify_steps_kernel<STEPS, VS, EAGER, Out::kPlain, false, StateT>          \
           <<<dim3(H, N, VS), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);         \
   }
 #define PLA_VERIFY_STEPS_LAUNCH(STEPS)                                         \
@@ -1468,12 +1501,35 @@ void launch_verify(
   }
   const bool split2 = CAN_SPLIT2 && vsplit == 2;
   if (split2) {
-    if constexpr (CAN_SPLIT2) launch_verify_generic<2>(PLA_VERIFY_ARGS);
+    if constexpr (CAN_SPLIT2) launch_verify_generic<StateT, 2>(PLA_VERIFY_ARGS);
   } else {
-    launch_verify_generic<1>(PLA_VERIFY_ARGS);
+    launch_verify_generic<StateT, 1>(PLA_VERIFY_ARGS);
   }
 #undef PLA_VERIFY_ARGS
   if (norm) launch_onorm(out, onorm, rows, H, stream);
+}
+
+void launch_verify(
+    const void* x_q, const void* x_k, const void* x_v,
+    const void* g_in, const void* beta_in,
+    const float* w_q, const float* w_k, const float* w_v,
+    const void* cs_q, const void* cs_k, const void* cs_v,
+    const float* a_log, const float* dt_bias, const void* h0,
+    void* out, void* ic_q, void* ic_k, void* ic_v,
+    void* ring_rawv, void* ring_rawk, float* ring_g, float* ring_beta,
+    IndexArg slot_idx, IndexArg scratch_idx, IndexArg cu_seqlens,
+    int H, int N, int t_loop, int ring_len,
+    float scale, float lower_bound, VerifyStrides strides,
+    const OnormArgs& onorm, hggcStream_t stream) {
+#define PLA_TYPED_VERIFY_ARGS x_q, x_k, x_v, g_in, beta_in, w_q, w_k, w_v, \
+    cs_q, cs_k, cs_v, a_log, dt_bias, h0, out, ic_q, ic_k, ic_v, \
+    ring_rawv, ring_rawk, ring_g, ring_beta, slot_idx, scratch_idx, cu_seqlens, \
+    H, N, t_loop, ring_len, scale, lower_bound, strides, onorm, stream
+  if (strides.replay.dtype == StateDType::kBFloat16)
+    launch_verify_typed<BF16>(PLA_TYPED_VERIFY_ARGS);
+  else
+    launch_verify_typed<float>(PLA_TYPED_VERIFY_ARGS);
+#undef PLA_TYPED_VERIFY_ARGS
 }
 
 void launch_verify_native(
