@@ -614,7 +614,9 @@ inline void launch_project_verify_steps(const VerifyLite& p, hggcStream_t stream
     }
   }
   // Few heads are latency bound and prefetch everything; many heads are occupancy bound.
-  const bool eager = head_work < 512;
+  // T4's history prefetch reaches its register-limited second wave earlier.
+  // Keep narrow grids eager; use the existing lean preparation for larger T4 grids.
+  const bool eager = head_work < (T == 4 ? 384 : 512);
   if (i32) {
     if (!eager)
       project_verify_prepare_lean_kernel<T, true><<<prepare_grid, 128, shared, stream>>>(p);
