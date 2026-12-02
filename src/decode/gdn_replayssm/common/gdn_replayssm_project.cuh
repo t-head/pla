@@ -616,7 +616,12 @@ inline void launch_project_verify_steps(const VerifyLite& p, hggcStream_t stream
   // Few heads are latency bound and prefetch everything; many heads are occupancy bound.
   // T4's history prefetch reaches its register-limited second wave earlier.
   // Keep narrow grids eager; use the existing lean preparation for larger T4 grids.
-  const bool eager = head_work < (T == 4 ? 384 : 512);
+  int eager_limit = T == 4 ? 384 : 512;
+  if constexpr (T == 3) {
+    if (i32 && p.tf32 && !p.exact && p.capacity == 16 && p.flush.data && p.flush.dtype == I8)
+      eager_limit = 384;
+  }
+  const bool eager = head_work < eager_limit;
   if (i32) {
     if (!eager)
       project_verify_prepare_lean_kernel<T, true><<<prepare_grid, 128, shared, stream>>>(p);
@@ -624,6 +629,13 @@ inline void launch_project_verify_steps(const VerifyLite& p, hggcStream_t stream
       project_verify_prepare_kernel<T, 16, true><<<prepare_grid, 128, shared, stream>>>(p);
     else
       project_verify_prepare_kernel<T, 32, true><<<prepare_grid, 128, shared, stream>>>(p);
+    if constexpr (T == 3 || T == 4) {
+      if (p.tf32 && !p.exact && p.capacity == 16 && p.flush.data && p.flush.dtype == I8) {
+        if (eager) project_verify_project_kernel<T, true, true, true><<<project_grid, 128, 0, stream>>>(p);
+        else project_verify_project_kernel<T, true, false, true><<<project_grid, 128, 0, stream>>>(p);
+        return;
+      }
+    }
     if (eager) project_verify_project_kernel<T, true, true><<<project_grid, 128, 0, stream>>>(p);
     else project_verify_project_kernel<T, true, false><<<project_grid, 128, 0, stream>>>(p);
   } else {

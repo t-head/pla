@@ -955,6 +955,27 @@ class DeviceContracts(unittest.TestCase):
                         self.launch_verify(b)
                     self.check_verify(b, launch=graph.replay)
 
+    def test_t3_large_project_matches_fp64_and_graph(self):
+        for batch, heads, value_heads in ((20, 8, 24), (69, 4, 12), (137, 2, 6)):
+            for precision in ("ieee", "tf32"):
+                with self.subTest(B=batch, H=heads, HV=value_heads, dot=precision):
+                    lengths = [3 if row % 3 == 0 else 1 if row % 3 == 1 else 0
+                               for row in range(batch)]
+                    d = self.case(B=batch, H=heads, HV=value_heads, K=128, V=128,
+                                  T=3, history=3, lengths=lengths, dtype="bfloat16")
+                    b = self.verify_bundle(d, policy=self.api.NumericPolicy(dot_precision=precision))
+                    count = self.api.gdn_replay_workspace_elements(
+                        b["inputs"], b["state"], b["history"], b["mapping"], 3)
+                    self.assertEqual(count, batch * value_heads * 4 * 3 * 128)
+                    b["workspace"] = self.t.empty(count, dtype=self.t.float32, device=self.device)
+                    self.check_verify(b)
+                    stream = self.t.cuda.Stream(device=self.device)
+                    stream.wait_stream(self.t.cuda.current_stream(self.device))
+                    graph = self.t.cuda.CUDAGraph()
+                    with self.t.cuda.graph(graph, stream=stream):
+                        self.launch_verify(b)
+                    self.check_verify(b, launch=graph.replay)
+
     def test_workspace_dispatch_uses_head_work_not_batch_alone(self):
         counts = []
         for batch, heads, value_heads in ((8, 16, 32), (32, 4, 8), (128, 1, 2)):

@@ -6,7 +6,7 @@
 namespace pla::gdn_replayssm {
 
 struct Cursors {
-  Tensor wp, base, flush, accepted, replay;
+  Tensor wp, base, flush, accepted, replay, slots;
   int batch, replay_slots, capacity, max_steps, buffer_len, null_slot;
   bool fold_every_commit;
 };

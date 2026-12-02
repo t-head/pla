@@ -14,12 +14,12 @@ constexpr int SGLANG_METADATA_THREADS = 32;
 __global__ __launch_bounds__(SGLANG_METADATA_THREADS) void sglang_cursors_i32_kernel(
     int32_t* write_pos, int32_t* cache_base, int8_t* is_flush,
     const int32_t* num_accepted, const int32_t* replay_indices,
-    int batch, int replay_slots, int null_slot, int max_steps, int capacity,
+    const int32_t* state_indices, int batch, int replay_slots, int null_slot, int max_steps, int capacity,
     int buffer_len, int flush_threshold) {
   const int row = threadIdx.x;
   if (row >= batch) return;
+  if (state_indices[row] <= null_slot) return;
   const int replay = replay_indices[row];
-  if (replay <= null_slot) return;
   assert(replay >= 0 && replay < replay_slots);
   const int accepted = num_accepted[row];
   const int pos = write_pos[replay];
@@ -58,13 +58,15 @@ inline bool contiguous_metadata(const Tensor& tensor, DType dtype) {
 inline bool launch_contiguous_sglang_cursors(const Cursors& p, hggcStream_t stream) {
   if (p.batch > SGLANG_METADATA_THREADS || !contiguous_metadata(p.wp, I32) ||
       !contiguous_metadata(p.base, I32) || !contiguous_metadata(p.flush, I8) ||
-      !contiguous_metadata(p.accepted, I32) || !contiguous_metadata(p.replay, I32))
+      !contiguous_metadata(p.accepted, I32) || !contiguous_metadata(p.replay, I32) ||
+      !contiguous_metadata(p.slots, I32))
     return false;
   const int flush_threshold = p.fold_every_commit ? 0 : p.capacity - 2 * p.max_steps;
   sglang_cursors_i32_kernel<<<1, SGLANG_METADATA_THREADS, 0, stream>>>(
       static_cast<int32_t*>(p.wp.data), static_cast<int32_t*>(p.base.data),
       static_cast<int8_t*>(p.flush.data), static_cast<const int32_t*>(p.accepted.data),
-      static_cast<const int32_t*>(p.replay.data), p.batch, p.replay_slots, p.null_slot,
+      static_cast<const int32_t*>(p.replay.data), static_cast<const int32_t*>(p.slots.data),
+      p.batch, p.replay_slots, p.null_slot,
       p.max_steps, p.capacity, p.buffer_len, flush_threshold);
   return true;
 }

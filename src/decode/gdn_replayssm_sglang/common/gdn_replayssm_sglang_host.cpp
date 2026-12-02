@@ -70,12 +70,14 @@ void commit(T state, T d, T keys, T g, OptionalTensor dr, OptionalTensor kr,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void cursors(T wp, T base, T flush, T accepted, T indices, int64_t length,
-             int64_t max_steps, bool fold_every_commit,
+void cursors(T wp, T base, T flush, T accepted, T indices, T slots,
+             int64_t length, std::optional<int64_t> max_steps, bool fold_every_commit,
              std::optional<int64_t> buffer_len, int64_t null_slot) {
   replay::Cursors p{};
   p.capacity = capacity(length, "max_cache_len");
-  p.max_steps = window(max_steps, length);
+  TORCH_CHECK(fold_every_commit || max_steps.has_value(),
+              "the lazy fold needs max_spec_len for its early flush");
+  p.max_steps = fold_every_commit ? p.capacity : window(*max_steps, length);
   p.buffer_len = capacity(buffer_len.value_or(length), "cache_buf_len");
   TORCH_CHECK(p.buffer_len >= p.capacity, "cache_buf_len must be >= max_cache_len");
   p.null_slot = null_index(null_slot);
@@ -86,7 +88,9 @@ void cursors(T wp, T base, T flush, T accepted, T indices, int64_t length,
   p.flush = check.tensor(flush, "is_flush", 1, 0, Kind::Flush, true);
   p.accepted = check.tensor(accepted, "num_accepted", 1, 0, Kind::Index);
   p.replay = check.tensor(indices, "replay_indices", 1, 0, Kind::Index);
+  p.slots = check.tensor(slots, "state_batch_indices", 1, 0, Kind::Index);
   p.batch = integer(indices.size(0), "batch");
+  shape(slots, {p.batch}, "state_batch_indices");
   p.replay_slots = integer(wp.size(0), "replay slots");
   shape(base, {p.replay_slots}, "cache_base");
   shape(flush, {p.replay_slots}, "is_flush");

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compact Replay API tests: adjacent upstream cases + NEW independent FP64 oracle.
 
-SGLang @40a64e1 has no direct numerical UT for these three public functions.
+Pinned SGLang @0b282374 exposes four public functions, including after_verify.
+The numerical oracle and helper contract tests are independent local coverage.
 This is NOT a complete extraction. Fold64 slots/acceptance/strides/null/tracking/
 256 rounds and the two GQA128 configurations are adapted from adjacent tests.
 Raw-fold's 2*FP32-eps tolerance is intentionally NOT claimed for compact math.
@@ -31,7 +32,7 @@ from reference import (  # noqa: E402
     oracle_cursor, oracle_decode, recurrent_step, restore_mutated,
     snapshot_mutated, strided_int, torch_module,
 )
-from upstream import check_source, load_upstream  # noqa: E402
+from upstream import check_source, load_conv_scatter, load_upstream  # noqa: E402
 
 OPTIONS = argparse.Namespace(device=None, sglang_root=None)
 
@@ -46,7 +47,7 @@ class StaticTests(unittest.TestCase):
             self.assertIn("SPDX-License-Identifier: Apache-2.0", source)
 
     def test_provenance_and_fixed_budgets(self):
-        self.assertEqual(SOURCE_COMMIT, "40a64e1b5ba00c73b7f8a123a903a2123b7d467c")
+        self.assertEqual(SOURCE_COMMIT, "0b2823747c9e6efef72a885986ce2cb306e42a9b")
         self.assertEqual(len(SOURCE_SHA256), 64)
         self.assertEqual(len(ADJACENT_TESTS), 2)
         self.assertEqual(TOLERANCES["float32"]["output"], (1e-4, 1e-3))
@@ -59,6 +60,7 @@ class StaticTests(unittest.TestCase):
         # Includes zero acceptance on a current flush: wp becomes zero, but base
         # does NOT move. Replay index, not physical state index, owns cursors.
         data = dict(case=Case(), replay_indices=[3, 1, -1, 2],
+                    ssm_state_indices=[5, 2, -1, 7],
                     accept_lens=[0, 1, 4, 4], write_pos=[99, 8, 4, 7],
                     cache_base=[99, 14, 14, 14], is_flush=[0, 1, 0, 1], null_block_id=-1)
         oracle_cursor(data)
@@ -180,7 +182,7 @@ class DeviceTests(unittest.TestCase):
         for row in range(c.B):
             slot, replay = int(data["ssm_state_indices"][row]), int(data["replay_indices"][row])
             if operation == "cursor":
-                if replay > data["null_block_id"]:
+                if slot > data["null_block_id"]:
                     for name in ("write_pos", "cache_base", "is_flush"):
                         masks[name][replay] = True
                 continue
@@ -241,12 +243,21 @@ class DeviceTests(unittest.TestCase):
                     self.assert_close(actual[hi].double() + actual[lo].double(),
                                       expected[hi].double() + expected[lo].double(), actual["case"].dtype)
 
+    def upstream_fixture(self, data):
+        # Original wrappers do not pass cursor-vector strides. Use the same
+        # logical cursor values in their supported contiguous layout; CUDA
+        # retains the original strided fixture and all untouched-cell canaries.
+        direct = clone_tree(data)
+        for name in ("write_pos", "cache_base", "is_flush"):
+            direct[name] = direct[name].contiguous()
+        return direct
+
     def run_decode(self, data, mode="verify", normalize=True, scale=None):
         self.writable = self.write_masks(data, "decode", mode)
         before = snapshot_mutated(data)
         expected = clone_tree(data)
         oracle_decode(expected, mode=mode, normalize=normalize, scale=scale)
-        direct = clone_tree(data) if self.upstream and data["q"].numel() else None
+        direct = self.upstream_fixture(data) if self.upstream and data["q"].numel() else None
         if self.upstream and not data["q"].numel():
             self.differential_exclusions.add("zero-token verify: original Triton makes unmasked Q/K loads and faults; CUDA is checked against the oracle")
         for layer in range(data["case"].layers):
@@ -264,7 +275,7 @@ class DeviceTests(unittest.TestCase):
     def run_cursor(self, data, fold_every=False, cache_buf_len=None):
         self.writable = self.write_masks(data, "cursor")
         before = snapshot_mutated(data)
-        expected, direct = clone_tree(data), clone_tree(data) if self.upstream else None
+        expected, direct = clone_tree(data), self.upstream_fixture(data) if self.upstream else None
         oracle_cursor(expected, fold_every=fold_every, cache_buf_len=cache_buf_len)
         self.api.commit_gdn_replayssm_spec(**cursor_kwargs(data, fold_every=fold_every, cache_buf_len=cache_buf_len))
         self.compare(data, expected, before)
@@ -275,7 +286,7 @@ class DeviceTests(unittest.TestCase):
     def run_compact(self, data, track=None, steps=None, residual=True):
         self.writable = self.write_masks(data, "compact", track=track, steps=steps)
         before = snapshot_mutated(data)
-        expected, direct = clone_tree(data), clone_tree(data) if self.upstream and data["case"].B else None
+        expected, direct = clone_tree(data), self.upstream_fixture(data) if self.upstream and data["case"].B else None
         if self.upstream and not data["case"].B:
             self.differential_exclusions.add("zero-row compact commit: original uses a zero-dimensional grid; CUDA is checked against the oracle")
         oracle_compact(expected, track, steps, residual=residual)
@@ -316,6 +327,49 @@ class DeviceTests(unittest.TestCase):
                 data["is_flush"][data["replay_indices"][1::7].long()] = 1
                 data["ssm_state_indices"][3] = -1
                 self.run_decode(data)
+
+    def test_t3_t4_i32_i8_projection_matches_fp64_and_graph(self):
+        t = self.torch
+        # Cover T3 eager/lean and T4 compat/eager/lean with the actual SGLang ABI.
+        shapes = ((32, 2, 6, 3), (63, 2, 6, 3), (64, 2, 6, 3),
+                  (20, 8, 24, 3), (85, 2, 6, 3), (69, 4, 12, 3),
+                  (32, 2, 6, 4), (48, 2, 6, 4), (64, 2, 8, 4))
+        for batch, heads, value_heads, width in shapes:
+            for precision in ("tf32", "ieee"):
+                with self.subTest(B=batch, H=heads, HV=value_heads, T=width, dot=precision):
+                    data = make_case(Case(B=batch, H=heads, HV=value_heads, K=128, V=128,
+                                          T=width, L=16, layers=1), device=self.device,
+                                     strided=False, lengths=[row % (width + 1) for row in range(batch)])
+                    data["is_flush"][data["replay_indices"][1::7].long()] = 1
+                    data["ssm_state_indices"][3] = -1
+                    for name in ("ssm_state_indices", "replay_indices", "query_start_loc",
+                                 "write_pos", "cache_base"):
+                        self.assertEqual(data[name].dtype, t.int32)
+                        self.assertTrue(data[name].is_contiguous())
+                    self.assertEqual(data["is_flush"].dtype, t.int8)
+                    self.assertEqual(data["checkpoint_state"].dtype, t.float32)
+                    self.assertEqual(data["checkpoint_state"].data_ptr() % 16, 0)
+                    self.assertIsNone(data["beta_cache"])
+                    self.writable = self.write_masks(data, "decode", "verify")
+                    before = snapshot_mutated(data)
+                    expected = clone_tree(data)
+                    oracle_decode(expected, mode="verify")
+                    kwargs = decode_kwargs(data, mode="verify")
+                    kwargs["dot_precision"] = precision
+                    self.api.gdn_replayssm_spec_decode(**kwargs)
+                    t.cuda.synchronize(self.device)
+                    self.compare(data, expected, before)
+                    restore_mutated(data, before)
+                    stream = t.cuda.Stream(device=self.device)
+                    stream.wait_stream(t.cuda.current_stream(self.device))
+                    graph = t.cuda.CUDAGraph()
+                    with t.cuda.graph(graph, stream=stream):
+                        self.api.gdn_replayssm_spec_decode(**kwargs)
+                    for _ in range(2):
+                        restore_mutated(data, before)
+                        graph.replay()
+                        t.cuda.synchronize(self.device)
+                        self.compare(data, expected, before)
 
     def test_asymmetric_state_layout_and_spec_lengths(self):
         # New cases, not claimed as upstream UT extraction. V != K catches an
@@ -406,6 +460,7 @@ class DeviceTests(unittest.TestCase):
                 data["write_pos"].fill_(8)
                 data["is_flush"][int(data["replay_indices"][0])] = 1
                 self.run_cursor(data, fold_every, buffer_len)
+                data["ssm_state_indices"][1] = -1
                 data["replay_indices"][1] = -1
                 self.run_cursor(data, fold_every, buffer_len)
         data = make_case(device=self.device)
@@ -415,6 +470,136 @@ class DeviceTests(unittest.TestCase):
         data["accept_lens"].fill_(1)
         self.run_cursor(data)
 
+    def test_pr_cursor_state_mask_replay_zero_and_none(self):
+        t = self.torch
+        for strided in (False, True):
+            for fold_every in (False, True):
+                with self.subTest(strided=strided, fold_every=fold_every):
+                    data = make_case(device=self.device, strided=strided)
+                    data["null_block_id"] = 0
+                    data["ssm_state_indices"].copy_(t.tensor([5, 0, -1], device=self.device))
+                    data["replay_indices"].copy_(t.tensor([0, 4, -1], device=self.device))
+                    data["accept_lens"].fill_(2)
+                    self.run_cursor(data, fold_every=fold_every)
+                    self.assertEqual(int(data["write_pos"][0]), 5)
+                    self.assertEqual(int(data["write_pos"][4]), 3)
+
+    def test_pr_minimum_ring_verify_fold_and_graph(self):
+        t = self.torch
+        for width in (9, 12, 16):
+            for strided in (False, True):
+                with self.subTest(width=width, strided=strided):
+                    data = make_case(Case(B=2, H=1, HV=2, K=64, V=64, T=width,
+                                          L=16, history=0, layers=2),
+                                     device=self.device, strided=strided)
+                    self.run_decode(data)
+                    before = snapshot_mutated(data)
+                    expected = clone_tree(data)
+                    self.writable = self.write_masks(data, "cursor")
+                    oracle_cursor(expected, fold_every=True)
+                    for name, mask in self.write_masks(expected, "compact").items():
+                        self.writable[name] |= mask
+                    oracle_compact(expected)
+
+                    def launch():
+                        self.api.commit_gdn_replayssm_spec(**cursor_kwargs(data, fold_every=True))
+                        self.api.commit_gdn_replayssm_circular(**compact_kwargs(data))
+
+                    launch()
+                    t.cuda.synchronize()
+                    self.compare(data, expected, before)
+                    restore_mutated(data, before)
+                    graph = t.cuda.CUDAGraph()
+                    with t.cuda.graph(graph):
+                        launch()
+                    for _ in range(3):
+                        restore_mutated(data, before)
+                        graph.replay()
+                        t.cuda.synchronize()
+                        self.compare(data, expected, before)
+
+    def test_pr_after_verify_conv_track_src_and_graph(self):
+        if OPTIONS.sglang_root is None:
+            self.skipTest("real upstream conv scatter NOT_RUN: no --sglang-root")
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        t = self.torch
+        scatter = load_conv_scatter(OPTIONS.sglang_root)
+        data = make_case(Case(H=1, HV=2, K=64, V=64, history=0, layers=2), device=self.device)
+        data["ssm_state_indices"][1] = -1
+        data["accept_lens"].copy_(t.tensor([2, 0, 4], device=self.device))
+        self.run_decode(data)
+        before = snapshot_mutated(data)
+        track = strided_int([1, -1, 3], self.device)
+        steps = strided_int([0, -1, 1], self.device)
+        last = strided_int([1, -1, 3], self.device)
+        src = strided_int([2, 0, 1], self.device)
+        expected = clone_tree(data)
+        self.writable = self.write_masks(data, "cursor")
+        oracle_cursor(expected, fold_every=True)
+        for name, mask in self.write_masks(expected, "compact", track=track, steps=steps).items():
+            self.writable[name] |= mask
+        oracle_compact(expected, track, steps)
+        conv, windows = [], []
+        for dim in (65, 129):
+            backing = t.arange(2 * 5 * dim * 6, dtype=t.float32, device=self.device).reshape(2, 5, dim, 6)
+            window = backing.as_strided((2, 5, 4, dim, 3),
+                                        (backing.stride(0), backing.stride(1), 1, 6, 1))
+            pool = t.full((2, data["checkpoint_state"].shape[1], dim, 3), -17,
+                          dtype=t.float32, device=self.device)
+            conv.append(pool)
+            windows.append(window)
+        conv_before = [p.clone() for p in conv]
+        conv_expected = [p.clone() for p in conv]
+        for pool, window in zip(conv_expected, windows):
+            for mapping, positions in ((data["ssm_state_indices"], last), (track, steps)):
+                for row in range(data["case"].B):
+                    slot, step = int(mapping[row]), int(positions[row])
+                    if slot >= 0 and step >= 0:
+                        pool[:, slot].copy_(window[:, int(src[row]), step])
+        ple = t.full((7,), 37, dtype=t.int32, device=self.device)
+        state = SimpleNamespace(temporal=data["checkpoint_state"], replayssm_d=data["d_cache"],
+                                replayssm_k=data["k_cache"], replayssm_g=data["g_cache"],
+                                replayssm_rawv=data["rawv_cache"], replayssm_rawk=data["rawk_cache"],
+                                conv=conv, intermediate_conv_window=windows, ple=ple)
+        kwargs = dict(spec_state=state, write_pos=data["write_pos"], cache_base=data["cache_base"],
+                      is_flush=data["is_flush"], state_batch_indices=data["ssm_state_indices"],
+                      replay_indices=data["replay_indices"], accept_lens=data["accept_lens"],
+                      last_correct_step_indices=last, fold_every_commit=True,
+                      mamba_track_indices=track, mamba_steps_to_track=steps, src_indices_raw=src)
+
+        def restore():
+            restore_mutated(data, before)
+            for pool, saved in zip(conv, conv_before):
+                pool.copy_(saved)
+
+        def compare():
+            self.compare(data, expected, before)
+            for pool, wanted in zip(conv, conv_expected):
+                self.assertTrue(t.equal(pool, wanted))
+            self.assertTrue(t.equal(ple, t.full_like(ple, 37)))
+
+        name = "sglang.kernels.ops.mamba.mamba_state_scatter_triton"
+        with patch.dict(sys.modules, {name: scatter}):
+            self.api.commit_gdn_replayssm_after_verify(**kwargs)
+            t.cuda.synchronize()
+            compare()
+            if self.upstream is not None:
+                restore()
+                self.upstream.commit_gdn_replayssm_after_verify(**kwargs)
+                t.cuda.synchronize()
+                compare()
+            restore()
+            graph = t.cuda.CUDAGraph()
+            with t.cuda.graph(graph):
+                self.api.commit_gdn_replayssm_after_verify(**kwargs)
+            for _ in range(3):
+                restore()
+                graph.replay()
+                t.cuda.synchronize()
+                compare()
+
     def test_contiguous_metadata_zero_accept_flush_and_wrap(self):
         data = make_case(device=self.device, strided=False)
         t = self.torch
@@ -422,6 +607,7 @@ class DeviceTests(unittest.TestCase):
         data["accept_lens"].copy_(t.tensor([0, 1, 4], device=self.device))
         data["write_pos"].fill_(8)
         data["is_flush"][zero] = 1
+        data["ssm_state_indices"][1] = -1
         data["replay_indices"][1] = -1
         self.run_cursor(data)
         self.assertEqual(int(data["write_pos"][zero]), 0)
@@ -562,7 +748,7 @@ class DeviceTests(unittest.TestCase):
 
     def test_gqa128_40_rounds(self):
         # Adjacent linear test's shape/40-step coverage, adapted to T=4 compact
-        # windows. Its L=1 semantics cannot represent compact's L>=2*T contract.
+        # windows. Its L=1 semantics cannot represent compact's L>=T contract.
         for name in ("gqa128", "gqa128-wide"):
             for dtype in TOLERANCES:
                 for L in (16, 32):

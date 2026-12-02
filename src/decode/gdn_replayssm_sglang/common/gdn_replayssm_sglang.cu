@@ -190,8 +190,8 @@ __global__ void finish_kernel(Commit p) {
 __global__ void cursor_kernel(Cursors p) {
   const int row = blockIdx.x * blockDim.x + threadIdx.x;
   if (row >= p.batch) return;
+  if (index(p.slots, row) <= p.null_slot) return;
   const int64_t replay = index(p.replay, row);
-  if (replay <= p.null_slot) return;
   assert(replay >= 0 && replay < p.replay_slots);
   const int wp = bounded_index(p.wp, replay, 0, p.capacity);
   const int accepted = bounded_index(p.accepted, row, 0, p.max_steps);

@@ -13,6 +13,7 @@ __all__ = [
     "gdn_replayssm_spec_decode",
     "commit_gdn_replayssm_spec",
     "commit_gdn_replayssm_circular",
+    "commit_gdn_replayssm_after_verify",
 ]
 
 is_tf32_supported = (
@@ -89,16 +90,20 @@ def commit_gdn_replayssm_spec(
     is_flush: torch.Tensor,
     num_accepted: torch.Tensor,
     replay_indices: torch.Tensor,
+    state_batch_indices: torch.Tensor,
     max_cache_len: int,
-    max_spec_len: int,
+    max_spec_len: int | None,
     fold_every_commit: bool = False,
     cache_buf_len: int | None = None,
     null_block_id: int = 0,
 ):
-    """Advance request-keyed cursors in place, without host metadata reads."""
+    """Advance request cursors only for valid physical state rows, on device."""
+    if max_spec_len is None and not fold_every_commit:
+        raise ValueError("the lazy fold needs max_spec_len for its early flush")
     _cursors(
         write_pos, cache_base, is_flush, num_accepted, replay_indices,
-        max_cache_len, max_spec_len, fold_every_commit, cache_buf_len, null_block_id,
+        state_batch_indices, max_cache_len, max_spec_len,
+        fold_every_commit, cache_buf_len, null_block_id,
     )
 
 
@@ -127,3 +132,68 @@ def commit_gdn_replayssm_circular(
         write_pos, cache_base, is_flush, accept_lens,
         mamba_track_indices, mamba_steps_to_track, null_block_id,
     )
+
+
+def commit_gdn_replayssm_after_verify(
+    *,
+    spec_state,
+    write_pos: torch.Tensor,
+    cache_base: torch.Tensor,
+    is_flush: torch.Tensor,
+    state_batch_indices: torch.Tensor,
+    replay_indices: torch.Tensor,
+    accept_lens: torch.Tensor,
+    last_correct_step_indices: torch.Tensor,
+    fold_every_commit: bool,
+    max_spec_len: int | None = None,
+    mamba_track_indices: torch.Tensor | None = None,
+    mamba_steps_to_track: torch.Tensor | None = None,
+    src_indices_raw: torch.Tensor | None = None,
+    null_block_id: int = -1,
+) -> None:
+    """Commit compact history and roll back conv without per-token SSM snapshots.
+
+    PLE side-state rollback remains the caller's responsibility. The request
+    ring and physical checkpoint use independent mappings. Rejected drafts are
+    ignored and overwritten by the next verify; tracking uses the pre-fold
+    checkpoint. SGLang owns conv layout and optional scratch-row remapping.
+    """
+    if max_spec_len is None and not fold_every_commit:
+        raise ValueError("the lazy fold needs max_spec_len for its early flush")
+    if (mamba_track_indices is None) != (mamba_steps_to_track is None):
+        raise ValueError("tracking indices and steps must be supplied together")
+    if len(spec_state.conv) != len(spec_state.intermediate_conv_window):
+        raise ValueError("conv states and windows must have matching lengths")
+    from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
+        fused_conv_window_scatter_with_mask,
+    )
+
+    commit_gdn_replayssm_spec(
+        write_pos=write_pos, cache_base=cache_base, is_flush=is_flush,
+        num_accepted=accept_lens, replay_indices=replay_indices,
+        state_batch_indices=state_batch_indices,
+        max_cache_len=spec_state.replayssm_d.shape[-2],
+        max_spec_len=max_spec_len, fold_every_commit=fold_every_commit,
+        null_block_id=null_block_id,
+    )
+    commit_gdn_replayssm_circular(
+        checkpoint_state=spec_state.temporal,
+        d_cache=spec_state.replayssm_d, k_cache=spec_state.replayssm_k,
+        g_cache=spec_state.replayssm_g,
+        d_residual_cache=spec_state.replayssm_rawv,
+        k_residual_cache=spec_state.replayssm_rawk,
+        state_batch_indices=state_batch_indices, replay_indices=replay_indices,
+        write_pos=write_pos, cache_base=cache_base, is_flush=is_flush,
+        accept_lens=accept_lens, mamba_track_indices=mamba_track_indices,
+        mamba_steps_to_track=mamba_steps_to_track, null_block_id=null_block_id,
+    )
+    for conv_states, window in zip(spec_state.conv, spec_state.intermediate_conv_window):
+        fused_conv_window_scatter_with_mask(
+            conv_states, window, state_batch_indices,
+            last_correct_step_indices, src_indices_raw,
+        )
+        if mamba_track_indices is not None:
+            fused_conv_window_scatter_with_mask(
+                conv_states, window, mamba_track_indices,
+                mamba_steps_to_track, src_indices_raw,
+            )

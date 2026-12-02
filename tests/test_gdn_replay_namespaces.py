@@ -33,7 +33,7 @@ COMMON_CALLS = (
 )
 SG_CALLS = (
     "gdn_replayssm_spec_decode", "commit_gdn_replayssm_spec",
-    "commit_gdn_replayssm_circular",
+    "commit_gdn_replayssm_circular", "commit_gdn_replayssm_after_verify",
 )
 HLM_CALLS = (
     "fused_recurrent_gated_delta_rule_cached_replay_update",
@@ -173,6 +173,72 @@ class NamespaceTests(unittest.TestCase):
                                  {"-arch=ppu_10", "-arch=ppu_15"})
                 for source in extension.sources + extension.depends:
                     self.assertTrue(Path(source).is_file(), source)
+
+    def test_cursor_state_mapping_and_optional_spec_len(self):
+        with isolated_packages() as native:
+            sg = importlib.import_module(SGLANG)
+            args = [object() for _ in range(6)]
+            sg.commit_gdn_replayssm_spec(*args, 16, None, fold_every_commit=True)
+            native.cursors.assert_called_once_with(*args, 16, None, True, None, 0)
+            native.cursors.reset_mock()
+            with self.assertRaises(ValueError):
+                sg.commit_gdn_replayssm_spec(*args, 16, None)
+            native.cursors.assert_not_called()
+
+    def test_after_verify_order_and_independent_mappings(self):
+        with isolated_packages() as native:
+            sg = importlib.import_module(SGLANG)
+            scatter = Mock(name="scatter")
+            module = ModuleType("sglang.kernels.ops.mamba.mamba_state_scatter_triton")
+            module.fused_conv_window_scatter_with_mask = scatter
+            events = Mock()
+            events.attach_mock(native.cursors, "cursor")
+            events.attach_mock(native.commit, "fold")
+            events.attach_mock(scatter, "scatter")
+            state = SimpleNamespace(
+                temporal=object(), replayssm_d=SimpleNamespace(shape=(2, 8, 4, 16, 32)),
+                replayssm_k=object(), replayssm_g=object(), replayssm_rawv=object(),
+                replayssm_rawk=object(), conv=[object(), object()],
+                intermediate_conv_window=[object(), object()],
+            )
+            wp, base, flush, slots, replay, accepted, last, track, steps, src = [object() for _ in range(10)]
+            with patch.dict(sys.modules, {module.__name__: module}):
+                sg.commit_gdn_replayssm_after_verify(
+                    spec_state=state, write_pos=wp, cache_base=base, is_flush=flush,
+                    state_batch_indices=slots, replay_indices=replay, accept_lens=accepted,
+                    last_correct_step_indices=last, fold_every_commit=True,
+                    mamba_track_indices=track, mamba_steps_to_track=steps, src_indices_raw=src,
+                )
+            self.assertEqual([call[0] for call in events.mock_calls],
+                             ["cursor", "fold", "scatter", "scatter", "scatter", "scatter"])
+            native.cursors.assert_called_once_with(wp, base, flush, accepted, replay, slots,
+                                                   16, None, True, None, -1)
+            native.commit.assert_called_once_with(
+                state.temporal, state.replayssm_d, state.replayssm_k, state.replayssm_g,
+                state.replayssm_rawv, state.replayssm_rawk, slots, replay, wp, base,
+                flush, accepted, track, steps, -1,
+            )
+            for i in range(2):
+                self.assertEqual(scatter.call_args_list[2 * i].args,
+                                 (state.conv[i], state.intermediate_conv_window[i], slots, last, src))
+                self.assertEqual(scatter.call_args_list[2 * i + 1].args,
+                                 (state.conv[i], state.intermediate_conv_window[i], track, steps, src))
+
+    def test_after_verify_preflight_does_not_mutate(self):
+        with isolated_packages() as native:
+            sg = importlib.import_module(SGLANG)
+            state = SimpleNamespace(conv=[object()], intermediate_conv_window=[object()])
+            args = dict(spec_state=state, write_pos=object(), cache_base=object(),
+                        is_flush=object(), state_batch_indices=object(), replay_indices=object(),
+                        accept_lens=object(), last_correct_step_indices=object(), fold_every_commit=True)
+            for extra in (dict(fold_every_commit=False), dict(mamba_track_indices=object())):
+                with self.subTest(extra=extra), self.assertRaises(ValueError):
+                    sg.commit_gdn_replayssm_after_verify(**(args | extra))
+            state.conv.append(object())
+            with self.assertRaises(ValueError):
+                sg.commit_gdn_replayssm_after_verify(**args)
+            native.cursors.assert_not_called()
+            native.commit.assert_not_called()
 
     def test_active_sources_have_no_retired_imports_or_script_paths(self):
         paths = list((ROOT / "scripts" / "decode" / "gdn_replayssm").rglob("*.py"))
