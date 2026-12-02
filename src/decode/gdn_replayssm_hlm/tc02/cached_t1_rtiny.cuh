@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "pla_sdk_compat.h"
 template <int TileV, int StatePadding = 0, int Heads = 0, bool Single = false, class Params>
 __global__ __launch_bounds__(2*TileV) void cached_decode_t1_tiny(Params p) {
   constexpr int K = 128, V = 128, L = 16, WarpV = 16, Threads = 2*TileV;
@@ -30,7 +31,7 @@ __global__ __launch_bounds__(2*TileV) void cached_decode_t1_tiny(Params p) {
   } else {
     #pragma unroll
     for (unsigned i = unsigned(tid)*8; i < TileV*K; i += Threads*8)
-      __pipeline_memcpy_async(state_stage + (i/K)*StateStride + i%K, state + i, 16);
+      PLA_PIPE_MEMCPY_ASYNC(state_stage + (i/K)*StateStride + i%K, state + i, 16);
   }
 
   if (warp == 0) {
@@ -70,7 +71,7 @@ __global__ __launch_bounds__(2*TileV) void cached_decode_t1_tiny(Params p) {
     cached_bulk_bf16(old_k, static_cast<const BF*>(p.keys.data)+kb, K, count, K, L, 0, p.keys.stride[2]);
     cached_bulk_bf16(old_u, static_cast<const BF*>(p.values.data)+ub, V, count, TileV, L, vbase, p.values.stride[2]);
   }
-  if (copies_state || copies_history) __pipeline_commit();
+  if (copies_state || copies_history) PLA_PIPE_COMMIT();
   if (tid < count) history_g[tid] = read<float>(p.gates,gb+tid);
 
   if (warp == GateWarp && lane == 0) {
@@ -83,7 +84,7 @@ __global__ __launch_bounds__(2*TileV) void cached_decode_t1_tiny(Params p) {
     gates.decay = expf(total);
     gates.beta = read<float>(p.b, int64_t(row)*p.b.stride[0] + hv);
   }
-  if (copies_state || copies_history) __pipeline_wait_prior(0);
+  if (copies_state || copies_history) PLA_PIPE_WAIT_PRIOR(0);
   if constexpr (Warps == 1) __syncwarp();
   else __syncthreads();
 
@@ -193,8 +194,8 @@ __global__ __launch_bounds__(2*TileV) void cached_decode_t1_tiny(Params p) {
         const uint32_t bits = *reinterpret_cast<const uint32_t*>(staged_row + r*StateStride+c);
         const float x0 = __uint_as_float(bits<<16), x1 = __uint_as_float(bits&0xffff0000u);
         const float d0 = high.x[2*i]+low.x[2*i], d1 = high.x[2*i+1]+low.x[2*i+1];
-        const uint32_t b0 = __bfloat16_as_ushort(BF(x0*decay + d0));
-        const uint32_t b1 = __bfloat16_as_ushort(BF(x1*decay + d1));
+        const uint32_t b0 = PLA_BF16_AS_USHORT(BF(x0*decay + d0));
+        const uint32_t b1 = PLA_BF16_AS_USHORT(BF(x1*decay + d1));
         *reinterpret_cast<uint32_t*>(state + (local_v+r)*K+c) = b0 | (b1<<16);
       }
     }

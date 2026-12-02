@@ -16,6 +16,7 @@
  *     be driven from Python and compared against ppu_kda_decode_fusion.
  */
 
+#include "pla_sdk_compat.h"
 #include <cstdint>
 #include <hggc_bf16.h>
 #include <hggc_runtime.h>
@@ -47,7 +48,7 @@ struct KdaDecodeStrides {
 
 __device__ __forceinline__ float bf16_load(const __ppu_bfloat16* ptr,
                                            int64_t idx) {
-  return __bfloat162float(ptr[idx]);
+  return PLA_BF162FLOAT(ptr[idx]);
 }
 
 __device__ __forceinline__ float bf16_load(const float* ptr, int64_t idx) {
@@ -61,7 +62,7 @@ __device__ __forceinline__ float conv_weight_load(const float* ptr, int channel,
 }
 
 __device__ __forceinline__ __ppu_bfloat16 bf16_store(float value) {
-  return __float2bfloat16(value);
+  return PLA_FLOAT2BF16(value);
 }
 
 template <bool kUseCacheGlobalStore>
@@ -385,17 +386,17 @@ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kernel(
 
       float q_acc = bias_q == nullptr ? 0.0f : bf16_load(bias_q, hk);
       float k_acc = bias_k == nullptr ? 0.0f : bf16_load(bias_k, hk);
-      __ppu_bfloat16 q_shift0 = __float2bfloat16(0.0f);
-      __ppu_bfloat16 q_shift1 = __float2bfloat16(0.0f);
-      __ppu_bfloat16 k_shift0 = __float2bfloat16(0.0f);
-      __ppu_bfloat16 k_shift1 = __float2bfloat16(0.0f);
+      __ppu_bfloat16 q_shift0 = PLA_FLOAT2BF16(0.0f);
+      __ppu_bfloat16 q_shift1 = PLA_FLOAT2BF16(0.0f);
+      __ppu_bfloat16 k_shift0 = PLA_FLOAT2BF16(0.0f);
+      __ppu_bfloat16 k_shift1 = PLA_FLOAT2BF16(0.0f);
 #pragma unroll
       for (int w = 0; w < kConvStateWidth; ++w) {
         const __ppu_bfloat16 q_state = cs_q_for_slot[hk + w * kPackedDim];
         const __ppu_bfloat16 k_state = cs_k_for_slot[hk + w * kPackedDim];
-        q_acc += __bfloat162float(q_state) *
+        q_acc += PLA_BF162FLOAT(q_state) *
                  conv_weight_load<kLocalDim>(w_q_t, hk, w);
-        k_acc += __bfloat162float(k_state) *
+        k_acc += PLA_BF162FLOAT(k_state) *
                  conv_weight_load<kLocalDim>(w_k_t, hk, w);
         if (w == 1) {
           q_shift0 = q_state;
@@ -407,9 +408,9 @@ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kernel(
       }
       const __ppu_bfloat16 q_new = x_q[xq_idx];
       const __ppu_bfloat16 k_new = x_k[xq_idx];
-      q_acc += __bfloat162float(q_new) *
+      q_acc += PLA_BF162FLOAT(q_new) *
                conv_weight_load<kLocalDim>(w_q_t, hk, kKernelWidth - 1);
-      k_acc += __bfloat162float(k_new) *
+      k_acc += PLA_BF162FLOAT(k_new) *
                conv_weight_load<kLocalDim>(w_k_t, hk, kKernelWidth - 1);
 
       cs_q_for_slot[hk] = q_shift0;
@@ -472,12 +473,12 @@ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kernel(
       const int64_t xv_idx = bos * strides.x_row + i_hv * kDimV + v;
 
       float v_acc = bias_v == nullptr ? 0.0f : bf16_load(bias_v, hvv);
-      __ppu_bfloat16 v_shift0 = __float2bfloat16(0.0f);
-      __ppu_bfloat16 v_shift1 = __float2bfloat16(0.0f);
+      __ppu_bfloat16 v_shift0 = PLA_FLOAT2BF16(0.0f);
+      __ppu_bfloat16 v_shift1 = PLA_FLOAT2BF16(0.0f);
 #pragma unroll
       for (int w = 0; w < kConvStateWidth; ++w) {
         const __ppu_bfloat16 v_state = cs_v_for_slot[hvv + w * kPackedDim];
-        v_acc += __bfloat162float(v_state) *
+        v_acc += PLA_BF162FLOAT(v_state) *
                  conv_weight_load<kLocalDim>(w_v_t, hvv, w);
         if (w == 1) {
           v_shift0 = v_state;
@@ -486,7 +487,7 @@ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kernel(
         }
       }
       const __ppu_bfloat16 v_new = x_v[xv_idx];
-      v_acc += __bfloat162float(v_new) *
+      v_acc += PLA_BF162FLOAT(v_new) *
                conv_weight_load<kLocalDim>(w_v_t, hvv, kKernelWidth - 1);
       cs_v_for_slot[hvv] = v_shift0;
       cs_v_for_slot[hvv + kPackedDim] = v_shift1;

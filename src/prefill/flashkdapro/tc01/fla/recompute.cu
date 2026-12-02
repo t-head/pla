@@ -30,6 +30,7 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "pla_sdk_compat.h"
 #include "heads.h"
 #include "fla_activation.h"
 // Frozen FLA standalone recompute, N1/H8/D128/BT64, CuTe C++ tc01 baseline.
@@ -96,7 +97,7 @@ union Pair { uint32_t word; __ppu_bfloat162 bf; };
 union Eight { uint4 vector; uint32_t word[4]; };
 
 CUTE_DEVICE uint32_t round_pair(float a,float b) {
-  Pair value; value.bf=__floats2bfloat162_rn(a,b); return value.word;
+  Pair value; value.bf=PLA_FLOATS2BF162_RN(a,b); return value.word;
 }
 CUTE_DEVICE float split_exp(float x) {
   float y=__fmul_rn(x,__uint_as_float(0x3fb8aa3bu));
@@ -271,7 +272,7 @@ CUTE_DEVICE void publish_u(unsigned char* raw,unsigned char* rounded,float const
     CUTE_UNROLL
     for(int p=0;p<4;++p) {
       Pair pair; pair.word=data.word[p];
-      float2 value=__bfloat1622float2(pair.bf);
+      float2 value=PLA_BF1622FLOAT2(pair.bf);
       data.word[p]=round_pair(__fmul_rn(value.x,beta[h]),__fmul_rn(value.y,beta[h]));
     }
     *reinterpret_cast<uint4*>(rounded+2*swizzled(r,c))=data.vector;
@@ -296,7 +297,7 @@ CUTE_DEVICE void publish_w_kg(unsigned char* raw_k,unsigned char* raw_g,
     CUTE_UNROLL
     for(int p=0;p<4;++p) {
       Pair pair; pair.word=k.word[p];
-      float2 value=__bfloat1622float2(pair.bf);
+      float2 value=PLA_BF1622FLOAT2(pair.bf);
       float gx=g[2*p],gy=g[2*p+1];
       // Keep original K for Kg; no BF16 rounding at the k*beta boundary.
       float wx=__fmul_rn(__fmul_rn(value.x,beta[h]),split_exp(gx));

@@ -1,6 +1,7 @@
 // Copyright (c) 2026 T-Head (Shanghai) Semiconductor Co., Ltd.
 // SPDX-License-Identifier: BSD-3-Clause
 // Compiled by the normal FlashQLA extension; no separate library or ABI.
+#include "pla_sdk_compat.h"
 #define FLASHQLA_FOLDED_DEFINITIONS_ONLY 1
 #define FLASHQLA_FWD_NAMESPACE flashqla_folded
 #include "fused_fwd_cute.cu"
@@ -103,8 +104,8 @@ __global__ void folded_gated_scan(
         float q_sq = 0.f, k_sq = 0.f;
 #pragma unroll
         for (int pair = lane; pair < D / 2; pair += 32) {
-          const float2 qv = __bfloat1622float2(qp[pair]);
-          const float2 kv = __bfloat1622float2(kp[pair]);
+          const float2 qv = PLA_BF1622FLOAT2(qp[pair]);
+          const float2 kv = PLA_BF1622FLOAT2(kp[pair]);
           const int i = (pair / 32) * 2;
           q_values[i] = qv.x;
           q_values[i + 1] = qv.y;
@@ -118,16 +119,16 @@ __global__ void folded_gated_scan(
 #pragma unroll
         for (int pair = lane; pair < D / 2; pair += 32) {
           const int i = (pair / 32) * 2;
-          qo[pair] = __float22bfloat162_rn(make_float2(q_values[i] * qi, q_values[i + 1] * qi));
-          ko[pair] = __float22bfloat162_rn(make_float2(k_values[i] * ki, k_values[i + 1] * ki));
+          qo[pair] = PLA_FLOAT22BF162_RN(make_float2(q_values[i] * qi, q_values[i + 1] * qi));
+          ko[pair] = PLA_FLOAT22BF162_RN(make_float2(k_values[i] * ki, k_values[i + 1] * ki));
         }
       } else {
         float q_sq = 0.0f;
         float k_sq = 0.0f;
 #pragma unroll
         for (int d = lane; d < D; d += 32) {
-          float qv = __bfloat162float(q[q_base + d]);
-          float kv = __bfloat162float(k[k_base + d]);
+          float qv = PLA_BF162FLOAT(q[q_base + d]);
+          float kv = PLA_BF162FLOAT(k[k_base + d]);
           q_sq += qv * qv;
           k_sq += kv * kv;
         }
@@ -135,8 +136,8 @@ __global__ void folded_gated_scan(
         float k_inv = rsqrtf(folded_gate_warp_sum(k_sq) + eps);
 #pragma unroll
         for (int d = lane; d < D; d += 32) {
-          q_norm[out_base + d] = __float2bfloat16_rn(__bfloat162float(q[q_base + d]) * q_inv);
-          k_norm[out_base + d] = __float2bfloat16_rn(__bfloat162float(k[k_base + d]) * k_inv);
+          q_norm[out_base + d] = PLA_FLOAT2BF16_RN(PLA_BF162FLOAT(q[q_base + d]) * q_inv);
+          k_norm[out_base + d] = PLA_FLOAT2BF16_RN(PLA_BF162FLOAT(k[k_base + d]) * k_inv);
         }
       }
     }
@@ -164,11 +165,11 @@ __global__ void folded_gated_scan(
       const int token = begin + warp * 4 + item;
       float gate = 0.0f, beta_value = 0.0f;
       if (head < H && token < end) {
-        const float x = __bfloat162float(a[(int64_t)token * stride_a + head]) + bias;
+        const float x = PLA_BF162FLOAT(a[(int64_t)token * stride_a + head]) + bias;
         const float softplus = x <= 20.0f ? log1pf(expf(x)) : x;
         gate = negative_scale * softplus;
-        const float raw_beta = __bfloat162float(b[(int64_t)token * stride_b + head]);
-        beta_value = __bfloat162float(__float2bfloat16_rn(1.0f / (1.0f + expf(-raw_beta))));
+        const float raw_beta = PLA_BF162FLOAT(b[(int64_t)token * stride_b + head]);
+        beta_value = PLA_BF162FLOAT(PLA_FLOAT2BF16_RN(1.0f / (1.0f + expf(-raw_beta))));
       }
       local += gate;
       prefixes[item] = local;
@@ -537,7 +538,7 @@ __global__ void __launch_bounds__(384, 2)
             const auto offset = fq::SmemLayoutSwzA_cs32<C, C>{}(
                 cute::make_coord(row, col));
             *reinterpret_cast<__ppu_bfloat162 *>(coefficients + base + offset) =
-                __floats2bfloat162_rn(rm(j, m, n), rm(j + 1, m, n));
+                PLA_FLOATS2BF162_RN(rm(j, m, n), rm(j + 1, m, n));
           }
         }
       }
@@ -680,8 +681,8 @@ __global__ void __launch_bounds__(128 * Groups, 2)
       if (vector_aligned) {
         const uint2 packed = *reinterpret_cast<const uint2 *>(src);
         const auto *pairs = reinterpret_cast<const __ppu_bfloat162 *>(&packed);
-        const float2 lo = __bfloat1622float2(pairs[0]);
-        const float2 hi = __bfloat1622float2(pairs[1]);
+        const float2 lo = PLA_BF1622FLOAT2(pairs[0]);
+        const float2 hi = PLA_BF1622FLOAT2(pairs[1]);
         values = {lo.x, lo.y, hi.x, hi.y};
       } else {
         values = {fq::element_to_float(src[0]), fq::element_to_float(src[1]),
@@ -997,8 +998,8 @@ __global__ __launch_bounds__(128, 6) void gdn_folded_kkt_bf16_kernel(
     }
     const int64_t offset = ((int64_t)(begin + row) * H + head) * C + col;
     *reinterpret_cast<Bf16x8 *>(output + offset) =
-        {__floats2bfloat162_rn(lo.x, lo.y), __floats2bfloat162_rn(lo.z, lo.w),
-         __floats2bfloat162_rn(hi.x, hi.y), __floats2bfloat162_rn(hi.z, hi.w)};
+        {PLA_FLOATS2BF162_RN(lo.x, lo.y), PLA_FLOATS2BF162_RN(lo.z, lo.w),
+         PLA_FLOATS2BF162_RN(hi.x, hi.y), PLA_FLOATS2BF162_RN(hi.z, hi.w)};
   }
 }
 template <typename Element, typename TC>

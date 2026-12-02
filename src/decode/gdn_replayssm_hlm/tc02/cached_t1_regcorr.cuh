@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // PPU1.5 BF16 T1 update. A warp owns 16 V rows across the full K=128.
+#include "pla_sdk_compat.h"
 __device__ __forceinline__ void cached_bulk_bf16(
     BF* target, const BF* source, int channels, int rows, int width, int height,
     int column, int64_t row_stride) {
@@ -59,7 +60,7 @@ __global__ __launch_bounds__(2*TileV) void cached_decode_t1_small(Params p) {
   } else {
     #pragma unroll
     for (unsigned i = unsigned(tid)*8; i < TileV*K; i += Threads*8)
-      __pipeline_memcpy_async(state_stage + (i/K)*StateStride + i%K, state + i, 16);
+      PLA_PIPE_MEMCPY_ASYNC(state_stage + (i/K)*StateStride + i%K, state + i, 16);
   }
 
   if (warp == 0) {
@@ -99,7 +100,7 @@ __global__ __launch_bounds__(2*TileV) void cached_decode_t1_small(Params p) {
     cached_bulk_bf16(old_k, static_cast<const BF*>(p.keys.data)+kb, K, count, K, L, 0, p.keys.stride[2]);
     cached_bulk_bf16(old_u, static_cast<const BF*>(p.values.data)+ub, V, count, TileV, L, vbase, p.values.stride[2]);
   }
-  if (copies_state || copies_history) __pipeline_commit();
+  if (copies_state || copies_history) PLA_PIPE_COMMIT();
   if (tid < count) history_g[tid] = read<float>(p.gates,gb+tid);
 
   if (warp == GateWarp && lane == 0) {
@@ -112,7 +113,7 @@ __global__ __launch_bounds__(2*TileV) void cached_decode_t1_small(Params p) {
     gates.decay = expf(total);
     gates.beta = read<float>(p.b, int64_t(row)*p.b.stride[0] + hv);
   }
-  if (copies_state || copies_history) __pipeline_wait_prior(0);
+  if (copies_state || copies_history) PLA_PIPE_WAIT_PRIOR(0);
   if constexpr (Warps == 1) __syncwarp();
   else __syncthreads();
 
@@ -145,8 +146,8 @@ __global__ __launch_bounds__(2*TileV) void cached_decode_t1_small(Params p) {
             BF(correlation.x[4*i]*expf(gates.total-history_g[j])) : BF(0.f);
         const BF second = j+1 < count ?
             BF(correlation.x[4*i+1]*expf(gates.total-history_g[j+1])) : BF(0.f);
-        words[i] = uint32_t(__bfloat16_as_ushort(first)) |
-                   (uint32_t(__bfloat16_as_ushort(second))<<16);
+        words[i] = uint32_t(PLA_BF16_AS_USHORT(first)) |
+                   (uint32_t(PLA_BF16_AS_USHORT(second))<<16);
       }
     }
     __builtin_memcpy(history_coeff.x, words, sizeof(words));
@@ -225,8 +226,8 @@ __global__ __launch_bounds__(2*TileV) void cached_decode_t1_small(Params p) {
         const uint32_t bits = *reinterpret_cast<const uint32_t*>(staged_row + r*StateStride+c);
         const float x0 = __uint_as_float(bits<<16), x1 = __uint_as_float(bits&0xffff0000u);
         const float d0 = high.x[2*i]+low.x[2*i], d1 = high.x[2*i+1]+low.x[2*i+1];
-        const uint32_t b0 = __bfloat16_as_ushort(BF(x0*decay + d0));
-        const uint32_t b1 = __bfloat16_as_ushort(BF(x1*decay + d1));
+        const uint32_t b0 = PLA_BF16_AS_USHORT(BF(x0*decay + d0));
+        const uint32_t b1 = PLA_BF16_AS_USHORT(BF(x1*decay + d1));
         *reinterpret_cast<uint32_t*>(state + (local_v+r)*K+c) = b0 | (b1<<16);
       }
     }

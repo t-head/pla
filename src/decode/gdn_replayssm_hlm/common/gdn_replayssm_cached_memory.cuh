@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "pla_sdk_compat.h"
 
 template <class View>
 __device__ __forceinline__ void cached_copy_bf8(const View& t, int64_t offset, int valid, BF* dst) {
@@ -19,8 +20,8 @@ __device__ __forceinline__ void cached_copy_bf8(const View& t, int64_t offset, i
 }
 
 __device__ __forceinline__ uint32_t cached_bf16_pair(float first, float second) {
-  const uint32_t low = __bfloat16_as_ushort(BF(first));
-  const uint32_t high = __bfloat16_as_ushort(BF(second));
+  const uint32_t low = PLA_BF16_AS_USHORT(BF(first));
+  const uint32_t high = PLA_BF16_AS_USHORT(BF(second));
   return low | (high << 16);
 }
 

@@ -31,6 +31,7 @@
  */
 
 #pragma once
+#include "pla_sdk_compat.h"
 // Fused sigmoid gating delta rule -- v-last (V-major) smallbatch kernel.
 //
 // Split out of fused_sigmoid_gating_cuda_smallbatch.cu so the template
@@ -251,7 +252,7 @@ __device__ float block_reduce_sum(scalar_t val, float* shared_mem) {
 template <typename scalar_t>
 __device__ __forceinline__ float2 convert_to_2floats(scalar_t* pTwoVals) {
     ppu_bfloat162 vals = *reinterpret_cast<const ppu_bfloat162*>(pTwoVals);
-    return __bfloat1622float2(vals);
+    return PLA_BF1622FLOAT2(vals);
 }
 
 template<>

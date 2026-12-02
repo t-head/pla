@@ -30,6 +30,7 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "pla_sdk_compat.h"
 #include "heads.h"
 #include "fla_activation.h"
 // Frozen FLA long inter-solve: tc01, N=1, H=8, K=128, BT=64, BC=16.
@@ -196,7 +197,7 @@ CUTE_DEVICE float bf16_vector_component(uint2 const& packed, int component) {
   const uint32_t word = component < 2 ? packed.x : packed.y;
   __ppu_bfloat16_raw raw;
   raw.x = static_cast<unsigned short>(word >> ((component & 1) * 16));
-  return __bfloat162float(__ppu_bfloat16(raw));
+  return PLA_BF162FLOAT(__ppu_bfloat16(raw));
 }
 
 // Each producer owns four adjacent BF16 halfwords at an 8-byte-aligned
@@ -380,7 +381,7 @@ CUTE_DEVICE void finish_pair(Beta const& beta, Output& aqk,
     const int64_t token = start + R * kBC + get<0>(rc);
     if (token < end) {
       aqk(token, head, S * kBC + get<1>(rc)) =
-          __float2bfloat16_rn(__fmul_rn(cq(v), scale));
+          PLA_FLOAT2BF16_RN(__fmul_rn(cq(v), scale));
       ck(v) = __fmul_rn(ck(v), beta_cache[v / 4]);
     } else {
       ck(v) = 0.0f;
@@ -836,7 +837,7 @@ CUTE_DEVICE void store_inverse(Output& output, Accum const& value,
     auto rc = coord(v);
     const int64_t token = start + R * kBC + get<0>(rc);
     if (token < end) {
-      output(token, head, S * kBC + get<1>(rc)) = __float2bfloat16_rn(value(v));
+      output(token, head, S * kBC + get<1>(rc)) = PLA_FLOAT2BF16_RN(value(v));
     }
   }
 }
@@ -996,7 +997,7 @@ CUTE_DEVICE float bf16_vector_component(uint2 const& packed, int component) {
   const uint32_t word = component < 2 ? packed.x : packed.y;
   __ppu_bfloat16_raw raw;
   raw.x = static_cast<unsigned short>(word >> ((component & 1) * 16));
-  return __bfloat162float(__ppu_bfloat16(raw));
+  return PLA_BF162FLOAT(__ppu_bfloat16(raw));
 }
 
 // Each producer owns four adjacent BF16 halfwords at an 8-byte-aligned
@@ -1134,7 +1135,7 @@ CUTE_DEVICE void finish_pair(Beta const& beta, Output& aqk,
     const int64_t token = start + R * kBC + get<0>(rc);
     if (token < end) {
       aqk(token, head, S * kBC + get<1>(rc)) =
-          __float2bfloat16_rn(__fmul_rn(cq(v), scale));
+          PLA_FLOAT2BF16_RN(__fmul_rn(cq(v), scale));
       ck(v) = __fmul_rn(ck(v), beta_cache[v / 4]);
     } else {
       ck(v) = 0.0f;
@@ -1457,7 +1458,7 @@ CUTE_DEVICE void store_inverse(Output& output, Accum const& value,
     auto rc = coord(v);
     const int64_t token = start + R * kBC + get<0>(rc);
     if (token < end) {
-      output(token, head, S * kBC + get<1>(rc)) = __float2bfloat16_rn(value(v));
+      output(token, head, S * kBC + get<1>(rc)) = PLA_FLOAT2BF16_RN(value(v));
     }
   }
 }

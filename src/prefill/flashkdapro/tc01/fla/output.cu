@@ -30,6 +30,7 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "pla_sdk_compat.h"
 #include "heads.h"
 // Private frozen-domain FLA output candidate for tc01.
 //
@@ -236,19 +237,19 @@ union Bf16Pack2 {
 
 CUTE_DEVICE uint16_t round_bf16(float value) {
   Bf16Bits result;
-  result.value=__float2bfloat16_rn(value);
+  result.value=PLA_FLOAT2BF16_RN(value);
   return result.bits;
 }
 
 CUTE_DEVICE uint32_t round_bf16x2(float low,float high) {
-  __ppu_bfloat162 result=__floats2bfloat162_rn(low,high);
+  __ppu_bfloat162 result=PLA_FLOATS2BF162_RN(low,high);
   return *reinterpret_cast<uint32_t*>(&result);
 }
 
 CUTE_DEVICE float load_bf16(uint16_t bits) {
   Bf16Bits value;
   value.bits=bits;
-  return __bfloat162float(value.value);
+  return PLA_BF162FLOAT(value.value);
 }
 
 // This is natural exp(x), expressed in the same log2(e)/exp2 form visible in

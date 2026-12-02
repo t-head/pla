@@ -51,6 +51,7 @@
 // commit-side fold:
 //   * q/k normalise with rsqrt-multiply, where the fold uses the division form.
 //   * the ring records PRE-norm k and the PRE-exp gate; the fold re-derives both.
+#include "pla_sdk_compat.h"
 #include <hggc_bf16.h>
 #include <hggc_runtime.h>
 
@@ -185,7 +186,7 @@ __device__ __forceinline__ T verify_arg(const Args&... args) {
 __device__ __forceinline__ float onorm_value(const OnormArgs& onorm, long tok,
                                              long channel, int v, float o,
                                              float rms) {
-  const float gate = __bfloat162float(
+  const float gate = PLA_BF162FLOAT(
       static_cast<const BF16*>(onorm.gate)[tok * onorm.gate_stride + channel]);
   return o * rms * onorm.weight[v] * ppu_sigmoid(gate);
 }
@@ -205,10 +206,10 @@ __global__ __launch_bounds__(32 * ONORM_ROWS_PER_CTA) void onorm_kernel(
   const long tok = row / H;
   const long channel = (long)(row % H) * DIM + lane * 4;
   BF16* dst = out + (long)row * DIM + lane * 4;
-  dst[0] = __float2bfloat16(onorm_value(onorm, tok, channel + 0, lane * 4 + 0, o.x, rms));
-  dst[1] = __float2bfloat16(onorm_value(onorm, tok, channel + 1, lane * 4 + 1, o.y, rms));
-  dst[2] = __float2bfloat16(onorm_value(onorm, tok, channel + 2, lane * 4 + 2, o.z, rms));
-  dst[3] = __float2bfloat16(onorm_value(onorm, tok, channel + 3, lane * 4 + 3, o.w, rms));
+  dst[0] = PLA_FLOAT2BF16(onorm_value(onorm, tok, channel + 0, lane * 4 + 0, o.x, rms));
+  dst[1] = PLA_FLOAT2BF16(onorm_value(onorm, tok, channel + 1, lane * 4 + 1, o.y, rms));
+  dst[2] = PLA_FLOAT2BF16(onorm_value(onorm, tok, channel + 2, lane * 4 + 2, o.z, rms));
+  dst[3] = PLA_FLOAT2BF16(onorm_value(onorm, tok, channel + 3, lane * 4 + 3, o.w, rms));
 }
 
 struct Smem {
@@ -295,7 +296,7 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
           if constexpr (MODE == Out::kStage)
             onorm.staging[(long)(bos + t) * H * DIM + head_off + j] = 0.f;
           else
-            out[(long)(bos + t) * H * DIM + head_off + j] = __float2bfloat16(0.f);
+            out[(long)(bos + t) * H * DIM + head_off + j] = PLA_FLOAT2BF16(0.f);
         }
     return;
   }
@@ -317,13 +318,13 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
     }
 #pragma unroll
     for (int w = 0; w < CONV_WIN; ++w) {
-      sh.wq[w][j] = __bfloat162float(cs_q[
+      sh.wq[w][j] = PLA_BF162FLOAT(cs_q[
           slot * strides.cs_q.slot + (head_off + j) * strides.cs_q.channel +
           w * strides.cs_q.window]);
-      sh.wk[w][j] = __bfloat162float(cs_k[
+      sh.wk[w][j] = PLA_BF162FLOAT(cs_k[
           slot * strides.cs_k.slot + (head_off + j) * strides.cs_k.channel +
           w * strides.cs_k.window]);
-      sh.wv[w][j] = __bfloat162float(cs_v[
+      sh.wv[w][j] = PLA_BF162FLOAT(cs_v[
           slot * strides.cs_v.slot + (head_off + j) * strides.cs_v.channel +
           w * strides.cs_v.window]);
     }
@@ -349,9 +350,9 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
     const long ro_base = ((long)ring_row * H + i_hv) * (long)L * DIM + (long)t * DIM;
 
     for (int j = tid; j < DIM; j += THREADS) {
-      const float xq = __bfloat162float(x_q[tok * strides.x_q + head_off + j]);
-      const float xk = __bfloat162float(x_k[tok * strides.x_k + head_off + j]);
-      const float xv = __bfloat162float(x_v[tok * strides.x_v + head_off + j]);
+      const float xq = PLA_BF162FLOAT(x_q[tok * strides.x_q + head_off + j]);
+      const float xk = PLA_BF162FLOAT(x_k[tok * strides.x_k + head_off + j]);
+      const float xv = PLA_BF162FLOAT(x_v[tok * strides.x_v + head_off + j]);
 
       float cq = xq * sh.cw_q[CONV_W - 1][j];
       float ck = xk * sh.cw_k[CONV_W - 1][j];
@@ -367,12 +368,12 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
       cv = ppu_silu(cv);
 
       const float gk = lower_bound *
-                       ppu_sigmoid(gate_product(exp_A, (__bfloat162float(g_in[
+                       ppu_sigmoid(gate_product(exp_A, (PLA_BF162FLOAT(g_in[
                                               tok * strides.g + head_off + j]) +
                                               dt_bias[head_off + j])));
       if (ring_writer) {
-        ring_rawk[ro_base + j] = __float2bfloat16(ck);
-        ring_rawv[ro_base + j] = __float2bfloat16(cv);
+        ring_rawk[ro_base + j] = PLA_FLOAT2BF16(ck);
+        ring_rawv[ro_base + j] = PLA_FLOAT2BF16(cv);
         ring_g[ro_base + j] = gk;
       }
 
@@ -395,14 +396,14 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
                            (head_off + j) * strides.ic_v.channel;
 #pragma unroll
         for (int w = 0; w < CONV_WIN; ++w) {
-          ic_q[iq + w * strides.ic_q.window] = __float2bfloat16(sh.wq[w][j]);
-          ic_k[ik + w * strides.ic_k.window] = __float2bfloat16(sh.wk[w][j]);
-          ic_v[iv + w * strides.ic_v.window] = __float2bfloat16(sh.wv[w][j]);
+          ic_q[iq + w * strides.ic_q.window] = PLA_FLOAT2BF16(sh.wq[w][j]);
+          ic_k[ik + w * strides.ic_k.window] = PLA_FLOAT2BF16(sh.wk[w][j]);
+          ic_v[iv + w * strides.ic_v.window] = PLA_FLOAT2BF16(sh.wv[w][j]);
         }
       }
     }
     if (tid == 0) {
-      sh.beta = ppu_sigmoid(__bfloat162float(beta_in[tok * strides.beta + i_hv]));
+      sh.beta = ppu_sigmoid(PLA_BF162FLOAT(beta_in[tok * strides.beta + i_hv]));
       if (ring_writer)
         ring_beta[((long)ring_row * H + i_hv) * (long)L + t] = sh.beta;
     }
@@ -560,7 +561,7 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
         if constexpr (MODE == Out::kStage)
           onorm.staging[(long)(bos + t) * H * DIM + head_off + v] = shq;
         else
-          out[(long)(bos + t) * H * DIM + head_off + v] = __float2bfloat16(shq);
+          out[(long)(bos + t) * H * DIM + head_off + v] = PLA_FLOAT2BF16(shq);
       }
     }
     __syncthreads();
@@ -764,7 +765,7 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
             0.f;
       else
         out[(long)(bos + i / ROWS) * H * DIM + h * DIM + row0 + i % ROWS] =
-            __float2bfloat16(0.f);
+            PLA_FLOAT2BF16(0.f);
     }
     return;
   }
@@ -790,11 +791,11 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
     float cq[3], ck[3], cv[3];
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
-      cq[j] = __bfloat162float(cs_q[slot * strides.cs_q.slot +
+      cq[j] = PLA_BF162FLOAT(cs_q[slot * strides.cs_q.slot +
           ch * strides.cs_q.channel + j * strides.cs_q.window]);
-      ck[j] = __bfloat162float(cs_k[slot * strides.cs_k.slot +
+      ck[j] = PLA_BF162FLOAT(cs_k[slot * strides.cs_k.slot +
           ch * strides.cs_k.channel + j * strides.cs_k.window]);
-      cv[j] = __bfloat162float(cs_v[slot * strides.cs_v.slot +
+      cv[j] = PLA_BF162FLOAT(cs_v[slot * strides.cs_v.slot +
           ch * strides.cs_v.channel + j * strides.cs_v.window]);
     }
     const float exp_a = __expf(a_h);
@@ -809,11 +810,11 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
         }
       }
       const int tok = bos + (step < n_tok ? step : n_tok - 1);
-      const float xq = __bfloat162float(x_q[tok * strides.x_q + ch]);
-      const float xk = __bfloat162float(x_k[tok * strides.x_k + ch]);
-      const float xv = __bfloat162float(x_v[tok * strides.x_v + ch]);
-      const float gate_input = __bfloat162float(g_in[tok * strides.g + ch]);
-      const float beta_input = __bfloat162float(beta_in[tok * strides.beta + h]);
+      const float xq = PLA_BF162FLOAT(x_q[tok * strides.x_q + ch]);
+      const float xk = PLA_BF162FLOAT(x_k[tok * strides.x_k + ch]);
+      const float xv = PLA_BF162FLOAT(x_v[tok * strides.x_v + ch]);
+      const float gate_input = PLA_BF162FLOAT(g_in[tok * strides.g + ch]);
+      const float beta_input = PLA_BF162FLOAT(beta_in[tok * strides.beta + h]);
       float cq_t = xq * wq.w, ck_t = xk * wk.w, cv_t = xv * wv.w;
       cq_t += cq[0] * wq.x; cq_t += cq[1] * wq.y; cq_t += cq[2] * wq.z;
       ck_t += ck[0] * wk.x; ck_t += ck[1] * wk.y; ck_t += ck[2] * wk.z;
@@ -830,20 +831,20 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
       if (channel == 0) total[Layout::BETA_OFF + step] = b;
       if (writer) {
         const long ri = ((long)(NATIVE ? n : slot) * H + h) * L * DIM + step * DIM + channel;
-        rawk[ri] = __float2bfloat16(k[step]);
-        rawv[ri] = __float2bfloat16(v[step]);
+        rawk[ri] = PLA_FLOAT2BF16(k[step]);
+        rawv[ri] = PLA_FLOAT2BF16(v[step]);
         ring_g[ri] = g;
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
           ic_q[srow * strides.ic_q.row + step * strides.ic_q.step +
               ch * strides.ic_q.channel + j * strides.ic_q.window] =
-              __float2bfloat16(cq[j]);
+              PLA_FLOAT2BF16(cq[j]);
           ic_k[srow * strides.ic_k.row + step * strides.ic_k.step +
               ch * strides.ic_k.channel + j * strides.ic_k.window] =
-              __float2bfloat16(ck[j]);
+              PLA_FLOAT2BF16(ck[j]);
           ic_v[srow * strides.ic_v.row + step * strides.ic_v.step +
               ch * strides.ic_v.channel + j * strides.ic_v.window] =
-              __float2bfloat16(cv[j]);
+              PLA_FLOAT2BF16(cv[j]);
         }
         if (channel == 0) ring_beta[((long)(NATIVE ? n : slot) * H + h) * L + step] = b;
       }
@@ -1012,7 +1013,7 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
 #pragma unroll
     for (int step = 0; step < STEPS; ++step) {
       const int tok = bos + (step < n_tok ? step : n_tok - 1);
-      gate[step] = __bfloat162float(static_cast<const BF16*>(onorm.gate)[
+      gate[step] = PLA_BF162FLOAT(static_cast<const BF16*>(onorm.gate)[
           tok * onorm.gate_stride + ch]);
     }
     const float weight = onorm.weight[channel];
@@ -1028,7 +1029,7 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
       }
       const float rms = rsqrtf(bfly_add(sum, 32) * (1.0f / DIM) + onorm.eps);
       if (step < n_tok)
-        out[(long)(bos + step) * H * DIM + ch] = __float2bfloat16(
+        out[(long)(bos + step) * H * DIM + ch] = PLA_FLOAT2BF16(
             stage[step][channel] * rms * weight * ppu_sigmoid(gate[step]));
     }
     return;
@@ -1049,7 +1050,7 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
         conditioning[3 * STEPS + step] = result[STEPS + step][tid];
         if (step < n_tok)
           out[(long)(bos + step) * H * DIM + h * DIM + tid] =
-              __float2bfloat16(value);
+              PLA_FLOAT2BF16(value);
       }
       conditioning[4 * STEPS] = state_max[tid];
       group_sums<4 * STEPS + 1, 32>(conditioning, lane,
@@ -1086,7 +1087,7 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
             stage[step][r];
       else
         out[(long)(bos + step) * H * DIM + h * DIM + row0 + r] =
-            __float2bfloat16(stage[step][r]);
+            PLA_FLOAT2BF16(stage[step][r]);
     }
   }
 }
@@ -1197,18 +1198,18 @@ __global__ __launch_bounds__(128) void verify_precise_native(
         double history_q[3], history_k[3], history_v[3];
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
-          history_q[j] = __bfloat162float(cs_q[static_cast<long>(source) * strides.cs_q.slot +
+          history_q[j] = PLA_BF162FLOAT(cs_q[static_cast<long>(source) * strides.cs_q.slot +
               channel * strides.cs_q.channel + j * strides.cs_q.window]);
-          history_k[j] = __bfloat162float(cs_k[static_cast<long>(source) * strides.cs_k.slot +
+          history_k[j] = PLA_BF162FLOAT(cs_k[static_cast<long>(source) * strides.cs_k.slot +
               channel * strides.cs_k.channel + j * strides.cs_k.window]);
-          history_v[j] = __bfloat162float(cs_v[static_cast<long>(source) * strides.cs_v.slot +
+          history_v[j] = PLA_BF162FLOAT(cs_v[static_cast<long>(source) * strides.cs_v.slot +
               channel * strides.cs_v.channel + j * strides.cs_v.window]);
         }
         for (int t = 0; t < end - begin; ++t) {
           const long token = begin + t;
-          const double xq = __bfloat162float(x_q[token * strides.x_q + channel]);
-          const double xk = __bfloat162float(x_k[token * strides.x_k + channel]);
-          const double xv = __bfloat162float(x_v[token * strides.x_v + channel]);
+          const double xq = PLA_BF162FLOAT(x_q[token * strides.x_q + channel]);
+          const double xk = PLA_BF162FLOAT(x_k[token * strides.x_k + channel]);
+          const double xv = PLA_BF162FLOAT(x_v[token * strides.x_v + channel]);
           double q = xq * weights_q[3], k = xk * weights_k[3], v = xv * weights_v[3];
 #pragma unroll
           for (int j = 0; j < 3; ++j) {
@@ -1220,10 +1221,10 @@ __global__ __launch_bounds__(128) void verify_precise_native(
           k *= accurate_sigmoid(k);
           v *= accurate_sigmoid(v);
           const double gate = accurate_gate(a,
-              static_cast<double>(__bfloat162float(g_in[token * strides.g + channel])) + bias,
+              static_cast<double>(PLA_BF162FLOAT(g_in[token * strides.g + channel])) + bias,
               static_cast<double>(lower_bound));
           const double beta = accurate_sigmoid(
-              static_cast<double>(__bfloat162float(beta_in[token * strides.beta + h])));
+              static_cast<double>(PLA_BF162FLOAT(beta_in[token * strides.beta + h])));
           history_q[0] = history_q[1]; history_q[1] = history_q[2]; history_q[2] = xq;
           history_k[0] = history_k[1]; history_k[1] = history_k[2]; history_k[2] = xk;
           history_v[0] = history_v[1]; history_v[1] = history_v[2]; history_v[2] = xv;
@@ -1233,21 +1234,21 @@ __global__ __launch_bounds__(128) void verify_precise_native(
           if (lane == 0) { norm_q[warp] = qsum; norm_k[warp] = ksum; }
           if (pass == 0) {
             const long record = ((static_cast<long>(n) * H + h) * Q + t) * DIM + tid;
-            rawk[record] = __float2bfloat16(static_cast<float>(k));
-            rawv[record] = __float2bfloat16(static_cast<float>(v));
+            rawk[record] = PLA_FLOAT2BF16(static_cast<float>(k));
+            rawv[record] = PLA_FLOAT2BF16(static_cast<float>(v));
             ring_g[record] = static_cast<float>(gate);
             if (tid == 0) ring_beta[(static_cast<long>(n) * H + h) * Q + t] = static_cast<float>(beta);
 #pragma unroll
             for (int j = 0; j < 3; ++j) {
               ic_q[static_cast<long>(n) * strides.ic_q.row + t * strides.ic_q.step +
                   channel * strides.ic_q.channel + j * strides.ic_q.window] =
-                  __float2bfloat16(static_cast<float>(history_q[j]));
+                  PLA_FLOAT2BF16(static_cast<float>(history_q[j]));
               ic_k[static_cast<long>(n) * strides.ic_k.row + t * strides.ic_k.step +
                   channel * strides.ic_k.channel + j * strides.ic_k.window] =
-                  __float2bfloat16(static_cast<float>(history_k[j]));
+                  PLA_FLOAT2BF16(static_cast<float>(history_k[j]));
               ic_v[static_cast<long>(n) * strides.ic_v.row + t * strides.ic_v.step +
                   channel * strides.ic_v.channel + j * strides.ic_v.window] =
-                  __float2bfloat16(static_cast<float>(history_v[j]));
+                  PLA_FLOAT2BF16(static_cast<float>(history_v[j]));
             }
           }
           __syncthreads();
@@ -1280,7 +1281,7 @@ __global__ __launch_bounds__(128) void verify_precise_native(
             dot_q = accurate_warp_sum(dot_q);
             if (lane == 0)
               out[token * H * DIM + static_cast<long>(h) * DIM + value_row] =
-                  __float2bfloat16(static_cast<float>(dot_q));
+                  PLA_FLOAT2BF16(static_cast<float>(dot_q));
           }
           __syncthreads();
         }
