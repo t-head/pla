@@ -11,8 +11,14 @@ struct Cursors {
   bool fold_every_commit;
 };
 
+struct SglangCommitPlan {
+  FastCommitPlan fast;
+  std::size_t shared = 0;
+};
+
 void launch_sglang_fold_and_verify(const Verify&, hggcStream_t);
-void launch_sglang_materialize(const Commit&, hggcStream_t);
+SglangCommitPlan plan_sglang_materialize(const Commit&);
+void launch_sglang_materialize(const Commit&, const SglangCommitPlan&, hggcStream_t);
 void launch_sglang_finish(const Commit&, hggcStream_t);
 void launch_cursors(const Cursors&, hggcStream_t);
 

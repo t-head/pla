@@ -3,9 +3,13 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+from inspect import signature
+
 import torch
 
 from ..gdn_replayssm._C import commit as _commit
+from ..gdn_replayssm._C import commit_after_verify as _commit_after_verify
 from ..gdn_replayssm._C import cursors as _cursors
 from ..gdn_replayssm._C import verify as _verify
 
@@ -134,6 +138,33 @@ def commit_gdn_replayssm_circular(
     )
 
 
+@lru_cache(maxsize=None)
+def _scatter_accepts_src_indices(scatter) -> bool:
+    return "src_indices_raw" in signature(scatter).parameters
+
+
+def _check_conv_index(index, name, shape, device) -> None:
+    if index.ndim != 1 or index.shape != shape:
+        raise ValueError(f"{name} must have shape {tuple(shape)}")
+    if index.device != device or index.dtype not in (torch.int32, torch.int64):
+        raise ValueError(f"{name} must be an int32 or int64 tensor on {device}")
+
+
+def _check_conv_layout(pool, window, device, supports_src_indices) -> None:
+    if pool.device != device or window.device != device or not pool.is_cuda:
+        raise ValueError("conv states and windows must be on the replay CUDA device")
+    if pool.ndim != 4 or window.ndim != 5:
+        raise ValueError("conv states and windows must have ranks 4 and 5")
+    if pool.shape[0] != window.shape[0] or pool.shape[2:] != window.shape[3:]:
+        raise ValueError("conv states and windows must have matching layer and entry shapes")
+    if supports_src_indices:
+        if (pool.shape[-1] != 1 and pool.stride(-1) != 1
+                or pool.shape[-2] != 1 and pool.stride(-2) != pool.shape[-1]):
+            raise ValueError("the conv state entry must be contiguous")
+    elif not pool.is_contiguous():
+        raise ValueError("this SGLang version requires a contiguous conv state pool")
+
+
 def commit_gdn_replayssm_after_verify(
     *,
     spec_state,
@@ -164,36 +195,56 @@ def commit_gdn_replayssm_after_verify(
         raise ValueError("tracking indices and steps must be supplied together")
     if len(spec_state.conv) != len(spec_state.intermediate_conv_window):
         raise ValueError("conv states and windows must have matching lengths")
-    from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
-        fused_conv_window_scatter_with_mask,
-    )
 
-    commit_gdn_replayssm_spec(
-        write_pos=write_pos, cache_base=cache_base, is_flush=is_flush,
-        num_accepted=accept_lens, replay_indices=replay_indices,
-        state_batch_indices=state_batch_indices,
-        max_cache_len=spec_state.replayssm_d.shape[-2],
-        max_spec_len=max_spec_len, fold_every_commit=fold_every_commit,
-        null_block_id=null_block_id,
-    )
-    commit_gdn_replayssm_circular(
-        checkpoint_state=spec_state.temporal,
-        d_cache=spec_state.replayssm_d, k_cache=spec_state.replayssm_k,
-        g_cache=spec_state.replayssm_g,
-        d_residual_cache=spec_state.replayssm_rawv,
-        k_residual_cache=spec_state.replayssm_rawk,
-        state_batch_indices=state_batch_indices, replay_indices=replay_indices,
-        write_pos=write_pos, cache_base=cache_base, is_flush=is_flush,
-        accept_lens=accept_lens, mamba_track_indices=mamba_track_indices,
-        mamba_steps_to_track=mamba_steps_to_track, null_block_id=null_block_id,
-    )
-    for conv_states, window in zip(spec_state.conv, spec_state.intermediate_conv_window):
-        fused_conv_window_scatter_with_mask(
-            conv_states, window, state_batch_indices,
-            last_correct_step_indices, src_indices_raw,
+    conv_windows = []
+    if state_batch_indices.numel():
+        conv_windows = [(pool, window) for pool, window in
+                        zip(spec_state.conv, spec_state.intermediate_conv_window) if pool.numel()]
+    if conv_windows:
+        from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
+            fused_conv_window_scatter_with_mask,
         )
+
+        supports_src_indices = _scatter_accepts_src_indices(fused_conv_window_scatter_with_mask)
+        if src_indices_raw is not None and not supports_src_indices:
+            raise ValueError("this SGLang version does not support src_indices_raw")
+        device = write_pos.device
+        shape = state_batch_indices.shape
+        _check_conv_index(state_batch_indices, "state_batch_indices", shape, device)
+        _check_conv_index(last_correct_step_indices, "last_correct_step_indices", shape, device)
         if mamba_track_indices is not None:
-            fused_conv_window_scatter_with_mask(
-                conv_states, window, mamba_track_indices,
-                mamba_steps_to_track, src_indices_raw,
-            )
+            _check_conv_index(mamba_track_indices, "mamba_track_indices", shape, device)
+            _check_conv_index(mamba_steps_to_track, "mamba_steps_to_track", shape, device)
+        if src_indices_raw is not None:
+            _check_conv_index(src_indices_raw, "src_indices_raw", shape, device)
+        for pool, window in conv_windows:
+            _check_conv_layout(pool, window, device, supports_src_indices)
+
+        # SGLang recognizes any negative destination or step as inactive.
+        slots = state_batch_indices
+        if null_block_id >= 0:
+            slots = slots.masked_fill(slots <= null_block_id, -1)
+        scatter_rows = [(slots.to(torch.int32).contiguous(),
+                         last_correct_step_indices.to(torch.int32).contiguous())]
+        if mamba_track_indices is not None:
+            inactive = state_batch_indices <= null_block_id
+            if null_block_id >= 0:
+                inactive = inactive | (mamba_track_indices <= null_block_id)
+            track_steps = mamba_steps_to_track.masked_fill(inactive, -1)
+            scatter_rows.append((mamba_track_indices.to(torch.int32).contiguous(),
+                                 track_steps.to(torch.int32).contiguous()))
+        scatter_src = ()
+        if supports_src_indices:
+            src = (torch.arange(shape[0], dtype=torch.int32, device=device)
+                   if src_indices_raw is None else src_indices_raw.to(torch.int32).contiguous())
+            scatter_src = (src,)
+
+    _commit_after_verify(
+        spec_state.temporal, spec_state.replayssm_d, spec_state.replayssm_k, spec_state.replayssm_g,
+        spec_state.replayssm_rawv, spec_state.replayssm_rawk, state_batch_indices, replay_indices,
+        write_pos, cache_base, is_flush, accept_lens, mamba_track_indices, mamba_steps_to_track,
+        null_block_id, max_spec_len, fold_every_commit,
+    )
+    for pool, window in conv_windows:
+        for slots, steps in scatter_rows:
+            fused_conv_window_scatter_with_mask(pool, window, slots, steps, *scatter_src)

@@ -205,10 +205,9 @@ __global__ void cursor_kernel(Cursors p) {
 }
 
 template <class S, class C>
-void commit_typed(const Commit& p, hggcStream_t stream) {
-  const size_t shared = sizeof(float) * (int64_t(p.capacity) * (p.key_dim + 10) + 2);
-  if (shared > 48 * 1024) throw std::invalid_argument("GDN replay commit exceeds 48KiB shared memory");
-  compact_commit_kernel<S, C><<<dim3((p.value_dim + 7) / 8, p.batch, p.value_heads * p.layers), THREADS, shared, stream>>>(p);
+void commit_typed(const Commit& p, size_t shared, hggcStream_t stream) {
+  const dim3 grid((int64_t(p.value_dim) + 7) / 8, p.batch, p.value_heads * p.layers);
+  compact_commit_kernel<S, C><<<grid, THREADS, shared, stream>>>(p);
 }
 
 }  // namespace
@@ -222,10 +221,23 @@ void launch_sglang_fold_and_verify(const Verify& p, hggcStream_t stream) {
   launch_verify(p, stream);
 }
 
-void launch_sglang_materialize(const Commit& p, hggcStream_t stream) {
-  if (p.batch == 0 || p.layers == 0) return;
-  if (!launch_fast_commit(p, stream)) {
-    PLA_GDN_REPLAY_DISPATCH(p.state.dtype, S, PLA_GDN_REPLAY_DISPATCH(p.d.dtype, C, (commit_typed<S, C>(p, stream))));
+SglangCommitPlan plan_sglang_materialize(const Commit& p) {
+  if (p.batch == 0 || p.layers == 0) return {};
+  const auto fast = plan_fast_commit(p);
+  if (fast.tile_v) return {fast, 0};
+  const size_t shared = sizeof(float) * (int64_t(p.capacity) * (p.key_dim + 10) + 2);
+  if (shared > 48 * 1024) throw std::invalid_argument("GDN replay commit exceeds 48KiB shared memory");
+  if (p.batch > 65535 || int64_t(p.value_heads) * p.layers > 65535)
+    throw std::invalid_argument("GDN replay commit exceeds the launch grid limits");
+  return {{}, shared};
+}
+
+void launch_sglang_materialize(const Commit& p, const SglangCommitPlan& plan, hggcStream_t stream) {
+  if (plan.fast.tile_v) {
+    launch_fast_commit(p, plan.fast, stream);
+  } else if (plan.shared) {
+    PLA_GDN_REPLAY_DISPATCH(p.state.dtype, S,
+      PLA_GDN_REPLAY_DISPATCH(p.d.dtype, C, (commit_typed<S, C>(p, plan.shared, stream))));
   }
 }
 

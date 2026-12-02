@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <hggc_runtime.h>
 
@@ -37,6 +38,12 @@ struct Commit {
   bool extended_base = false;
 };
 
+struct FastCommitPlan {
+  int tile_v = 0;
+  int64_t head_work = 0;
+  std::size_t shared = 0;
+};
+
 enum HistoryFormat : int { CompactDKG, RawWindow, CachedUKG };
 
 struct Materialize {
@@ -54,6 +61,8 @@ struct Materialize {
 
 void launch_verify(const Verify&, hggcStream_t);
 void launch_materialize(const Materialize&, hggcStream_t);
+FastCommitPlan plan_fast_commit(const Commit&);
+void launch_fast_commit(const Commit&, const FastCommitPlan&, hggcStream_t);
 bool launch_fast_commit(const Commit&, hggcStream_t);
 
 }

@@ -333,7 +333,8 @@ class DeviceTests(unittest.TestCase):
         # Cover T3 eager/lean and T4 compat/eager/lean with the actual SGLang ABI.
         shapes = ((32, 2, 6, 3), (63, 2, 6, 3), (64, 2, 6, 3),
                   (20, 8, 24, 3), (85, 2, 6, 3), (69, 4, 12, 3),
-                  (32, 2, 6, 4), (48, 2, 6, 4), (64, 2, 8, 4))
+                  (32, 2, 6, 4), (47, 2, 8, 4), (48, 2, 8, 4),
+                  (85, 2, 6, 4), (64, 2, 8, 4))
         for batch, heads, value_heads, width in shapes:
             for precision in ("tf32", "ieee"):
                 with self.subTest(B=batch, H=heads, HV=value_heads, T=width, dot=precision):
@@ -365,11 +366,46 @@ class DeviceTests(unittest.TestCase):
                     graph = t.cuda.CUDAGraph()
                     with t.cuda.graph(graph, stream=stream):
                         self.api.gdn_replayssm_spec_decode(**kwargs)
+                    t.cuda.current_stream(self.device).wait_stream(stream)
                     for _ in range(2):
                         restore_mutated(data, before)
                         graph.replay()
                         t.cuda.synchronize(self.device)
                         self.compare(data, expected, before)
+
+    def test_normalized_keys_match_across_lean_dispatch_boundary(self):
+        t = self.torch
+        for width in (3, 4):
+            with self.subTest(T=width):
+                data = make_case(Case(B=48, H=1, HV=8, T=width, K=128, V=128, layers=1),
+                                 device=self.device, strided=False, lengths=[width] * 47 + [0])
+                # This BF16 key can round differently if the four partial
+                # norm sums are combined per lane before the warp reduction.
+                key = data["k"][0, 0, 0]
+                key.zero_()
+                key[[0, 17, 32, 51, 64, 71, 85, 96, 105, 117, 119, 123]] = key.new_tensor(
+                    [0.046630859375, 7.78125, 2.078125, 0.0147705078125, 0.08251953125,
+                     2.4375, 0.1611328125, 1.1640625, 0.1298828125, 0.062255859375,
+                     1.078125, 0.158203125])
+                replay = int(data["replay_indices"][0])
+                pos = int(data["cache_base"][replay] + data["write_pos"][replay]) & 15
+                record = data["k_cache"][0, replay, 0, pos]
+                before = snapshot_mutated(data)
+                kwargs = decode_kwargs(data) | {"dot_precision": "tf32"}
+                reference = None
+                for batch in (47, 48):
+                    restore_mutated(data, before)
+                    record.fill_(-17)
+                    self.api.gdn_replayssm_spec_decode(**(kwargs | dict(
+                        query_start_loc=kwargs["query_start_loc"][:batch + 1],
+                        ssm_state_indices=kwargs["ssm_state_indices"][:batch],
+                        replay_indices=kwargs["replay_indices"][:batch],
+                    )))
+                    self.assertGreater(float(record[17]), 0)
+                    if reference is None:
+                        reference = record.clone()
+                    else:
+                        self.assertTrue(t.equal(record, reference), "normalized BF16 cache key changed")
 
     def test_asymmetric_state_layout_and_spec_lengths(self):
         # New cases, not claimed as upstream UT extraction. V != K catches an
@@ -599,6 +635,39 @@ class DeviceTests(unittest.TestCase):
                 graph.replay()
                 t.cuda.synchronize()
                 compare()
+
+            restore()
+            # Positive conv steps and tracking targets on a null source row
+            # must leave both state pools untouched, even when slot 0 exists.
+            data["ssm_state_indices"][1] = 0
+            last[1] = 0
+            track[1] = 2
+            steps[1] = 0
+            self.api.commit_gdn_replayssm_after_verify(**kwargs, null_block_id=0)
+            t.cuda.synchronize()
+            compare()
+
+    def test_pr_after_verify_rejects_fold_before_advancing_cursor(self):
+        from types import SimpleNamespace
+
+        data = make_case(Case(B=1, H=1, HV=1, K=256, V=128,
+                              T=4, L=64, history=0, layers=1), device=self.device)
+        self.api.gdn_replayssm_spec_decode(**decode_kwargs(data))
+        before = snapshot_mutated(data)
+        state = SimpleNamespace(temporal=data["checkpoint_state"], replayssm_d=data["d_cache"],
+                                replayssm_k=data["k_cache"], replayssm_g=data["g_cache"],
+                                replayssm_rawv=data["rawv_cache"], replayssm_rawk=data["rawk_cache"],
+                                conv=(), intermediate_conv_window=())
+        with self.assertRaisesRegex((ValueError, RuntimeError), "exceeds 48KiB shared memory"):
+            self.api.commit_gdn_replayssm_after_verify(
+                spec_state=state, write_pos=data["write_pos"], cache_base=data["cache_base"],
+                is_flush=data["is_flush"], state_batch_indices=data["ssm_state_indices"],
+                replay_indices=data["replay_indices"], accept_lens=data["accept_lens"],
+                last_correct_step_indices=data["accept_lens"] - 1, fold_every_commit=True,
+            )
+        self.torch.cuda.synchronize()
+        for name in before:
+            self.assertTrue(self.torch.equal(data[name], before[name]), name)
 
     def test_contiguous_metadata_zero_accept_flush_and_wrap(self):
         data = make_case(device=self.device, strided=False)

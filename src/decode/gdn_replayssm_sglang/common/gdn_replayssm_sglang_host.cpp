@@ -5,9 +5,12 @@
 namespace pla::gdn_replayssm::host {
 namespace {
 
-void commit(T state, T d, T keys, T g, OptionalTensor dr, OptionalTensor kr,
-            T slots, T indices, T wp, T base, T flush, T accepted,
-            OptionalTensor track, OptionalTensor steps, int64_t null_slot) {
+replay::Commit prepare_commit(const T& state, const T& d, const T& keys, const T& g,
+                              const OptionalTensor& dr, const OptionalTensor& kr,
+                              const T& slots, const T& indices, const T& wp,
+                              const T& base, const T& flush, const T& accepted,
+                              const OptionalTensor& track, const OptionalTensor& steps,
+                              int64_t null_slot) {
   TORCH_CHECK(dr.has_value() == kr.has_value(), "residual caches must be supplied together");
   TORCH_CHECK(track.has_value() == steps.has_value(), "tracking indices and steps must be supplied together");
   replay::Commit p{};
@@ -61,27 +64,49 @@ void commit(T state, T d, T keys, T g, OptionalTensor dr, OptionalTensor kr,
     shape(*steps, {p.batch}, "mamba_steps_to_track");
   }
   check.aliases();
-  const c10::cuda::CUDAGuard guard(state.device());
-  if (p.batch != 0) {
-    replay::launch_sglang_materialize(p, pla::current_stream());
+  return p;
+}
+
+void materialize_and_finish(const replay::Commit& p, const replay::SglangCommitPlan& plan,
+                            hggcStream_t stream) {
+  if (p.batch) {
+    replay::launch_sglang_materialize(p, plan, stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    replay::launch_sglang_finish(p, pla::current_stream());
+    replay::launch_sglang_finish(p, stream);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void cursors(T wp, T base, T flush, T accepted, T indices, T slots,
-             int64_t length, std::optional<int64_t> max_steps, bool fold_every_commit,
-             std::optional<int64_t> buffer_len, int64_t null_slot) {
+replay::Cursors cursor_policy(int length, std::optional<int64_t> max_steps,
+                              bool fold_every_commit, std::optional<int64_t> buffer_len,
+                              int null_slot) {
   replay::Cursors p{};
-  p.capacity = capacity(length, "max_cache_len");
+  p.capacity = length;
   TORCH_CHECK(fold_every_commit || max_steps.has_value(),
               "the lazy fold needs max_spec_len for its early flush");
   p.max_steps = fold_every_commit ? p.capacity : window(*max_steps, length);
   p.buffer_len = capacity(buffer_len.value_or(length), "cache_buf_len");
   TORCH_CHECK(p.buffer_len >= p.capacity, "cache_buf_len must be >= max_cache_len");
-  p.null_slot = null_index(null_slot);
+  p.null_slot = null_slot;
   p.fold_every_commit = fold_every_commit;
+  return p;
+}
+
+void commit(T state, T d, T keys, T g, OptionalTensor dr, OptionalTensor kr,
+            T slots, T indices, T wp, T base, T flush, T accepted,
+            OptionalTensor track, OptionalTensor steps, int64_t null_slot) {
+  const auto p = prepare_commit(state, d, keys, g, dr, kr, slots, indices, wp, base, flush,
+                                accepted, track, steps, null_slot);
+  const auto plan = replay::plan_sglang_materialize(p);
+  const c10::cuda::CUDAGuard guard(state.device());
+  materialize_and_finish(p, plan, pla::current_stream());
+}
+
+void cursors(T wp, T base, T flush, T accepted, T indices, T slots,
+             int64_t length, std::optional<int64_t> max_steps, bool fold_every_commit,
+             std::optional<int64_t> buffer_len, int64_t null_slot) {
+  auto p = cursor_policy(capacity(length, "max_cache_len"), max_steps, fold_every_commit,
+                         buffer_len, null_index(null_slot));
   Checks check(wp);
   p.wp = check.tensor(wp, "write_pos", 1, 0, Kind::Index, true);
   p.base = check.tensor(base, "cache_base", 1, 0, Kind::Index, true);
@@ -101,11 +126,38 @@ void cursors(T wp, T base, T flush, T accepted, T indices, T slots,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+void commit_after_verify(T state, T d, T keys, T g, OptionalTensor dr, OptionalTensor kr,
+                         T slots, T indices, T wp, T base, T flush, T accepted,
+                         OptionalTensor track, OptionalTensor steps, int64_t null_slot,
+                         std::optional<int64_t> max_steps, bool fold_every_commit) {
+  const auto p = prepare_commit(state, d, keys, g, dr, kr, slots, indices, wp, base, flush,
+                                accepted, track, steps, null_slot);
+  auto cursor = cursor_policy(p.capacity, max_steps, fold_every_commit, std::nullopt, p.null_slot);
+  cursor.wp = p.wp;
+  cursor.base = p.base;
+  cursor.flush = p.flush;
+  cursor.accepted = p.accepted;
+  cursor.replay = p.replay;
+  cursor.slots = p.slots;
+  cursor.batch = p.batch;
+  cursor.replay_slots = p.replay_slots;
+
+  const auto plan = replay::plan_sglang_materialize(p);
+  const c10::cuda::CUDAGuard guard(state.device());
+  const auto stream = pla::current_stream();
+  if (cursor.batch) {
+    replay::launch_cursors(cursor, stream);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+  materialize_and_finish(p, plan, stream);
+}
+
 }  // namespace
 
 void bind_sglang(pybind11::module_& m) {
   m.def("commit", &commit);
   m.def("cursors", &cursors);
+  m.def("commit_after_verify", &commit_after_verify);
 }
 
 }  // namespace pla::gdn_replayssm::host

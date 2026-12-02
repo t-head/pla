@@ -669,18 +669,18 @@ void verify_typed(const Verify& p, hggcStream_t stream) {
 
 }  // namespace
 
-bool launch_fast_commit(const Commit& p, hggcStream_t stream) {
+FastCommitPlan plan_fast_commit(const Commit& p) {
   if (p.tracking || p.state.dtype != F32 || p.key_dim != FAST_COMMIT_K ||
       p.capacity < 1 || p.capacity > 32 || (p.capacity & (p.capacity - 1)) != 0 ||
       p.value_dim < 1 || p.batch < 1 || p.layers < 1 || p.heads < 1 ||
       p.value_heads < 1 || p.value_heads % p.heads != 0)
-    return false;
+    return {};
   if ((p.d.dtype != F32 && p.d.dtype != F16 && p.d.dtype != BF16) ||
       p.keys.dtype != p.d.dtype || p.g.dtype != F32 ||
       (p.residual && (p.dr.dtype != p.d.dtype || p.kr.dtype != p.d.dtype)))
-    return false;
+    return {};
   const int64_t grid_z = int64_t(p.value_heads) * p.layers;
-  if (p.batch > 65535 || grid_z > 65535) return false;
+  if (p.batch > 65535 || grid_z > 65535) return {};
   // Few heads leave most CUs idle; 16-row tiles finish in one pass with 4x the CTAs. Beyond 32
   // heads the extra CTAs cost more in the no-op rounds than the single pass saves.
   const int64_t head_work = int64_t(p.batch) * p.value_heads * p.layers;
@@ -695,12 +695,17 @@ bool launch_fast_commit(const Commit& p, hggcStream_t stream) {
   if (p.value_dim % tile_v != 0 || !aligned(p.state, 4) || !aligned(p.keys, cache_vector) ||
       !aligned(p.d, cache_vector) ||
       (p.residual && (!aligned(p.kr, cache_vector) || !aligned(p.dr, cache_vector))))
-    return false;
+    return {};
   const size_t shared = sizeof(float) *
       (size_t(p.capacity) * (p.residual ? 2 : 1) * (FAST_COMMIT_K + tile_v) + 1);
-  if (shared > 48 * 1024) return false;
+  if (shared > 48 * 1024) return {};
+  return {tile_v, head_work, shared};
+}
+
+void launch_fast_commit(const Commit& p, const FastCommitPlan& plan, hggcStream_t stream) {
+  const auto [tile_v, head_work, shared] = plan;
   const dim3 grid(static_cast<unsigned int>((int64_t(p.value_dim) + tile_v - 1) / tile_v),
-                  p.batch, static_cast<unsigned int>(grid_z));
+                  p.batch, static_cast<unsigned int>(int64_t(p.value_heads) * p.layers));
   const bool i32 = p.slots.dtype == I32 && p.replay.dtype == I32 && p.wp.dtype == I32 &&
                    p.base.dtype == I32;
   const CommitLite q{p.state_slots, p.replay_slots, p.null_slot, p.residual, p.extended_base,
@@ -710,30 +715,30 @@ bool launch_fast_commit(const Commit& p, hggcStream_t stream) {
   if (p.d.dtype == BF16 && p.value_dim == 128 && p.capacity <= 16) {
     if (head_work <= 32) {
       launch_tensor_commit<16>(q, i32, grid, stream);
-      return true;
+      return;
     }
     // Wider matrix tiles serve the circular adapter's int32 cursors and int8 flush flags.
     if (p.extended_base && p.residual && p.capacity == 16 && i32 && p.flush.dtype == I8) {
       if (head_work <= 128) launch_tensor_commit<32>(q, i32, grid, stream);
       else launch_tensor_commit<64>(q, i32, grid, stream);
-      return true;
+      return;
     }
   }
-  if (wide) {
+  if (tile_v == 128) {
     if (i32 && p.flush.dtype == I8)
       fast_commit_kernel<BF, 16, true, 128, true, true><<<grid, FAST_COMMIT_THREADS, shared, stream>>>(q);
     else if (i32)
       fast_commit_kernel<BF, 16, true, 128, false, true><<<grid, FAST_COMMIT_THREADS, shared, stream>>>(q);
     else
       fast_commit_kernel<BF, 16, false, 128, false, true><<<grid, FAST_COMMIT_THREADS, shared, stream>>>(q);
-    return true;
+    return;
   }
   if (i32 && p.d.dtype == BF16 && p.capacity <= 16 && p.flush.dtype == I8) {
     if (tile_v == 16) fast_commit_kernel<BF, 16, true, 16, true>
         <<<grid, FAST_COMMIT_THREADS, shared, stream>>>(q);
     else fast_commit_kernel<BF, 16, true, 64, true>
         <<<grid, FAST_COMMIT_THREADS, shared, stream>>>(q);
-    return true;
+    return;
   }
   if (i32) {
     if (tile_v == 16) launch_fast_commit_capacity<true, 16>(q, grid, shared, stream);
@@ -742,6 +747,12 @@ bool launch_fast_commit(const Commit& p, hggcStream_t stream) {
     if (tile_v == 16) launch_fast_commit_capacity<false, 16>(q, grid, shared, stream);
     else launch_fast_commit_capacity<false, 64>(q, grid, shared, stream);
   }
+}
+
+bool launch_fast_commit(const Commit& p, hggcStream_t stream) {
+  const auto plan = plan_fast_commit(p);
+  if (!plan.tile_v) return false;
+  launch_fast_commit(p, plan, stream);
   return true;
 }
 
