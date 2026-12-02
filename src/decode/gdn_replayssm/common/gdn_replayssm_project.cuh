@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+template <int Width>
+__device__ __forceinline__ float project_norm_sum(const float (*partial)[Width], int column) {
+  return partial[0][column] + partial[1][column] + partial[2][column] + partial[3][column];
+}
+
 // Loads are issued before the first barrier and outside data-dependent branches (a load inside a
 // branch must complete before the merge): row metadata, then cursors plus every token's Q/K/V
 // element, then the whole history ring. Q/K norms are reduced across the four warps.
@@ -107,8 +112,8 @@ __global__ __launch_bounds__(128) void project_verify_prepare_kernel(VerifyLite 
 
   #pragma unroll
   for (int t = 0; t < T; ++t) {
-    const float qnorm = partial[0][t] + partial[1][t] + partial[2][t] + partial[3][t];
-    const float knorm = partial[0][T + t] + partial[1][T + t] + partial[2][T + t] + partial[3][T + t];
+    const float qnorm = project_norm_sum(partial, t);
+    const float knorm = project_norm_sum(partial, T + t);
     float q = 0.f, k = 0.f;
     if (t < n) {
       q = qv[t] * (p.scale * (1.f / norm_denominator(qnorm, p.norm_policy, p.epsilon)));
@@ -249,7 +254,7 @@ __global__ __launch_bounds__(128) void project_verify_prepare_kernel(VerifyLite 
 }
 
 // Register-lean variant for large grids, where occupancy rather than load latency limits speed.
-template <int T, bool I32>
+template <int T, bool I32, bool EagerNorm = false>
 __global__ __launch_bounds__(128) void project_verify_prepare_lean_kernel(VerifyLite p) {
   const int row = blockIdx.y, hv = blockIdx.z;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -286,28 +291,54 @@ __global__ __launch_bounds__(128) void project_verify_prepare_lean_kernel(Verify
   float* beta = G + T;
   float* norms = beta + T;
   float* hdec = norms + 2 * T;
+  auto* partial = reinterpret_cast<float (*)[2 * T]>(hdec + 1);
+
+  if constexpr (EagerNorm) {
+    // Preserve the eager reduction tree for tiles moved to this schedule.
+    // Stage raw Q/K in their shared tiles so the normalization pass can reuse them.
+    #pragma unroll
+    for (int t = 0; t < T; ++t) {
+      if (t < n) {
+        const float q = read<BF>(p.q, (bos + t) * p.q.stride[0] + h * 128 + tid);
+        const float k = read<BF>(p.k, (bos + t) * p.k.stride[0] + h * 128 + tid);
+        qs[t * 128 + tid] = q;
+        ks[t * 128 + tid] = k;
+        const float qnorm = sum_warp(q * q), knorm = sum_warp(k * k);
+        if (lane == 0) {
+          partial[warp][t] = qnorm;
+          partial[warp][T + t] = knorm;
+        }
+      }
+    }
+  }
 
   for (int t = warp; t < T; t += 4) {
     float qnorm = 0.f, knorm = 0.f;
-    if (t < n) {
-      #pragma unroll
-      for (int x = lane; x < 128; x += 32) {
-        const float q = read<BF>(p.q, (bos + t) * p.q.stride[0] + h * 128 + x);
-        const float k = read<BF>(p.k, (bos + t) * p.k.stride[0] + h * 128 + x);
-        qnorm = fmaf(q, q, qnorm);
-        knorm = fmaf(k, k, knorm);
+    if constexpr (!EagerNorm) {
+      if (t < n) {
+        #pragma unroll
+        for (int x = lane; x < 128; x += 32) {
+          const float q = read<BF>(p.q, (bos + t) * p.q.stride[0] + h * 128 + x);
+          const float k = read<BF>(p.k, (bos + t) * p.k.stride[0] + h * 128 + x);
+          qnorm = fmaf(q, q, qnorm);
+          knorm = fmaf(k, k, knorm);
+        }
       }
+      qnorm = sum_warp(qnorm);
+      knorm = sum_warp(knorm);
     }
-    qnorm = sum_warp(qnorm);
-    knorm = sum_warp(knorm);
     if (lane == 0) {
-      norms[t] = 0.f;
-      norms[T + t] = 0.f;
+      if constexpr (!EagerNorm) {
+        norms[t] = 0.f;
+        norms[T + t] = 0.f;
+      }
       gates[t] = 0.f;
       beta[t] = 0.f;
       if (t < n) {
-        norms[t] = p.scale * (1.f / norm_denominator(qnorm, p.norm_policy, p.epsilon));
-        norms[T + t] = 1.f / norm_denominator(knorm, p.norm_policy, p.epsilon);
+        if constexpr (!EagerNorm) {
+          norms[t] = p.scale * (1.f / norm_denominator(qnorm, p.norm_policy, p.epsilon));
+          norms[T + t] = 1.f / norm_denominator(knorm, p.norm_policy, p.epsilon);
+        }
         const float a = read_any(p.a, (bos + t) * p.a.stride[0] + hv);
         const float b = read_any(p.b, (bos + t) * p.b.stride[0] + hv);
         const float dt_bias = read_any(bias_source, p.processed_gates ? 0 : hv * bias_source.stride[0]);
@@ -324,9 +355,19 @@ __global__ __launch_bounds__(128) void project_verify_prepare_lean_kernel(Verify
   for (int t = 0; t < T; ++t) {
     float q = 0.f, k = 0.f;
     if (t < n) {
-      q = read<BF>(p.q, (bos + t) * p.q.stride[0] + h * 128 + tid) * norms[t];
-      const float rawk = read<BF>(p.k, (bos + t) * p.k.stride[0] + h * 128 + tid);
-      k = rawk * norms[T + t];
+      float rawk;
+      if constexpr (EagerNorm) {
+        const float qnorm = project_norm_sum(partial, t);
+        const float knorm = project_norm_sum(partial, T + t);
+        const float rawq = qs[t * 128 + tid];
+        rawk = ks[t * 128 + tid];
+        q = rawq * (p.scale * (1.f / norm_denominator(qnorm, p.norm_policy, p.epsilon)));
+        k = rawk * (1.f / norm_denominator(knorm, p.norm_policy, p.epsilon));
+      } else {
+        q = read<BF>(p.q, (bos + t) * p.q.stride[0] + h * 128 + tid) * norms[t];
+        rawk = read<BF>(p.k, (bos + t) * p.k.stride[0] + h * 128 + tid);
+        k = rawk * norms[T + t];
+      }
       if (key_writer) {
         const float hi = rounded<BF>(k), lo = rounded<BF>(k - hi);
         const int phys = (base + wp + t) & (p.capacity - 1);
@@ -594,6 +635,25 @@ __global__ __launch_bounds__(128) void project_verify_project_kernel(VerifyLite 
   }
 }
 
+template <int T, bool I32>
+inline void launch_project_verify_prepare(const VerifyLite& p, hggcStream_t stream,
+                                          dim3 grid, size_t shared, bool eager, bool was_eager) {
+  if (!eager) {
+    if constexpr (T == 4 || (T == 3 && I32)) {
+      if (was_eager) {
+        project_verify_prepare_lean_kernel<T, I32, true>
+            <<<grid, 128, shared + sizeof(float) * 8 * T, stream>>>(p);
+        return;
+      }
+    }
+    project_verify_prepare_lean_kernel<T, I32><<<grid, 128, shared, stream>>>(p);
+  } else if (p.capacity <= 16) {
+    project_verify_prepare_kernel<T, 16, I32><<<grid, 128, shared, stream>>>(p);
+  } else {
+    project_verify_prepare_kernel<T, 32, I32><<<grid, 128, shared, stream>>>(p);
+  }
+}
+
 template <int T>
 inline void launch_project_verify_steps(const VerifyLite& p, hggcStream_t stream,
                                         bool sglang_compat = false) {
@@ -614,23 +674,29 @@ inline void launch_project_verify_steps(const VerifyLite& p, hggcStream_t stream
     }
   }
   // Few heads are latency bound and prefetch everything; many heads are occupancy bound.
-  const bool eager = head_work < 512;
+  // T4's history prefetch reaches its register-limited second wave earlier.
+  // Keep narrow grids eager; use the existing lean preparation for larger T4 grids.
+  constexpr int original_eager_limit = 512;
+  int eager_limit = T == 4 ? 384 : original_eager_limit;
+  if constexpr (T == 3) {
+    if (i32 && p.tf32 && !p.exact && p.capacity == 16 && p.flush.data && p.flush.dtype == I8)
+      eager_limit = 384;
+  }
+  const bool eager = head_work < eager_limit;
+  const bool was_eager = head_work < original_eager_limit;
   if (i32) {
-    if (!eager)
-      project_verify_prepare_lean_kernel<T, true><<<prepare_grid, 128, shared, stream>>>(p);
-    else if (p.capacity <= 16)
-      project_verify_prepare_kernel<T, 16, true><<<prepare_grid, 128, shared, stream>>>(p);
-    else
-      project_verify_prepare_kernel<T, 32, true><<<prepare_grid, 128, shared, stream>>>(p);
+    launch_project_verify_prepare<T, true>(p, stream, prepare_grid, shared, eager, was_eager);
+    if constexpr (T == 3 || T == 4) {
+      if (p.tf32 && !p.exact && p.capacity == 16 && p.flush.data && p.flush.dtype == I8) {
+        if (eager) project_verify_project_kernel<T, true, true, true><<<project_grid, 128, 0, stream>>>(p);
+        else project_verify_project_kernel<T, true, false, true><<<project_grid, 128, 0, stream>>>(p);
+        return;
+      }
+    }
     if (eager) project_verify_project_kernel<T, true, true><<<project_grid, 128, 0, stream>>>(p);
     else project_verify_project_kernel<T, true, false><<<project_grid, 128, 0, stream>>>(p);
   } else {
-    if (!eager)
-      project_verify_prepare_lean_kernel<T, false><<<prepare_grid, 128, shared, stream>>>(p);
-    else if (p.capacity <= 16)
-      project_verify_prepare_kernel<T, 16, false><<<prepare_grid, 128, shared, stream>>>(p);
-    else
-      project_verify_prepare_kernel<T, 32, false><<<prepare_grid, 128, shared, stream>>>(p);
+    launch_project_verify_prepare<T, false>(p, stream, prepare_grid, shared, eager, was_eager);
     if (eager) project_verify_project_kernel<T, false, true><<<project_grid, 128, 0, stream>>>(p);
     else project_verify_project_kernel<T, false, false><<<project_grid, 128, 0, stream>>>(p);
   }

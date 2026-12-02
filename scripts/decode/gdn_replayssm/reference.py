@@ -9,8 +9,8 @@ from dataclasses import dataclass
 import importlib
 import math
 
-SOURCE_COMMIT = "40a64e1b5ba00c73b7f8a123a903a2123b7d467c"
-SOURCE_SHA256 = "71a49ecdef3f598263a2681839ba03106f95dba7b0e6bdba3d0496c7da830bc6"
+SOURCE_COMMIT = "0b2823747c9e6efef72a885986ce2cb306e42a9b"
+SOURCE_SHA256 = "191cef9832da9ce6819a9604526feab6328cc98a4c94318bd4e5cd9382390e4a"
 SOURCE_RELATIVE = "python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py"
 ADJACENT_TESTS = (
     "test/registered/attention/unittests/gdn/test_gdn_replayssm_spec_fold.py",
@@ -18,7 +18,7 @@ ADJACENT_TESTS = (
 )
 PUBLIC_FUNCTIONS = (
     "gdn_replayssm_spec_decode", "commit_gdn_replayssm_spec",
-    "commit_gdn_replayssm_circular",
+    "commit_gdn_replayssm_circular", "commit_gdn_replayssm_after_verify",
 )
 # Fixed before any device measurements. Never adapt these to measured errors.
 # FP16 is a NEW budget, not an upstream tolerance. Applies also to long chains.
@@ -50,8 +50,8 @@ class Case:
     def validate(self):
         if self.B < 0 or min(self.H, self.HV, self.T, self.K, self.V, self.layers) < 1:
             raise ValueError("B must be nonnegative; other dimensions must be positive")
-        if self.HV % self.H or self.L < 2 * self.T or self.L & (self.L - 1):
-            raise ValueError("require HV % H == 0 and power-of-two L >= 2*T")
+        if self.HV % self.H or self.L < self.T or self.L & (self.L - 1):
+            raise ValueError("require HV % H == 0 and power-of-two L >= T")
         if not 0 <= self.history <= self.L - self.T:
             raise ValueError("require 0 <= history <= L-T")
         if self.dtype not in TOLERANCES:
@@ -173,8 +173,9 @@ def decode_kwargs(data, layer=0, *, mode="verify", normalize=True, scale=None):
 def cursor_kwargs(data, *, fold_every=False, cache_buf_len=None):
     return dict(write_pos=data["write_pos"], cache_base=data["cache_base"],
                 is_flush=data["is_flush"], num_accepted=data["accept_lens"],
-                replay_indices=data["replay_indices"], max_cache_len=data["case"].L,
-                max_spec_len=data["case"].T, fold_every_commit=fold_every,
+                replay_indices=data["replay_indices"], state_batch_indices=data["ssm_state_indices"],
+                max_cache_len=data["case"].L,
+                max_spec_len=None if fold_every else data["case"].T, fold_every_commit=fold_every,
                 cache_buf_len=cache_buf_len, null_block_id=data["null_block_id"])
 
 
@@ -301,7 +302,7 @@ def oracle_cursor(data, *, fold_every=False, cache_buf_len=None):
     ring = c.L if cache_buf_len is None else cache_buf_len
     for row, replay_tensor in enumerate(data["replay_indices"]):
         replay = int(replay_tensor)
-        if replay <= data["null_block_id"]:
+        if int(data["ssm_state_indices"][row]) <= data["null_block_id"]:
             continue
         accepted = int(data["accept_lens"][row])
         wp, base, flush = (int(data[k][replay]) for k in ("write_pos", "cache_base", "is_flush"))

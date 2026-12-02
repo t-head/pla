@@ -391,8 +391,8 @@ class DeviceContracts(unittest.TestCase):
                 snapshots[row, offset] = state.clone()
         return expected, updates, snapshots
 
-    def check_verify(self, bundle, *, decode=False, launch=None):
-        expected, updates, states = self.verify_oracle(bundle)
+    def check_verify(self, bundle, *, decode=False, launch=None, oracle=None):
+        expected, updates, states = self.verify_oracle(bundle) if oracle is None else oracle
         readonly = self.snapshots(bundle["inputs"], bundle["state"], bundle["mapping"],
                                   bundle["step"], bundle["query_start_loc"])
         history = bundle["history"]
@@ -424,6 +424,35 @@ class DeviceContracts(unittest.TestCase):
                     self.close(actual[replay, :, pos], gate, bundle["dtype"])
             self.bits_equal(actual[~mask], old[~mask], f"verify changed noncandidate {name}")
         return states
+
+    def check_verify_graph(self, bundle, *, history_before=None):
+        """Require fresh history, output and prepare workspace on every replay."""
+        if history_before is None:
+            history_before = self.snapshots(bundle["history"])
+
+        def reset():
+            for tensor, before in history_before:
+                tensor.copy_(before)
+            bundle["out"].fill_(17)
+            bundle["workspace"].fill_(float("nan"))
+
+        reset()
+        oracle = self.verify_oracle(bundle)
+        self.check_verify(bundle, oracle=oracle)
+        stream = self.t.cuda.Stream(device=self.device)
+        stream.wait_stream(self.t.cuda.current_stream(self.device))
+        graph = self.t.cuda.CUDAGraph()
+        with self.t.cuda.graph(graph, stream=stream):
+            self.launch_verify(bundle)
+        self.t.cuda.current_stream(self.device).wait_stream(stream)
+
+        # A missing replay must fail rather than reuse warm-up/capture results.
+        reset()
+        with self.assertRaises(AssertionError):
+            self.check_verify(bundle, launch=lambda: None, oracle=oracle)
+        for _ in range(2):
+            reset()
+            self.check_verify(bundle, launch=graph.replay, oracle=oracle)
 
     def mat_fixture(self, fmt, *, dtype="float32", layers=2, state_dtype="float32", **changes):
         data = self.case(dtype=dtype, layers=layers, state_dtype=state_dtype,
@@ -915,23 +944,68 @@ class DeviceContracts(unittest.TestCase):
                 self.unchanged(readonly)
                 if preallocated:
                     b["workspace"] = self.t.empty(n, dtype=self.t.float32, device=self.device)
+                history_before = self.snapshots(b["history"])
                 self.check_verify(b)
                 allocated = self.t.cuda.memory_stats(self.device)["allocation.all.allocated"]
                 self.launch_verify(b)
                 self.t.cuda.synchronize(self.device)
                 self.assertEqual(self.t.cuda.memory_stats(self.device)["allocation.all.allocated"], allocated)
                 if preallocated and n:
-                    stream = self.t.cuda.Stream(device=self.device)
-                    stream.wait_stream(self.t.cuda.current_stream(self.device))
-                    graph = self.t.cuda.CUDAGraph()
-                    with self.t.cuda.graph(graph, stream=stream):
-                        self.launch_verify(b)
-                    self.check_verify(b, launch=graph.replay)
+                    self.check_verify_graph(b, history_before=history_before)
                     invalid = dict(b, workspace=b["workspace"][:-1])
                     self.assert_rejected_without_writes(lambda: self.launch_verify(invalid),
                                                         b["state"], b["history"], b["step"], b["out"])
                 outputs.append(self.cpu(b["out"]))
             self.close(outputs[0], outputs[1], dtype, "output")
+
+    def verify_indices(self, data, dtype, *, strided):
+        for name in ("ssm_state_indices", "replay_indices", "query_start_loc"):
+            values = self.cpu(data[name]).tolist()
+            data[name] = (self.ints(values, dtype=dtype) if strided else
+                          self.t.tensor(values, dtype=dtype, device=self.device))
+            self.assertEqual(data[name].dtype, dtype)
+            self.assertEqual(data[name].stride(), (2,) if strided else (1,))
+
+    def test_t4_lean_dispatch_boundaries_match_fp64_and_graph(self):
+        shapes = ((47, 2, 8), (48, 2, 8), (60, 2, 8), (85, 2, 6), (63, 1, 8), (64, 1, 8))
+        for batch, heads, value_heads in shapes:
+            for precision in ("ieee", "tf32"):
+                for index_dtype in (self.t.int32, self.t.int64):
+                    for strided in (False, True):
+                        with self.subTest(B=batch, H=heads, HV=value_heads, dot=precision,
+                                          indices=str(index_dtype), strided=strided):
+                            lengths = [4 if row % 3 == 0 else 2 if row % 3 == 1 else 0
+                                       for row in range(batch)]
+                            d = self.case(B=batch, H=heads, HV=value_heads, K=128, V=128,
+                                          T=4, history=3, lengths=lengths,
+                                          dtype="bfloat16", strided=strided)
+                            self.verify_indices(d, index_dtype, strided=strided)
+                            b = self.verify_bundle(d, policy=self.api.NumericPolicy(dot_precision=precision))
+                            count = self.api.gdn_replay_workspace_elements(
+                                b["inputs"], b["state"], b["history"], b["mapping"], 4)
+                            self.assertEqual(count, batch * value_heads * 4 * 4 * 128)
+                            b["workspace"] = self.t.empty(count, dtype=self.t.float32, device=self.device)
+                            self.check_verify_graph(b)
+
+    def test_t3_large_project_matches_fp64_and_graph(self):
+        for batch, heads, value_heads in ((20, 8, 24), (69, 4, 12), (137, 2, 6)):
+            for precision in ("ieee", "tf32"):
+                for index_dtype in (self.t.int32, self.t.int64):
+                    for strided in (False, True):
+                        with self.subTest(B=batch, H=heads, HV=value_heads, dot=precision,
+                                          indices=str(index_dtype), strided=strided):
+                            lengths = [3 if row % 3 == 0 else 1 if row % 3 == 1 else 0
+                                       for row in range(batch)]
+                            d = self.case(B=batch, H=heads, HV=value_heads, K=128, V=128,
+                                          T=3, history=3, lengths=lengths,
+                                          dtype="bfloat16", strided=strided)
+                            self.verify_indices(d, index_dtype, strided=strided)
+                            b = self.verify_bundle(d, policy=self.api.NumericPolicy(dot_precision=precision))
+                            count = self.api.gdn_replay_workspace_elements(
+                                b["inputs"], b["state"], b["history"], b["mapping"], 3)
+                            self.assertEqual(count, batch * value_heads * 4 * 3 * 128)
+                            b["workspace"] = self.t.empty(count, dtype=self.t.float32, device=self.device)
+                            self.check_verify_graph(b)
 
     def test_workspace_dispatch_uses_head_work_not_batch_alone(self):
         counts = []
