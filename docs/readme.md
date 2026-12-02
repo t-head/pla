@@ -427,6 +427,21 @@ commit_kda_replayssm_after_verify(
 )
 ```
 
+## Decode: native request-row Verify/Commit records
+
+`pla.decode.kda_replayssm_vllm` is independent of a vLLM installation.
+Allocate each layer's records with `KDAReplayRecords.allocate(R, H, Q, device)`
+and pass them as `records` to `kda_replay_verify`. Records retain BF16 raw K/V
+and FP32 log gate and beta. Verify reads paged FP32 checkpoints, returns BF16
+attention output, and leaves persistent checkpoint and convolution pages unchanged.
+
+Create `KDAReplayCommitContext` outside graph capture and retain the same record
+buffers across replays. Commit replays accepted prefixes into the checkpoint
+pool and updates convolution history. Zero acceptance changes no persistent state.
+Record capacity is `[R,H,Q,128]`, with `1 <= Q <= 32`; per-request lengths may
+vary or be zero. The SGLang CACHE_RING interface uses the same raw replay data.
+External FlashKDA/RecoverSSM buffers have different layouts.
+
 ## Prefill: FlashQLA
 
 This implementation draws on the algorithm in the official
@@ -520,22 +535,32 @@ flashkda_fwd(
 )
 ```
 
-- `q/k/v/g`: contiguous bf16 `[T,H,128]`; `g` is the raw gate.
+- `q/k/v/g`: bf16 `[T,H,128]`; `g` is the raw gate. Arbitrary strided views
+  are accepted. Packed QKV token rows are consumed directly; other layouts
+  are staged on the current stream.
 - `beta`: bf16 `[T,H]` with contiguous heads and an int32-addressable token
   stride; it contains raw pre-sigmoid values.
 - `A_log`: contiguous fp32 `[H]`; `dt_bias`: contiguous fp32 `[H,128]`.
-- `out`: contiguous bf16 `[T,H,128]`, with no overlap with V or beta.
+- `out`: contiguous bf16 `[T,H,128]`, with no storage shared with inputs or states.
 - `scale` is finite; `lower_bound` is in `[-5,0]`.
 - `cu_seqlens` is optional contiguous `[N+1]`. int32 is native; int64 is accepted
   after range checking and conversion. `raw_cu_seqlens` is an optional matching
   host tuple. A padded physical suffix is zeroed.
-- `initial_state` and `final_state` are contiguous bf16/fp32
-  `[N,H,128,128]` and must share a dtype when both are present. They may alias
-  only as the exact same view.
+- `initial_state` and `final_state` are bf16/fp32 `[N,H,128,128]`, with arbitrary
+  strides, and must share a dtype when both are present. They may alias only
+  as the exact same view.
 - `state_pool [slots,H,128,128]` plus contiguous int32 `state_indices [N]`
   provides indexed in-place state. It is mutually exclusive with
   `initial_state`/`final_state`; active writable indices must be in range and
   unique.
+- TC02 uses FP32 resident state independently of external state storage.
+  BF16 input and MMA operands remain supported. Preparation uses mixed
+  precision; numerical repair can recompute sensitive recurrences at higher
+  precision. External state dtype is preserved. TC01 retains its existing default backend.
+
+For packed context-parallel execution, provide matching `raw_cu_seqlens` host
+metadata. Device-only offsets avoid a host readback. Warm up the same plan
+before CUDA Graph capture.
 
 FlashKDAPro uses chunk size 16. Runtime capability `8.0` selects the tc01 path and
 `8.9` selects the tc02 path; other capabilities are rejected. On tc01,

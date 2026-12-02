@@ -125,7 +125,7 @@ def run_case(T, H, use_state, mult, seg_tiles, cu=None, ref=False,
     N = 1 if cu is None else len(cu) - 1
     x = make_inputs(T, H, use_state, seed, g_shift, nseq=N)
     scale, LOWER = 1.0 / (D ** 0.5), -5.0
-    cu_t = None if cu is None else torch.tensor(cu, dtype=torch.long,
+    cu_t = None if cu is None else torch.tensor(cu, dtype=torch.int32,
                                                 device="cuda")
     args = (x["q"], x["k"], x["v"], x["g"], x["beta"], x["A_log"],
             x["dt_bias"], scale, LOWER)

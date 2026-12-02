@@ -34,11 +34,15 @@
 #include <ATen/cuda/CUDAContext.h>
 #include "../../ppu_torch_stream.h"
 #include <hggc_runtime.h>
+#include <array>
+#include <atomic>
 #include <cmath>
+#include <stdexcept>
 #include <variant>
 
 #include "common.cuh"
 #include "k_last_shared_layout.h"
+#include "k_last_launch.h"
 #include "sanity_check.h"
 #include "bypass_exec.h"
 #include "op_forge_case.h"
@@ -49,6 +53,65 @@
 #include <unordered_map>
 #include "generated/fused_sigmoid_gating_dispatch_k_last.h"
 #include "generated/tuned_dispatch.h"
+
+
+namespace pla {
+
+static int k_last_device_data(int device) {
+    static std::array<std::atomic<int>, 64> devices{};
+    if (device < 0 || device >= int(devices.size())) return 0;
+    int info = devices[device].load(std::memory_order_relaxed);
+    if (info == 0) {
+        hggcDeviceProp properties{};
+        if (hggcGetDeviceProperties(&properties, device) != hggcSuccess)
+            throw std::runtime_error("KDA device properties query failed");
+        // The low bit selects the TC02 padded state layout; TC01 uses dense rows.
+        // Cache capability together with CU count so the hot path makes one query.
+        info = properties.major == 8 && properties.multiProcessorCount > 0
+            && (properties.minor == 0 || properties.minor == 9)
+            ? 2 * properties.multiProcessorCount + int(properties.minor == 9) : -1;
+        devices[device].store(info, std::memory_order_relaxed);
+    }
+    return info;
+}
+
+// Plans encode transport and row layouts from capability and logical work.
+KLastDecodePlan k_last_decode_plan(int device, int batch, int heads, bool bf16_state,
+                                   int fallback_rows) {
+    const int info = k_last_device_data(device);
+    if (info <= 0) return {};
+    const int capacity = info / 2;
+    const int pitch = (info & 1) ? 136 : 128;
+    auto plan = [=](KLastDecodePlan::Kind kind) { return KLastDecodePlan{kind, pitch}; };
+    const int64_t work = int64_t(batch) * heads;
+    if (bf16_state) {
+        if (3 * work <= capacity) return plan(KLastDecodePlan::Kind::Small);
+        return plan(work <= 64 * capacity ? KLastDecodePlan::Kind::BulkSplit : KLastDecodePlan::Kind::BulkWhole);
+    }
+    if (2 * work < capacity) return plan(KLastDecodePlan::Kind::SmallBulk);
+    if (work <= 3 * capacity) return plan(KLastDecodePlan::Kind::Small);
+    // A saturated FP32 grid benefits from the existing V-tiled launcher:
+    // its shorter state rows expose more independent memory operations.
+    if (fallback_rows < 128 && work >= 24 * capacity) return plan(KLastDecodePlan::Kind::Fallback);
+    // At intermediate density, rolling rows avoid a second split and
+    // keep state traffic independent of the number of heads per slot.
+    return plan(KLastDecodePlan::Kind::Rolling);
+}
+
+int k_last_verify_splits(int device, int batch, int heads, bool bf16_state) {
+    const int info = k_last_device_data(device);
+    const int capacity = info > 0 ? info / 2 : 0;
+    if (capacity <= 0) return 0;
+    const int64_t work = int64_t(batch) * heads;
+    // FP32 rolling remains effective once the grid has two CU waves. BF16
+    // amortizes a register-resident chain across the whole concurrency range.
+    if (!bf16_state && work > 2 * capacity) return 0;
+    if (3 * work <= capacity) return 16;
+    return 2 * work <= 5 * capacity ? 8 : 4;
+}
+
+
+}  // namespace pla
 
 #define CHECK_DTYPE(x, dataType) TORCH_CHECK(x.dtype() == dataType, #x "'s data type should be " #dataType)
 
@@ -355,7 +418,6 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last(
 
     bool mtp_verify = T_max > 1 || disable_state_update || target_verify;
     check_dt_bias_dtype(dt_bias, q, is_kda, mtp_verify);
-
     // The MTP tables are split by chain/tree mode: an eagle-tree call always
     // carries retrieve_parent_token while a chain call never does. The host
     // cannot cheaply inspect the device-side parent values, so has_value is
@@ -363,6 +425,78 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last(
     // conservatively lands on the tree table (correctness is unaffected).
     TunedParams tp = mtp_verify ? get_tuned_k_last_mtp(B, H, HV, K, V, retrieve_parent_token.has_value())
                                 : get_tuned_k_last(B, H, HV, K, V);
+
+    // Shared vector and state-pool contract for KDA row kernels.
+    auto row_inputs = [&] {
+        return H == HV && q.scalar_type() == at::kBFloat16
+        && A_log.scalar_type() == at::kFloat && A_log.is_contiguous()
+        && a.is_contiguous() && b.is_contiguous() && dt_bias.is_contiguous()
+        && initial_state_source && initial_state_indices
+        && initial_state_indices->dim() == 1 && initial_state_indices->is_contiguous()
+        && q.stride(2) == K && k.stride(2) == K && v.stride(2) == V
+        && q.stride(3) == 1 && k.stride(3) == 1 && v.stride(3) == 1
+        && ((initial_state_source->dim() == 4
+             && initial_state_source->stride(-1) == 1
+             && initial_state_source->stride(-2) == K
+             && initial_state_source->stride(-3) == V*K)
+            || (initial_state_source->dim() == 2
+                && initial_state_source->stride(1) == 1
+                && initial_state_source->size(1) >= int64_t(HV)*V*K))
+        && reinterpret_cast<uintptr_t>(initial_state_source->data_ptr()) % 16 == 0
+        && initial_state_source->stride(0)*initial_state_source->element_size() % 16 == 0;
+    };
+
+    if (is_kda && !mtp_verify && row_inputs()) {
+        const auto plan = pla::k_last_decode_plan(
+            q.get_device(), B, H, state_dtype == at::kBFloat16, tp.bv);
+        if (plan.kind != pla::KLastDecodePlan::Kind::Fallback) {
+            const pla::KLastDecodeArgs args{
+                q.data_ptr(), k.data_ptr(), v.data_ptr(), a.data_ptr(), b.data_ptr(), dt_bias.data_ptr(),
+                A_log.data_ptr<float>(), initial_state_source->data_ptr(), o.data_ptr(),
+                cu_seqlens ? cu_seqlens->data_ptr<int32_t>() : nullptr,
+                initial_state_indices->data_ptr<int32_t>(), initial_state_source->stride(0),
+                stride_q, stride_k, stride_v, stride_a, stride_b,
+                B, H, static_cast<int>(initial_state_source->size(0)),
+                static_cast<int>(q.size(0)*q.size(1)), scale_val,
+                softplus_beta_or_lower_bound, softplus_threshold, lower_bound.has_value(),
+                use_qk_l2norm_in_kernel, is_sglang_val, state_dtype == at::kBFloat16};
+            pla::launch_k_last_decode(args, plan, pla::current_stream());
+            return o;
+        }
+    }
+
+    // Dense SGLang chains use a register-resident state tile. Branching,
+    // GQA, writeback and layouts outside the vector contract keep the general
+    // launcher; the optional fast path never changes their public semantics.
+    if (is_kda && mtp_verify && is_sglang_val && disable_state_update
+        && use_qk_l2norm_in_kernel && lower_bound && !retrieve_parent_token
+        && dt_bias.scalar_type() == at::kFloat
+        && intermediate_states_buffer && intermediate_state_indices
+        && intermediate_state_indices->dim() == 1 && intermediate_state_indices->is_contiguous()
+        && intermediate_states_buffer->dim() == 5 && intermediate_states_buffer->is_contiguous()
+        && intermediate_states_buffer->stride(1) == int64_t(HV) * V * K
+        && intermediate_states_buffer->stride(0) ==
+            intermediate_states_buffer->size(1) * int64_t(HV) * V * K
+        && reinterpret_cast<uintptr_t>(intermediate_states_buffer->data_ptr()) % 16 == 0
+        && row_inputs()) {
+        const int splits = pla::k_last_verify_splits(q.get_device(), B, H, state_dtype == at::kBFloat16);
+        if (splits != 0) {
+            const pla::KLastVerifyArgs args{
+                q.data_ptr(), k.data_ptr(), v.data_ptr(), a.data_ptr(), b.data_ptr(),
+                A_log.data_ptr<float>(), dt_bias.data_ptr<float>(), initial_state_source->data_ptr(),
+                intermediate_states_buffer->data_ptr(), o.data_ptr(),
+                cu_seqlens ? cu_seqlens->data_ptr<int32_t>() : nullptr,
+                initial_state_indices->data_ptr<int32_t>(), intermediate_state_indices->data_ptr<int32_t>(),
+                initial_state_source->stride(0), intermediate_states_buffer->stride(0),
+                intermediate_states_buffer->stride(1), stride_q, stride_k, stride_v, stride_a,
+                B, H, T_max, static_cast<int>(q.size(0)*q.size(1)),
+                static_cast<int>(initial_state_source->size(0)),
+                static_cast<int>(intermediate_states_buffer->size(0)), scale_val, *lower_bound,
+                state_dtype == at::kBFloat16};
+            pla::launch_k_last_verify(args, splits, pla::current_stream());
+            return o;
+        }
+    }
 
     int hv_per_h = HV / H;
     TORCH_CHECK(tp.bv > 0 && tp.wn > 0 && tp.sn > 0 && V % tp.bv == 0,
@@ -433,6 +567,7 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last(
     );
     return o;
 }
+
 
 torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last_tunable(
     torch::Tensor A_log, torch::Tensor a, torch::Tensor dt_bias,

@@ -178,4 +178,6 @@ def cases(board=None):
             ("scripts/prefill/generalized_prefill_replay.py", "--family=kda",
              "--mode=accuracy", "--reference=fla", "--kda-indexed-state", *extra),
             2400, "jsonl", lists=model_lists("prefill", "kda"), sample_rows=2))
+    result.append(Case("kda-prefill-tc02", "prefill",
+                       ("test_kda_prefill_tc02.py",), 1800, "pytest", boards=("ZW-M890P",)))
     return [case for case in result if board is None or board in case.boards]

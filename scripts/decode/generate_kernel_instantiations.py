@@ -293,6 +293,8 @@ def _generate_k_last_state_cu(bv, wn, sn, hv, state_t, state_short):
 def generate_k_last_packed_cu(bv, wn, sn, hv):
     lines = ['#include "../fused_sigmoid_gating_k_last_packed_kernel.cuh"', '',
              f'// Wrappers: BV={bv}, WARP_NUM={wn}, STAGE_NUM={sn}, HV_PER_CTA={hv}', '']
+    if (bv, wn, sn, hv) == DEFAULT_COMBO:
+        lines.insert(0, '#define PLA_K_LAST_SHARED_LAUNCHERS')
     for state_t, state_short in STATE_TYPES:
         for alog_t, _, alog_short in ALOG_TYPES:
             for scalar_t, _, scalar_short in SCALAR_TYPES:

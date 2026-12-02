@@ -409,10 +409,15 @@ __global__ void fused_sigmoid_gating_delta_kernel(
             float dt_val = static_cast<float>(dt_bias[i_hv]);
             bg_arr[hs] = compute_bg<USE_LOWER_BOUND>(a_val, dt_val, b_A_log, softplus_beta_or_lower_bound, softplus_threshold);
         }
+#if defined(__HGGC_ARCH__) && (__HGGC_ARCH__ == 100 || __HGGC_ARCH__ == 150)
+        constexpr bool SplitInputProducers = IS_KDA && WARP_NUM >= HV_PER_CTA + 2;
+#else
+        constexpr bool SplitInputProducers = false;
+#endif
         if constexpr (IS_KDA) {
-            #pragma unroll
-            if (warp_id < HV_PER_CTA) {
-                int i_hv = hv_base + warp_id;
+            const unsigned gate_warp = unsigned(warp_id) - (SplitInputProducers ? 2u : 0u);
+            if (gate_warp < HV_PER_CTA) {
+                int i_hv = hv_base + gate_warp;
                 float b_A_log = A_log[i_hv];
 
                 uint2 a_raw = *reinterpret_cast<const uint2*>(a + bos * stride_a + i_hv * 128 + k_idx);
@@ -429,21 +434,38 @@ __global__ void fused_sigmoid_gating_delta_kernel(
                 float bg2 = compute_bg<USE_LOWER_BOUND>(a23.x, dt23.x, b_A_log, softplus_beta_or_lower_bound, softplus_threshold);
                 float bg3 = compute_bg<USE_LOWER_BOUND>(a23.y, dt23.y, b_A_log, softplus_beta_or_lower_bound, softplus_threshold);
 
-                *reinterpret_cast<float4*>(smem_bg + warp_id * K + k_idx) = make_float4(bg0, bg1, bg2, bg3);
+                *reinterpret_cast<float4*>(smem_bg + gate_warp * K + k_idx) = make_float4(bg0, bg1, bg2, bg3);
             }
         }
 
-        // Q/K: warp0 ALONE loads + l2-normalizes (its 32 lanes cover K=128)
-        // and publishes to smem_q/smem_k; siblings load them once after the
-        // first block barrier they hit anyway (the task-0 barrier under
-        // use_initial_state, the unified !use_initial_state barrier below).
-        // The per-warp redundant l2norm chain this replaces was pure
-        // issue-bandwidth waste — the kernel is instruction-budget bound and
-        // the (WN-1) sibling copies of the 10-shuffle reduction never bought
-        // anything once the prologue went barrier-free.
+        // Publish normalized Q/K before the existing first-state barrier.
+        // KDA splits producers; the GDN path keeps them in
+        // warp 0. Siblings consume the shared vectors once after that join.
         float4 q_vec_decode;
         float4 k_vec_decode;
-        if (warp_id == 0) {
+        if constexpr (SplitInputProducers) {
+            // Q, K and the KDA gate have independent producers. Their stores
+            // join at the existing first-state barrier, with no extra sync.
+            if (warp_id < 2) {
+                const scalar_t* src = warp_id == 0
+                    ? q + bos * stride_q + i_h * 128 + k_idx
+                    : k + bos * stride_k + i_h * 128 + k_idx;
+                const uint2 raw = *reinterpret_cast<const uint2*>(src);
+                float2 lo = TypeConverter<scalar_t>::convert(raw.x);
+                float2 hi = TypeConverter<scalar_t>::convert(raw.y);
+                float factor = warp_id == 0 ? scale : 1.f;
+                if (use_qk_l2norm) {
+                    float sq = lo.x*lo.x + lo.y*lo.y + hi.x*hi.x + hi.y*hi.y;
+                    #pragma unroll
+                    for (int offset = 16; offset > 0; offset /= 2)
+                        sq += __shfl_xor_sync(0xffffffff, sq, offset);
+                    factor *= rsqrtf(sq + 1e-6f);
+                }
+                lo.x *= factor; lo.y *= factor; hi.x *= factor; hi.y *= factor;
+                *reinterpret_cast<float4*>((warp_id == 0 ? smem_q : smem_k) + k_idx)
+                    = make_float4(lo.x, lo.y, hi.x, hi.y);
+            }
+        } else if (warp_id == 0) {
             const scalar_t* q_src = q + bos * stride_q + i_h * 128 + k_idx;
             const scalar_t* k_src = k + bos * stride_k + i_h * 128 + k_idx;
             uint2 q_raw = *reinterpret_cast<const uint2*>(q_src);
@@ -1007,9 +1029,19 @@ __global__ void fused_sigmoid_gating_delta_kernel(
                     v_delta += h_val.z * k_vec.z;
                     v_delta += h_val.w * k_vec.w;
 
-                    #pragma unroll
-                    for (int offset = 16; offset > 0; offset /= 2) v_delta += __shfl_down_sync(0xffffffff, v_delta, offset);
-                    v_delta = __shfl_sync(0xffffffff, v_delta, 0);
+#if defined(__HGGC_ARCH__) && (__HGGC_ARCH__ == 100 || __HGGC_ARCH__ == 150)
+                    if constexpr (IS_KDA) {
+                        #pragma unroll
+                        for (int offset = 16; offset > 0; offset /= 2)
+                            v_delta += __shfl_xor_sync(0xffffffff, v_delta, offset);
+                    } else
+#endif
+                    {
+                        #pragma unroll
+                        for (int offset = 16; offset > 0; offset /= 2)
+                            v_delta += __shfl_down_sync(0xffffffff, v_delta, offset);
+                        v_delta = __shfl_sync(0xffffffff, v_delta, 0);
+                    }
 
                     float v_new = (v_val - v_delta) * b_beta;
 
@@ -1056,3 +1088,999 @@ __global__ void fused_sigmoid_gating_delta_kernel(
     }
     cp_async_wait<0>();
 }
+
+// KDA row-specialized Decode and linear Verify share these kernels across
+// PPU generations and packed/nonpacked activation views.
+namespace pla::k_last {
+
+using BF16 = __ppu_bfloat16;
+constexpr int kD = 128, kStages = 4, kStateElems = kD*kD;
+constexpr int kTallRowSplits = 4;
+
+#if defined(__HGGC_ARCH__) && (__HGGC_ARCH__ == 100 || __HGGC_ARCH__ == 150)
+// Keep 16 contiguous bytes per lane with an explicit cache-global policy.
+__device__ __forceinline__ float warp_sum_all(float x) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        x += __shfl_xor_sync(0xffffffff, x, offset);
+    }
+    return x;
+}
+
+__device__ __forceinline__ float warp_sum_lane0(float x) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        x += __shfl_down_sync(0xffffffff, x, offset);
+    }
+    return x;
+}
+
+__device__ __forceinline__ void half_warp_sum_all_pair(float &x0, float &x1) {
+    #pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) {
+        x0 += __shfl_xor_sync(0xffffffff, x0, offset, 16);
+        x1 += __shfl_xor_sync(0xffffffff, x1, offset, 16);
+    }
+}
+
+__device__ __forceinline__ void half_warp_sum_lane0_pair(float &x0, float &x1) {
+    #pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) {
+        x0 += __shfl_down_sync(0xffffffff, x0, offset, 16);
+        x1 += __shfl_down_sync(0xffffffff, x1, offset, 16);
+    }
+}
+
+
+__device__ __forceinline__ void store_float4_global_cg(float *ptr, float4 value) {
+#ifdef __HGGC_ARCH__
+    __stcg(reinterpret_cast<float4 *>(ptr), value);
+#else
+    *reinterpret_cast<float4 *>(ptr) = value;
+#endif
+}
+
+template <bool CacheGlobal = false>
+__device__ __forceinline__ void store_bf16_state8_global(BF16 *ptr, float4 lo, float4 hi) {
+    __ppu_bfloat162 x0 = __floats2bfloat162_rn(lo.x, lo.y);
+    __ppu_bfloat162 x1 = __floats2bfloat162_rn(lo.z, lo.w);
+    __ppu_bfloat162 x2 = __floats2bfloat162_rn(hi.x, hi.y);
+    __ppu_bfloat162 x3 = __floats2bfloat162_rn(hi.z, hi.w);
+    uint4 raw = make_uint4(*reinterpret_cast<uint32_t *>(&x0), *reinterpret_cast<uint32_t *>(&x1),
+                           *reinterpret_cast<uint32_t *>(&x2), *reinterpret_cast<uint32_t *>(&x3));
+    if constexpr (CacheGlobal) __stcg(reinterpret_cast<uint4 *>(ptr), raw);
+    else *reinterpret_cast<uint4 *>(ptr) = raw;
+}
+
+// Reuse the existing generation-specific AIU encoder. Rows remain dense;
+// source offsets and the padded destination pitch are explicit layout parameters.
+template <typename StateT, int Rows, int StatePitch = kD, int SourceRows = kD>
+__device__ __forceinline__ void aiu_load_rows(StateT *smem, StateT const *gmem, int row_offset = 0) {
+    ppu_aiu_load<StatePitch, Rows, 1, kD, SourceRows, 1,
+        int64_t(kD) * sizeof(StateT), int64_t(SourceRows) * kD * sizeof(StateT),
+        sizeof(StateT) == sizeof(float)>(smem, gmem, 0, row_offset, 0);
+}
+
+__device__ __forceinline__ void warp_sum_all_pair(float &x0, float &x1) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        x0 += __shfl_xor_sync(0xffffffff, x0, offset);
+        x1 += __shfl_xor_sync(0xffffffff, x1, offset);
+    }
+}
+
+__device__ __forceinline__ void warp_sum_lane0_pair(float &x0, float &x1) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        x0 += __shfl_down_sync(0xffffffff, x0, offset);
+        x1 += __shfl_down_sync(0xffffffff, x1, offset);
+    }
+}
+
+__device__ __forceinline__ float decay_factor(float gate, float dt, float exp_A, float lower_bound,
+                               bool use_lower_bound, float softplus_beta, float softplus_threshold) {
+    float x = gate + dt;
+    if (use_lower_bound) {
+        // Kimi K3 safe gate: lower_bound * sigmoid(exp(A_log) * x).
+        return __expf(lower_bound * __ppu_sgmdf(exp_A * x));
+    }
+    float bx = softplus_beta * x;
+    float softplus = bx <= softplus_threshold ? __logf(1.0f + __expf(bx)) / softplus_beta : x;
+    return __expf(-exp_A * softplus);
+}
+
+__device__ __forceinline__ void cp_async_fence_all() {
+    asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+}
+template <int N> __device__ __forceinline__ void cp_async_wait_all() {
+    asm volatile("ppu.cp.async.wait_group %0;" :: "n"(N) : "memory");
+}
+__device__ __forceinline__ void copy16(void* shared, const void* global) {
+    const uint32_t address = static_cast<uint32_t>(__cvta_generic_to_shared(shared));
+    asm volatile("ppu.cp.async.cg.shared.global.LLC::128B [%0], [%1], 16;"
+                 :: "r"(address), "l"(global));
+}
+
+#endif
+
+template <typename StateT, bool kUseBulkAiu, int NumWarps, int RowSplits = 1,
+          int StatePitch = kD, bool Normalize = true>
+__device__ __forceinline__ void decode_rows(
+    const BF16* __restrict__ q_input,
+    const BF16* __restrict__ k_input,
+    const BF16* __restrict__ v_input,
+    const BF16* __restrict__ gate,
+    const BF16* __restrict__ beta,
+    const BF16* __restrict__ dt_bias,
+    const float* __restrict__ A_log,
+    StateT* __restrict__ state,
+    BF16* __restrict__ out,
+    const int32_t* __restrict__ cu_seqlens,
+    const int32_t* __restrict__ state_indices,
+    int64_t state_slot_stride,
+    int q_stride,
+    int k_stride,
+    int v_stride,
+    int gate_stride,
+    int beta_stride,
+    int H,
+    int state_slots,
+    int tokens,
+    float scale,
+    float lower_bound,
+    float softplus_threshold,
+    bool use_lower_bound,
+    bool is_sglang) {
+#if defined(__HGGC_ARCH__) && (__HGGC_ARCH__ == 100 || __HGGC_ARCH__ == 150)
+    static_assert(StatePitch >= kD && (StatePitch * sizeof(StateT)) % 16 == 0);
+    static_assert(kUseBulkAiu || StatePitch == kD);
+    // BF16 padded tiles keep the low/high packets in contiguous planes.
+    constexpr bool TwoPlaneParameters = sizeof(StateT) == sizeof(BF16) &&
+        kUseBulkAiu && NumWarps == 8 && StatePitch == 136;
+    constexpr int kWarps = NumWarps;
+    constexpr int kRowsPerHead = kD / RowSplits;
+    constexpr int kRowsPerWarp = kRowsPerHead / kWarps;
+    constexpr bool kHalfWarpRows = sizeof(StateT) == sizeof(BF16) || (kUseBulkAiu && kRowsPerHead <= 16);
+    constexpr int kRowsPerBulkGroup = 4 * kWarps;
+    static_assert(!kUseBulkAiu || (kHalfWarpRows && kRowsPerHead % kRowsPerBulkGroup == 0));
+    constexpr int kBulkGroupsPerHead = kRowsPerHead / kRowsPerBulkGroup;
+    int const batch = blockIdx.z;
+    int const head = blockIdx.y;
+    int const warp = threadIdx.y;
+    int const lane = threadIdx.x;
+    int const tid = warp * 32 + lane;
+    int const k0 = lane * 4;
+    // The half-warp consumer owns two four-float packets. Put the low/high
+    // packets in separate 64-float planes so each vector load is contiguous
+    // across its 16 logical lanes; normalization/gate values stay unchanged.
+    int const parameter_k0 = TwoPlaneParameters ? (lane >> 1) * 4 + (lane & 1) * 64 : k0;
+    int const row_base = blockIdx.x * kRowsPerHead;
+    int const slot = state_indices[batch];
+    int const head_offset = head * kD;
+    const bool readable_state = (is_sglang ? slot >= 0 : slot > 0) && slot < state_slots;
+
+    extern __shared__ float smem[];
+    StateT *sm_state = reinterpret_cast<StateT *>(smem);
+    constexpr int kStateRows = kUseBulkAiu ? kRowsPerHead : kStages * kWarps;
+    float *sm_q = reinterpret_cast<float *>(sm_state + kStateRows * StatePitch);
+    float *sm_k = sm_q + kD;
+    BF16 *sm_v = reinterpret_cast<BF16 *>(sm_k + kD);
+    float *sm_decay = reinterpret_cast<float *>(sm_v + kD);
+    float *sm_beta = sm_decay + kD;
+
+    StateT *state_head = state;
+    if (readable_state)
+        state_head += int64_t(slot) * state_slot_stride + int64_t(head) * kStateElems;
+
+    // Pool addressing is independent of token addressing. Start the valid
+    // state read first, overlapping the device prefix loads and input setup.
+    if (readable_state) {
+        if constexpr (kUseBulkAiu) {
+            // Split the 128 state rows across resident CTAs.  Each CTA issues one
+            // contiguous AIU descriptor, halving its shared footprint while
+            // preserving full-width row traffic and the total recurrence warps.
+            if (warp == 0)
+                aiu_load_rows<StateT, kRowsPerHead, StatePitch>(sm_state, state_head, row_base);
+            cp_async_fence_all();
+        } else {
+            // Seed every resident rolling stage with one contiguous AIU transfer.
+            if (warp == 0) {
+                aiu_load_rows<StateT, kStages * kWarps>(sm_state, state_head, row_base);
+            }
+            #pragma unroll
+            for (int i = 0; i < kStages; ++i)
+                cp_async_fence_all();
+        }
+
+    }
+
+    const int token = cu_seqlens ? cu_seqlens[batch] : batch;
+    const int end = cu_seqlens ? cu_seqlens[batch + 1] : token + 1;
+    const bool invalid_span = token < 0 || end < token || end - token > 1 || end > tokens;
+    if (invalid_span || token == end) {
+        // Even an empty or rejected request must drain its early state
+        // copy before the CTA releases the shared allocation.
+        cp_async_wait_all<0>();
+        __ppu_barrier_sync_defer(0, kWarps * 32, 1);
+        if (invalid_span) __trap();
+        return;
+    }
+
+    if (is_sglang ? slot < 0 : slot <= 0) {
+        if (tid < kRowsPerHead) {
+            out[(token * H + head) * kD + row_base + tid] = BF16(0.0f);
+        }
+        return;
+    }
+
+    if (slot >= state_slots) { __trap(); return; }
+
+    // Four independent producer warps overlap all scalar/vector preparation:
+    // Q norm, K norm, KDA decay+beta, and V staging.
+    if (warp == 0 || warp == 1) {
+        const auto *input = static_cast<const BF16*>(warp == 0 ? q_input : k_input);
+        BF16 const *src = input + int64_t(token) * (warp == 0 ? q_stride : k_stride) + head_offset;
+        float4 x = k_last_load_state4(src + k0);
+        float sq = x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
+        float inv_norm = Normalize ? rsqrtf(warp_sum_all(sq) + 1.0e-6f) : 1.f;
+        if (warp == 0)
+            inv_norm *= scale;
+        x.x *= inv_norm;
+        x.y *= inv_norm;
+        x.z *= inv_norm;
+        x.w *= inv_norm;
+        *reinterpret_cast<float4 *>((warp == 0 ? sm_q : sm_k) + parameter_k0) = x;
+    } else if (warp == 2) {
+        float exp_A = __shfl_sync(0xffffffff, lane == 0 ? __expf(A_log[head]) : 0.0f, 0);
+        float4 g = k_last_load_state4(gate + int64_t(token) * gate_stride + head_offset + k0);
+        float4 dt = k_last_load_state4(dt_bias + head_offset + k0);
+        float4 d = make_float4(decay_factor(g.x, dt.x, exp_A, lower_bound, use_lower_bound, lower_bound, softplus_threshold),
+                               decay_factor(g.y, dt.y, exp_A, lower_bound, use_lower_bound, lower_bound, softplus_threshold),
+                               decay_factor(g.z, dt.z, exp_A, lower_bound, use_lower_bound, lower_bound, softplus_threshold),
+                               decay_factor(g.w, dt.w, exp_A, lower_bound, use_lower_bound, lower_bound, softplus_threshold));
+        *reinterpret_cast<float4 *>(sm_decay + parameter_k0) = d;
+        if (lane == 0) {
+            sm_beta[0] = __ppu_sgmdf(float(beta[int64_t(token) * beta_stride + head]));
+        }
+    } else if (warp == 3 && lane * 4 < kRowsPerHead) {
+        int const v_offset = row_base + lane * 4;
+        BF16 const *src_v = static_cast<const BF16*>(v_input) + int64_t(token)*v_stride + head_offset + v_offset;
+        *reinterpret_cast<uint2 *>(sm_v + v_offset) = *reinterpret_cast<uint2 const *>(src_v);
+    }
+    if constexpr (kUseBulkAiu) cp_async_wait_all<0>();
+    // One join publishes completed bulk copies and the input producer stores.
+    __ppu_barrier_sync_defer(0, kWarps * 32, 1);
+
+    float4 q = *reinterpret_cast<float4 const *>(sm_q + k0);
+    float4 k = *reinterpret_cast<float4 const *>(sm_k + k0);
+    float4 decay = *reinterpret_cast<float4 const *>(sm_decay + k0);
+    float beta_value = sm_beta[0];
+
+    if constexpr (kUseBulkAiu) {
+        int half = 0;
+        int half_lane = 0;
+        int col0 = 0;
+        float4 q0_invariant, q1_invariant;
+        float4 k0_invariant, k1_invariant;
+        float4 d0_invariant, d1_invariant;
+        constexpr bool kCacheHalfParameters =
+            kHalfWarpRows && (RowSplits == 1 || sizeof(StateT) == sizeof(BF16));
+        if constexpr (kCacheHalfParameters) {
+            half = lane >> 4;
+            half_lane = lane & 15;
+            col0 = half_lane * 8;
+            q0_invariant =
+                *reinterpret_cast<float4 const *>(sm_q + (TwoPlaneParameters ? col0 / 2 : col0));
+            q1_invariant = *reinterpret_cast<float4 const *>(
+                sm_q + (TwoPlaneParameters ? col0 / 2 + 64 : col0 + 4));
+            k0_invariant =
+                *reinterpret_cast<float4 const *>(sm_k + (TwoPlaneParameters ? col0 / 2 : col0));
+            k1_invariant = *reinterpret_cast<float4 const *>(
+                sm_k + (TwoPlaneParameters ? col0 / 2 + 64 : col0 + 4));
+            d0_invariant = *reinterpret_cast<float4 const *>(
+                sm_decay + (TwoPlaneParameters ? col0 / 2 : col0));
+            d1_invariant = *reinterpret_cast<float4 const *>(
+                sm_decay + (TwoPlaneParameters ? col0 / 2 + 64 : col0 + 4));
+        } else if constexpr (kHalfWarpRows) {
+            half = lane >> 4;
+            half_lane = lane & 15;
+            col0 = half_lane * 8;
+        }
+        #pragma unroll
+        for (int group = 0; group < kBulkGroupsPerHead; ++group) {
+            if constexpr (kHalfWarpRows) {
+                int const row0 = row_base + group * kRowsPerBulkGroup + warp * 2 + half;
+                int const row1 = row0 + 2 * kWarps;
+                float4 q0, q1, k0v, k1v, d0, d1;
+                if constexpr (kCacheHalfParameters) {
+                    q0 = q0_invariant;
+                    q1 = q1_invariant;
+                    k0v = k0_invariant;
+                    k1v = k1_invariant;
+                    d0 = d0_invariant;
+                    d1 = d1_invariant;
+                } else {
+                    q0 = *reinterpret_cast<float4 const *>(sm_q +
+                                                           (TwoPlaneParameters ? col0 / 2 : col0));
+                    q1 = *reinterpret_cast<float4 const *>(
+                        sm_q + (TwoPlaneParameters ? col0 / 2 + 64 : col0 + 4));
+                    k0v = *reinterpret_cast<float4 const *>(sm_k +
+                                                            (TwoPlaneParameters ? col0 / 2 : col0));
+                    k1v = *reinterpret_cast<float4 const *>(
+                        sm_k + (TwoPlaneParameters ? col0 / 2 + 64 : col0 + 4));
+                    d0 = *reinterpret_cast<float4 const *>(sm_decay +
+                                                           (TwoPlaneParameters ? col0 / 2 : col0));
+                    d1 = *reinterpret_cast<float4 const *>(
+                        sm_decay + (TwoPlaneParameters ? col0 / 2 + 64 : col0 + 4));
+                }
+                StateT *state_ptr0 =
+                    sm_state + (group * kRowsPerBulkGroup + warp * 2 + half) * StatePitch + col0;
+                StateT *state_ptr1 = state_ptr0 + 2 * kWarps * StatePitch;
+                float4 h00 = k_last_load_state4(state_ptr0);
+                float4 h01 = k_last_load_state4(state_ptr0 + 4);
+                float4 h10 = k_last_load_state4(state_ptr1);
+                float4 h11 = k_last_load_state4(state_ptr1 + 4);
+
+                h00.x *= d0.x;
+                h00.y *= d0.y;
+                h00.z *= d0.z;
+                h00.w *= d0.w;
+                h01.x *= d1.x;
+                h01.y *= d1.y;
+                h01.z *= d1.z;
+                h01.w *= d1.w;
+                h10.x *= d0.x;
+                h10.y *= d0.y;
+                h10.z *= d0.z;
+                h10.w *= d0.w;
+                h11.x *= d1.x;
+                h11.y *= d1.y;
+                h11.z *= d1.z;
+                h11.w *= d1.w;
+
+                float hk0 = h00.x * k0v.x + h00.y * k0v.y + h00.z * k0v.z + h00.w * k0v.w +
+                            h01.x * k1v.x + h01.y * k1v.y + h01.z * k1v.z + h01.w * k1v.w;
+                float hk1 = h10.x * k0v.x + h10.y * k0v.y + h10.z * k0v.z + h10.w * k0v.w +
+                            h11.x * k1v.x + h11.y * k1v.y + h11.z * k1v.z + h11.w * k1v.w;
+                half_warp_sum_all_pair(hk0, hk1);
+                float const v_new0 = (float(sm_v[row0]) - hk0) * beta_value;
+                float const v_new1 = (float(sm_v[row1]) - hk1) * beta_value;
+
+                h00.x += k0v.x * v_new0;
+                h00.y += k0v.y * v_new0;
+                h00.z += k0v.z * v_new0;
+                h00.w += k0v.w * v_new0;
+                h01.x += k1v.x * v_new0;
+                h01.y += k1v.y * v_new0;
+                h01.z += k1v.z * v_new0;
+                h01.w += k1v.w * v_new0;
+                h10.x += k0v.x * v_new1;
+                h10.y += k0v.y * v_new1;
+                h10.z += k0v.z * v_new1;
+                h10.w += k0v.w * v_new1;
+                h11.x += k1v.x * v_new1;
+                h11.y += k1v.y * v_new1;
+                h11.z += k1v.z * v_new1;
+                h11.w += k1v.w * v_new1;
+
+                if constexpr (sizeof(StateT) == sizeof(BF16)) {
+                    store_bf16_state8_global(state_head + row0 * kD + col0, h00, h01);
+                    store_bf16_state8_global(state_head + row1 * kD + col0, h10, h11);
+                } else {
+                    k_last_store_state4(state_head + row0 * kD + col0, h00);
+                    k_last_store_state4(state_head + row0 * kD + col0 + 4, h01);
+                    k_last_store_state4(state_head + row1 * kD + col0, h10);
+                    k_last_store_state4(state_head + row1 * kD + col0 + 4, h11);
+                }
+
+                float hq0 = h00.x * q0.x + h00.y * q0.y + h00.z * q0.z + h00.w * q0.w +
+                            h01.x * q1.x + h01.y * q1.y + h01.z * q1.z + h01.w * q1.w;
+                float hq1 = h10.x * q0.x + h10.y * q0.y + h10.z * q0.z + h10.w * q0.w +
+                            h11.x * q1.x + h11.y * q1.y + h11.z * q1.z + h11.w * q1.w;
+                half_warp_sum_lane0_pair(hq0, hq1);
+                if (half_lane == 0) {
+                    out[(token * H + head) * kD + row0] = BF16(hq0);
+                    out[(token * H + head) * kD + row1] = BF16(hq1);
+                }
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int v_pair = 0; v_pair < kRowsPerWarp; v_pair += 2) {
+            int const stage0 = v_pair % kStages;
+            int const stage1 = (v_pair + 1) % kStages;
+            int const row0 = row_base + v_pair * kWarps + warp;
+            int const row1 = row0 + kWarps;
+            cp_async_wait_all<kStages - 2>();
+            if (v_pair == 0) {
+                __ppu_barrier_sync_defer(0, kWarps * 32, 1);
+            }
+
+            float *stage_ptr0 = sm_state + (stage0 * kWarps + warp) * kD + k0;
+            float *stage_ptr1 = sm_state + (stage1 * kWarps + warp) * kD + k0;
+            float4 h0 = *reinterpret_cast<float4 const *>(stage_ptr0);
+            float4 h1 = *reinterpret_cast<float4 const *>(stage_ptr1);
+            h0.x *= decay.x;
+            h0.y *= decay.y;
+            h0.z *= decay.z;
+            h0.w *= decay.w;
+            h1.x *= decay.x;
+            h1.y *= decay.y;
+            h1.z *= decay.z;
+            h1.w *= decay.w;
+
+            float hk0 = h0.x * k.x + h0.y * k.y + h0.z * k.z + h0.w * k.w;
+            float hk1 = h1.x * k.x + h1.y * k.y + h1.z * k.z + h1.w * k.w;
+            warp_sum_all_pair(hk0, hk1);
+            float const v_new0 = (float(sm_v[row0]) - hk0) * beta_value;
+            float const v_new1 = (float(sm_v[row1]) - hk1) * beta_value;
+
+            int const next0 = v_pair + kStages;
+            int const next1 = next0 + 1;
+            if (next0 < kRowsPerWarp) {
+                float const *src0 = state_head + (row_base + next0 * kWarps + warp) * kD + k0;
+                copy16(stage_ptr0, src0);
+            }
+            cp_async_fence_all();
+            if (next1 < kRowsPerWarp) {
+                float const *src1 = state_head + (row_base + next1 * kWarps + warp) * kD + k0;
+                copy16(stage_ptr1, src1);
+            }
+            cp_async_fence_all();
+
+            h0.x += k.x * v_new0;
+            h0.y += k.y * v_new0;
+            h0.z += k.z * v_new0;
+            h0.w += k.w * v_new0;
+            h1.x += k.x * v_new1;
+            h1.y += k.y * v_new1;
+            h1.z += k.z * v_new1;
+            h1.w += k.w * v_new1;
+            if constexpr (RowSplits == kTallRowSplits) {
+                store_float4_global_cg(state_head + row0 * kD + k0, h0);
+                store_float4_global_cg(state_head + row1 * kD + k0, h1);
+            } else {
+                k_last_store_state4(state_head + row0 * kD + k0, h0);
+                k_last_store_state4(state_head + row1 * kD + k0, h1);
+            }
+
+            float hq0 = h0.x * q.x + h0.y * q.y + h0.z * q.z + h0.w * q.w;
+            float hq1 = h1.x * q.x + h1.y * q.y + h1.z * q.z + h1.w * q.w;
+            warp_sum_lane0_pair(hq0, hq1);
+            if (lane == 0) {
+                out[(token * H + head) * kD + row0] = BF16(hq0);
+                out[(token * H + head) * kD + row1] = BF16(hq1);
+            }
+        }
+        cp_async_wait_all<0>();
+    }
+#endif
+}
+
+template <typename StateT, bool kUseBulkAiu, int NumWarps, int RowSplits = 1,
+          int StatePitch = kD, bool Normalize = true>
+__global__ void k_last_decode_rows_kernel(
+    const BF16* __restrict__ q_input,
+    const BF16* __restrict__ k_input,
+    const BF16* __restrict__ v_input,
+    const BF16* __restrict__ gate,
+    const BF16* __restrict__ beta,
+    const BF16* __restrict__ dt_bias,
+    const float* __restrict__ A_log,
+    StateT* __restrict__ state,
+    BF16* __restrict__ out,
+    const int32_t* __restrict__ cu_seqlens,
+    const int32_t* __restrict__ state_indices,
+    int64_t state_slot_stride,
+    int q_stride,
+    int k_stride,
+    int v_stride,
+    int gate_stride,
+    int beta_stride,
+    int H,
+    int state_slots,
+    int tokens,
+    float scale,
+    float lower_bound,
+    float softplus_threshold,
+    bool use_lower_bound,
+    bool is_sglang) {
+#if defined(__HGGC_ARCH__) && (__HGGC_ARCH__ == 100 || __HGGC_ARCH__ == 150)
+    decode_rows<StateT, kUseBulkAiu, NumWarps, RowSplits, StatePitch, Normalize>(
+        q_input, k_input, v_input, gate, beta, dt_bias, A_log, state, out,
+        cu_seqlens, state_indices, state_slot_stride, q_stride, k_stride, v_stride,
+        gate_stride, beta_stride, H, state_slots, tokens, scale, lower_bound,
+        softplus_threshold, use_lower_bound, is_sglang);
+#endif
+}
+
+constexpr int kWarps = 4;
+
+template <int Rows> struct VerifyScratch {
+    static constexpr int kFloatStride = Rows == 32 ? kD + 4 : kD;
+    static constexpr int kPayloadBytes =
+        sizeof(float) * (3 * kFloatStride + 4) + sizeof(BF16) * Rows;
+    static constexpr int kStrideBytes = (kPayloadBytes + 15) & ~15;
+    float *q;
+    float *k;
+    float *decay;
+    float *beta;
+    BF16 *v;
+};
+
+#if defined(__HGGC_ARCH__) && (__HGGC_ARCH__ == 100 || __HGGC_ARCH__ == 150)
+
+__device__ __forceinline__ float half_warp_sum_all(float x) {
+    #pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) {
+        x += __shfl_xor_sync(0xffffffff, x, offset, 16);
+    }
+    return x;
+}
+
+__device__ __forceinline__ float half_warp_sum_lane0(float x) {
+    #pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) {
+        x += __shfl_down_sync(0xffffffff, x, offset, 16);
+    }
+    return x;
+}
+
+
+template <int Rows>
+__device__ __forceinline__ VerifyScratch<Rows> get_verify_scratch(unsigned char *raw_smem, int token) {
+    unsigned char *base = raw_smem + (token & 1) * VerifyScratch<Rows>::kStrideBytes;
+    float *q = reinterpret_cast<float *>(base);
+    float *k = q + VerifyScratch<Rows>::kFloatStride;
+    float *decay = k + VerifyScratch<Rows>::kFloatStride;
+    float *beta = decay + VerifyScratch<Rows>::kFloatStride;
+    BF16 *v = reinterpret_cast<BF16 *>(beta + 4);
+    return {q, k, decay, beta, v};
+}
+
+// State tiles are copied by the AIU into ordinary shared memory.  Do
+// not use an AIU swizzled destination here: the recurrent loop needs scalar
+// element addressing for the same tile at every verify step.
+
+template <int Rows>
+__device__ __forceinline__ void
+produce_token(BF16 const *q, BF16 const *k, BF16 const *v, BF16 const *gate, BF16 const *beta,
+              float const *dt_bias, float exp_A, float scale, float lower_bound, int token,
+              int head, int H, int64_t q_token_stride, int64_t k_token_stride,
+              int64_t v_token_stride, int64_t gate_token_stride, int row_base, int warp, int lane,
+              float *sm_q, float *sm_k, float *sm_decay, float *sm_beta, BF16 *sm_v) {
+    // The caller passes token as the already packed B*T token index.
+    int64_t const q_base = int64_t(token) * q_token_stride + head * kD;
+    int64_t const k_base = int64_t(token) * k_token_stride + head * kD;
+    int64_t const v_base = int64_t(token) * v_token_stride + head * kD;
+    int64_t const gate_base = int64_t(token) * gate_token_stride + head * kD;
+    if (warp == 0) {
+        // Run the independent Q and K reductions in the two 16-lane groups.
+        // This frees a second warp for the SFU-heavy gate/decay transform.
+        int const half = lane >> 4;
+        int const half_lane = lane & 15;
+        int const col = half_lane * 8;
+        BF16 const *src = half == 0 ? q + q_base : k + k_base;
+        float *dst = half == 0 ? sm_q : sm_k;
+        float4 x0 = k_last_load_state4(src + col);
+        float4 x1 = k_last_load_state4(src + col + 4);
+        float sq = x0.x * x0.x + x0.y * x0.y + x0.z * x0.z + x0.w * x0.w + x1.x * x1.x +
+                   x1.y * x1.y + x1.z * x1.z + x1.w * x1.w;
+        float inv = rsqrtf(half_warp_sum_all(sq) + 1.0e-6f);
+        inv *= half == 0 ? scale : 1.0f;
+        x0.x *= inv;
+        x0.y *= inv;
+        x0.z *= inv;
+        x0.w *= inv;
+        x1.x *= inv;
+        x1.y *= inv;
+        x1.z *= inv;
+        x1.w *= inv;
+        *reinterpret_cast<float4 *>(dst + col) = x0;
+        *reinterpret_cast<float4 *>(dst + col + 4) = x1;
+    } else if (warp == 1 || warp == 2) {
+        int const col = (warp - 1) * 64 + lane * 2;
+        float2 a = TypeConverter<BF16>::convert(*reinterpret_cast<uint32_t const *>(gate + gate_base + col));
+        float2 dt = *reinterpret_cast<float2 const *>(dt_bias + head * kD + col);
+        float2 d = make_float2(__expf(lower_bound * __ppu_sgmdf(exp_A * (a.x + dt.x))),
+                               __expf(lower_bound * __ppu_sgmdf(exp_A * (a.y + dt.y))));
+        *reinterpret_cast<float2 *>(sm_decay + col) = d;
+        if (warp == 1 && lane == 0) {
+            sm_beta[0] = __ppu_sgmdf(float(beta[token * H + head]));
+        }
+    } else if (warp == 3) {
+        // The scratch tail is 16-byte aligned without increasing its rounded
+        // allocation, so copy eight BF16 V values per active lane.
+        if (lane < Rows / 8) {
+            int const row = lane * 8;
+            *reinterpret_cast<uint4 *>(sm_v + row) =
+                *reinterpret_cast<uint4 const *>(v + v_base + row_base + row);
+        }
+    }
+}
+
+#endif
+
+template <typename StateT, int RowSplits>
+__device__ __forceinline__ void verify_rows(
+    const BF16* __restrict__ q,
+    const BF16* __restrict__ k,
+    const BF16* __restrict__ v,
+    const BF16* __restrict__ gate,
+    const BF16* __restrict__ beta,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    const StateT* __restrict__ state,
+    StateT* __restrict__ intermediate_states,
+    BF16* __restrict__ out,
+    const int32_t* __restrict__ cu_seqlens,
+    const int32_t* __restrict__ state_indices,
+    const int32_t* __restrict__ intermediate_state_indices,
+    int64_t state_slot_stride,
+    int64_t intermediate_slot_stride,
+    int64_t intermediate_step_stride,
+    int q_token_stride,
+    int k_token_stride,
+    int v_token_stride,
+    int gate_token_stride,
+    int H,
+    int max_steps,
+    int tokens,
+    int state_slots,
+    int intermediate_slots,
+    float scale,
+    float lower_bound) {
+#if defined(__HGGC_ARCH__) && (__HGGC_ARCH__ == 100 || __HGGC_ARCH__ == 150)
+    constexpr int kRows = kD / RowSplits;
+    int const batch = blockIdx.z;
+    int const head = blockIdx.y;
+    int const row_base = blockIdx.x * kRows;
+    int const warp = threadIdx.y;
+    int const lane = threadIdx.x;
+    int const tid = warp * 32 + lane;
+    int const col = lane * 4;
+    const int token_begin = cu_seqlens ? cu_seqlens[batch] : batch * max_steps;
+    const int token_end = cu_seqlens ? cu_seqlens[batch + 1] : token_begin + max_steps;
+    const int T = token_end - token_begin;
+    if (token_begin < 0 || token_end < token_begin || token_end > tokens || T > max_steps) {
+        __trap(); return;
+    }
+    if (T == 0) return;
+    int const slot = state_indices[batch];
+    int const intermediate_slot = intermediate_state_indices[batch];
+    constexpr bool kDoubleScratch = sizeof(StateT) == sizeof(BF16) && RowSplits == 4;
+
+    extern __shared__ unsigned char raw_smem[];
+    StateT *sm_state = reinterpret_cast<StateT *>(raw_smem);
+    // The state tile is needed only for the initial AIU load. Once every warp
+    // has moved its rows into registers, reuse the allocation for two aligned
+    // producer-scratch stages.
+
+    if (slot < 0) {
+        for (int t = 0; t < T; ++t) {
+            BF16 *out_token = out + ((token_begin + t) * H + head) * kD;
+            for (int d = tid; d < kRows; d += kWarps * 32)
+                out_token[row_base + d] = BF16(0.0f);
+        }
+        return;
+    }
+
+    if (slot >= state_slots || intermediate_slot >= intermediate_slots) {
+        __trap(); return;
+    }
+
+    StateT const *state_head =
+        state + int64_t(slot) * state_slot_stride + int64_t(head) * kD * kD + row_base * kD;
+    if (warp == 0)
+        aiu_load_rows<StateT, kRows, kD, kRows>(sm_state, state_head);
+    asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+    asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
+    __ppu_barrier_sync_defer(0, kWarps * 32, 1);
+
+    if constexpr (sizeof(StateT) == sizeof(BF16) && RowSplits == 16) {
+        // The eight-row tile gives each warp exactly two rows. Assign one row
+        // to each 16-lane group so the register footprint stays identical to
+        // the full-warp path while reductions and BF16 stores become wider.
+        int const half = lane >> 4;
+        int const half_lane = lane & 15;
+        int const col0 = half_lane * 8;
+        int const row = warp * 2 + half;
+        float4 h0 = k_last_load_state4(sm_state + row * kD + col0);
+        float4 h1 = k_last_load_state4(sm_state + row * kD + col0 + 4);
+        __ppu_barrier_sync_defer(0, kWarps * 32, 1);
+
+        float const exp_A = __shfl_sync(0xffffffff, lane == 0 ? __expf(A_log[head]) : 0.0f, 0);
+        for (int t = 0; t < T; ++t) {
+            auto scratch = get_verify_scratch<kRows>(raw_smem, kDoubleScratch ? t : 0);
+            float *sm_q = scratch.q;
+            float *sm_k = scratch.k;
+            float *sm_decay = scratch.decay;
+            float *sm_beta = scratch.beta;
+            BF16 *sm_v = scratch.v;
+            produce_token<kRows>(q, k, v, gate, beta, dt_bias, exp_A, scale, lower_bound,
+                                 token_begin + t, head, H, q_token_stride, k_token_stride,
+                                 v_token_stride, gate_token_stride, row_base, warp, lane, sm_q,
+                                 sm_k, sm_decay, sm_beta, sm_v);
+            __ppu_barrier_sync_defer(0, kWarps * 32, 1);
+
+            float4 q0 = *reinterpret_cast<float4 const *>(sm_q + col0);
+            float4 q1 = *reinterpret_cast<float4 const *>(sm_q + col0 + 4);
+            float4 k0 = *reinterpret_cast<float4 const *>(sm_k + col0);
+            float4 k1 = *reinterpret_cast<float4 const *>(sm_k + col0 + 4);
+            float4 d0 = *reinterpret_cast<float4 const *>(sm_decay + col0);
+            float4 d1 = *reinterpret_cast<float4 const *>(sm_decay + col0 + 4);
+            float const beta_value = sm_beta[0];
+            h0.x *= d0.x;
+            h0.y *= d0.y;
+            h0.z *= d0.z;
+            h0.w *= d0.w;
+            h1.x *= d1.x;
+            h1.y *= d1.y;
+            h1.z *= d1.z;
+            h1.w *= d1.w;
+            float hk = h0.x * k0.x + h0.y * k0.y + h0.z * k0.z + h0.w * k0.w + h1.x * k1.x +
+                       h1.y * k1.y + h1.z * k1.z + h1.w * k1.w;
+            hk = half_warp_sum_all(hk);
+            float const v_new = (float(sm_v[row]) - hk) * beta_value;
+
+            h0.x += k0.x * v_new;
+            h0.y += k0.y * v_new;
+            h0.z += k0.z * v_new;
+            h0.w += k0.w * v_new;
+            h1.x += k1.x * v_new;
+            h1.y += k1.y * v_new;
+            h1.z += k1.z * v_new;
+            h1.w += k1.w * v_new;
+            if (intermediate_slot >= 0) {
+                BF16 *checkpoint_head = reinterpret_cast<BF16 *>(
+                    intermediate_states + int64_t(intermediate_slot) * intermediate_slot_stride +
+                    int64_t(t) * intermediate_step_stride + int64_t(head) * kD * kD +
+                    row_base * kD);
+                store_bf16_state8_global<true>(checkpoint_head + row * kD + col0, h0, h1);
+            }
+            float hq = h0.x * q0.x + h0.y * q0.y + h0.z * q0.z + h0.w * q0.w + h1.x * q1.x +
+                       h1.y * q1.y + h1.z * q1.z + h1.w * q1.w;
+            hq = half_warp_sum_lane0(hq);
+            if (half_lane == 0) {
+                out[((token_begin + t) * H + head) * kD + row_base + row] = BF16(hq);
+            }
+            if constexpr (!kDoubleScratch)
+                __ppu_barrier_sync_defer(0, kWarps * 32, 1);
+        }
+    } else if constexpr (sizeof(StateT) == sizeof(BF16) && (RowSplits == 4 || RowSplits == 8)) {
+        // Two independent 16-lane groups share each warp. Each lane owns eight
+        // contiguous columns for two rows, preserving the original per-thread
+        // FP32 state count while halving shuffle depth and issuing natural
+        // aligned 16-byte BF16 checkpoint packets.
+        constexpr int kRowsPerWarp = kRows / kWarps;
+        constexpr int kGroupsPerWarp = kRowsPerWarp / 4;
+        int const half = lane >> 4;
+        int const half_lane = lane & 15;
+        int const col0 = half_lane * 8;
+        float4 h00[kGroupsPerWarp];
+        float4 h01[kGroupsPerWarp];
+        float4 h10[kGroupsPerWarp];
+        float4 h11[kGroupsPerWarp];
+        #pragma unroll
+        for (int group = 0; group < kGroupsPerWarp; ++group) {
+            int const row0 = group * 4 * kWarps + warp * 2 + half;
+            int const row1 = row0 + 2 * kWarps;
+            h00[group] = k_last_load_state4(sm_state + row0 * kD + col0);
+            h01[group] = k_last_load_state4(sm_state + row0 * kD + col0 + 4);
+            h10[group] = k_last_load_state4(sm_state + row1 * kD + col0);
+            h11[group] = k_last_load_state4(sm_state + row1 * kD + col0 + 4);
+        }
+        __ppu_barrier_sync_defer(0, kWarps * 32, 1);
+
+        float const exp_A = __shfl_sync(0xffffffff, lane == 0 ? __expf(A_log[head]) : 0.0f, 0);
+        for (int t = 0; t < T; ++t) {
+            auto scratch = get_verify_scratch<kRows>(raw_smem, kDoubleScratch ? t : 0);
+            float *sm_q = scratch.q;
+            float *sm_k = scratch.k;
+            float *sm_decay = scratch.decay;
+            float *sm_beta = scratch.beta;
+            BF16 *sm_v = scratch.v;
+            produce_token<kRows>(q, k, v, gate, beta, dt_bias, exp_A, scale, lower_bound,
+                                 token_begin + t, head, H, q_token_stride, k_token_stride,
+                                 v_token_stride, gate_token_stride, row_base, warp, lane, sm_q,
+                                 sm_k, sm_decay, sm_beta, sm_v);
+            __ppu_barrier_sync_defer(0, kWarps * 32, 1);
+
+            float4 q0 = *reinterpret_cast<float4 const *>(sm_q + col0);
+            float4 q1 = *reinterpret_cast<float4 const *>(sm_q + col0 + 4);
+            float4 k0 = *reinterpret_cast<float4 const *>(sm_k + col0);
+            float4 k1 = *reinterpret_cast<float4 const *>(sm_k + col0 + 4);
+            float4 d0 = *reinterpret_cast<float4 const *>(sm_decay + col0);
+            float4 d1 = *reinterpret_cast<float4 const *>(sm_decay + col0 + 4);
+            float const beta_value = sm_beta[0];
+            BF16 *checkpoint_head = nullptr;
+            if (intermediate_slot >= 0) {
+                checkpoint_head = reinterpret_cast<BF16 *>(
+                    intermediate_states + int64_t(intermediate_slot) * intermediate_slot_stride +
+                    int64_t(t) * intermediate_step_stride + int64_t(head) * kD * kD +
+                    row_base * kD);
+            }
+
+            #pragma unroll
+            for (int group = 0; group < kGroupsPerWarp; ++group) {
+                int const row0 = group * 4 * kWarps + warp * 2 + half;
+                int const row1 = row0 + 2 * kWarps;
+                float4 &x00 = h00[group];
+                float4 &x01 = h01[group];
+                float4 &x10 = h10[group];
+                float4 &x11 = h11[group];
+                x00.x *= d0.x;
+                x00.y *= d0.y;
+                x00.z *= d0.z;
+                x00.w *= d0.w;
+                x01.x *= d1.x;
+                x01.y *= d1.y;
+                x01.z *= d1.z;
+                x01.w *= d1.w;
+                x10.x *= d0.x;
+                x10.y *= d0.y;
+                x10.z *= d0.z;
+                x10.w *= d0.w;
+                x11.x *= d1.x;
+                x11.y *= d1.y;
+                x11.z *= d1.z;
+                x11.w *= d1.w;
+                float hk0 = x00.x * k0.x + x00.y * k0.y + x00.z * k0.z + x00.w * k0.w +
+                            x01.x * k1.x + x01.y * k1.y + x01.z * k1.z + x01.w * k1.w;
+                float hk1 = x10.x * k0.x + x10.y * k0.y + x10.z * k0.z + x10.w * k0.w +
+                            x11.x * k1.x + x11.y * k1.y + x11.z * k1.z + x11.w * k1.w;
+                half_warp_sum_all_pair(hk0, hk1);
+                float const v_new0 = (float(sm_v[row0]) - hk0) * beta_value;
+                float const v_new1 = (float(sm_v[row1]) - hk1) * beta_value;
+
+                x00.x += k0.x * v_new0;
+                x00.y += k0.y * v_new0;
+                x00.z += k0.z * v_new0;
+                x00.w += k0.w * v_new0;
+                x01.x += k1.x * v_new0;
+                x01.y += k1.y * v_new0;
+                x01.z += k1.z * v_new0;
+                x01.w += k1.w * v_new0;
+                x10.x += k0.x * v_new1;
+                x10.y += k0.y * v_new1;
+                x10.z += k0.z * v_new1;
+                x10.w += k0.w * v_new1;
+                x11.x += k1.x * v_new1;
+                x11.y += k1.y * v_new1;
+                x11.z += k1.z * v_new1;
+                x11.w += k1.w * v_new1;
+                if (checkpoint_head != nullptr) {
+                    store_bf16_state8_global<true>(checkpoint_head + row0 * kD + col0, x00, x01);
+                    store_bf16_state8_global<true>(checkpoint_head + row1 * kD + col0, x10, x11);
+                }
+                float hq0 = x00.x * q0.x + x00.y * q0.y + x00.z * q0.z + x00.w * q0.w +
+                            x01.x * q1.x + x01.y * q1.y + x01.z * q1.z + x01.w * q1.w;
+                float hq1 = x10.x * q0.x + x10.y * q0.y + x10.z * q0.z + x10.w * q0.w +
+                            x11.x * q1.x + x11.y * q1.y + x11.z * q1.z + x11.w * q1.w;
+                half_warp_sum_lane0_pair(hq0, hq1);
+                if (half_lane == 0) {
+                    out[((token_begin + t) * H + head) * kD + row_base + row0] = BF16(hq0);
+                    out[((token_begin + t) * H + head) * kD + row_base + row1] = BF16(hq1);
+                }
+            }
+            if constexpr (!kDoubleScratch)
+                __ppu_barrier_sync_defer(0, kWarps * 32, 1);
+        }
+    } else {
+        // Each warp owns a fixed set of V rows for the complete verify chain.
+        // Keeping those rows in FP32 registers removes one shared read and one
+        // shared write per state element per draft step. It also matches Triton's
+        // recurrence semantics: BF16 is used at pool/checkpoint boundaries, while
+        // the private chain state remains FP32 between steps.
+        constexpr int kRowsPerWarp = kRows / kWarps;
+        float4 h_regs[kRowsPerWarp];
+        #pragma unroll
+        for (int owned = 0; owned < kRowsPerWarp; ++owned) {
+            int const row = warp + owned * kWarps;
+            h_regs[owned] = k_last_load_state4(sm_state + row * kD + col);
+        }
+        __ppu_barrier_sync_defer(0, kWarps * 32, 1);
+
+        float const exp_A = __shfl_sync(0xffffffff, lane == 0 ? __expf(A_log[head]) : 0.0f, 0);
+
+        // Load the committed state once. Every subsequent step updates only the
+        // private register tile, then stores it to the speculative checkpoint cache.
+        for (int t = 0; t < T; ++t) {
+            auto scratch = get_verify_scratch<kRows>(raw_smem, kDoubleScratch ? t : 0);
+            float *sm_q = scratch.q;
+            float *sm_k = scratch.k;
+            float *sm_decay = scratch.decay;
+            float *sm_beta = scratch.beta;
+            BF16 *sm_v = scratch.v;
+            produce_token<kRows>(q, k, v, gate, beta, dt_bias, exp_A, scale, lower_bound,
+                                 token_begin + t, head, H, q_token_stride, k_token_stride,
+                                 v_token_stride, gate_token_stride, row_base, warp, lane, sm_q,
+                                 sm_k, sm_decay, sm_beta, sm_v);
+            __ppu_barrier_sync_defer(0, kWarps * 32, 1);
+
+            float4 qv = *reinterpret_cast<float4 const *>(sm_q + col);
+            float4 kv = *reinterpret_cast<float4 const *>(sm_k + col);
+            float4 decay = *reinterpret_cast<float4 const *>(sm_decay + col);
+            float const beta_value = sm_beta[0];
+            StateT *checkpoint_head = nullptr;
+            if (intermediate_slot >= 0) {
+                checkpoint_head =
+                    intermediate_states + int64_t(intermediate_slot) * intermediate_slot_stride +
+                    int64_t(t) * intermediate_step_stride + int64_t(head) * kD * kD + row_base * kD;
+            }
+
+            // Each warp owns disjoint V rows.  The recurrence for one V row is
+            // independent of every other row, so no inter-CTA synchronization is
+            // needed between draft steps.
+            #pragma unroll
+            for (int owned = 0; owned < kRowsPerWarp; ++owned) {
+                int const row = warp + owned * kWarps;
+                float4 &h = h_regs[owned];
+                h.x *= decay.x;
+                h.y *= decay.y;
+                h.z *= decay.z;
+                h.w *= decay.w;
+                float hk = h.x * kv.x + h.y * kv.y + h.z * kv.z + h.w * kv.w;
+                hk = warp_sum_all(hk);
+                float const v_new = (float(sm_v[row]) - hk) * beta_value;
+
+                h.x += kv.x * v_new;
+                h.y += kv.y * v_new;
+                h.z += kv.z * v_new;
+                h.w += kv.w * v_new;
+                if (checkpoint_head != nullptr) {
+                    k_last_store_state4(checkpoint_head + row * kD + col, h);
+                }
+                float hq = h.x * qv.x + h.y * qv.y + h.z * qv.z + h.w * qv.w;
+                hq = warp_sum_lane0(hq);
+                if (lane == 0) {
+                    out[((token_begin + t) * H + head) * kD + row_base + row] = BF16(hq);
+                }
+            }
+            if constexpr (!kDoubleScratch)
+                __ppu_barrier_sync_defer(0, kWarps * 32, 1);
+        }
+    }
+#endif
+}
+
+template <typename StateT, int RowSplits>
+__global__ void k_last_verify_rows_kernel(
+    const BF16* __restrict__ q,
+    const BF16* __restrict__ k,
+    const BF16* __restrict__ v,
+    const BF16* __restrict__ gate,
+    const BF16* __restrict__ beta,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    const StateT* __restrict__ state,
+    StateT* __restrict__ intermediate_states,
+    BF16* __restrict__ out,
+    const int32_t* __restrict__ cu_seqlens,
+    const int32_t* __restrict__ state_indices,
+    const int32_t* __restrict__ intermediate_state_indices,
+    int64_t state_slot_stride,
+    int64_t intermediate_slot_stride,
+    int64_t intermediate_step_stride,
+    int q_token_stride,
+    int k_token_stride,
+    int v_token_stride,
+    int gate_token_stride,
+    int H,
+    int max_steps,
+    int tokens,
+    int state_slots,
+    int intermediate_slots,
+    float scale,
+    float lower_bound) {
+#if defined(__HGGC_ARCH__) && (__HGGC_ARCH__ == 100 || __HGGC_ARCH__ == 150)
+    verify_rows<StateT, RowSplits>(q, k, v, gate, beta, A_log, dt_bias, state,
+        intermediate_states, out, cu_seqlens, state_indices, intermediate_state_indices,
+        state_slot_stride, intermediate_slot_stride, intermediate_step_stride,
+        q_token_stride, k_token_stride, v_token_stride, gate_token_stride,
+        H, max_steps, tokens, state_slots, intermediate_slots, scale, lower_bound);
+#endif
+}
+
+
+}  // namespace pla::k_last

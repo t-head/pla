@@ -184,8 +184,14 @@ if "pla.decode" in NAMESPACES:
         Extension(
             name='pla.decode._C',
             sources=decode_sources,
-            depends=[os.path.join(here, 'src', 'decode', 'k-last',
-                                  'generated', 'tuned_dispatch.h')],
+            depends=[
+                os.path.join(here, 'src', 'decode', 'k-last', name)
+                for name in ('generated/tuned_dispatch.h',
+                             'fused_sigmoid_gating_k_last_kernel.cuh',
+                             'fused_sigmoid_gating_k_last_packed_kernel.cuh',
+                             'k_last_launch.h',
+                             'k_last_shared_layout.h')
+            ],
             extra_compile_args={
                 'cxx': ['-O3'],
                 'hgcc': [
@@ -648,8 +654,10 @@ if "pla.prefill.flashkdapro" in NAMESPACES:
     flashkda_source_manifest = (
         os.path.join("host", "torch_extension_cute.cc"),
         os.path.join("kernels", "kernel1_prepare.cu"),
+        os.path.join("kernels", "kernel1_prepare_padded.cu"),
         os.path.join("kernels", "kernel2_recurrence.cu"),
         os.path.join("kernels", "kernel2_recurrence_nows.cu"),
+        os.path.join("kernels", "kernel2_recurrence_ws.cu"),
         os.path.join("kernels", "kernel3_cp.cu"),
         os.path.join("tc01", "kernel_bt64_prefill_tc01.cu"),
     )
@@ -707,6 +715,10 @@ if "pla.prefill.flashkdapro" in NAMESPACES:
     if probe_only:
         ext_modules = [extension]
 
+
+# PLA's Torch host bindings use the SDK compatibility headers.
+for extension in ext_modules:
+    extension.ppu_cuda_compat_headers = True
 
 print(f"[pla] building namespaces: {', '.join(NAMESPACES)} "
       f"(MAX_JOBS={os.environ['MAX_JOBS']}, HGCC_THREADS={HGCC_THREADS})")
