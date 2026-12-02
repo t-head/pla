@@ -41,10 +41,13 @@ directly from the pla package / the reference implementation in scripts (read on
   - CP planner  : pla.prefill.flashqla.private.cp_preprocess.calc_cp_seqs
 
 Numerical criteria follow OperatorsForge/tools/FAOpBench.py:
-  cos > 0.999 (equivalent to cos_diff <= 1e-3) and rel < 5e-2 (shared by o and h, regardless of dtype).
-  rel is still the max-abs metric (the computation is unchanged; only the threshold was relaxed from 1e-2 to 5e-2).
+  cos > 0.999 and rel < 5e-2 (shared by o and h, regardless of dtype).
+  Both criteria must hold independently for every sequence/head, for output and final state.
+  rel is max-abs error divided by that sequence/head's reference max-abs value,
+  without an epsilon that could hide errors on near-zero signals.
 """
 
+import math
 import os
 import sys
 
@@ -71,25 +74,75 @@ CS = 32
 # Accuracy thresholds follow the authoritative criteria of OperatorsForge/tools/FAOpBench.py:
 #   FAOpBench._check_stateful_fla_precision uses a single rel_thresh=5e-2 and cos_thresh(1-cos)=1e-3,
 #   regardless of dtype, with o and h(state) sharing the same thresholds.
-# Here the **computation of rel is unchanged** (still max-abs: max|a-b|/(max|b|+eps));
-# only the threshold is relaxed to 5e-2 to match (the old bf16 1e-2 / fp16 5e-3 had no safety margin,
-# and bf16 accumulation error on long packed sequences occasionally grazed the limit, see case757/case431).
-REF_COS_MIN = 0.999            # equivalent to FAOpBench's cos_diff <= 1e-3
+# These limits are unchanged; each sequence/head now has its own denominator and cosine.
+REF_COS_MIN = 0.999
 REF_REL_MAX = 5e-2
 BF16_REF_REL_MAX = 5e-2
 
 
 def tensor_metrics(a, b):
-    """Return (cos, rel, finite), same criteria as e2e_acc_full.tensor_metrics."""
+    """Return scale-normalized (cos, rel, finite) without masking small signals."""
+    if a.shape != b.shape:
+        raise ValueError(f"metric shapes differ: {a.shape} != {b.shape}")
+    if a.numel() == 0:
+        return 1.0, 0.0, True
+    # Promote low precision without discarding a caller's float64 small signals.
+    dtype = torch.float64 if torch.float64 in (a.dtype, b.dtype) else torch.float32
+    a, b = a.to(dtype).flatten(), b.to(dtype).flatten()
     finite = torch.isfinite(a).all().item() and torch.isfinite(b).all().item()
     if not finite:
         return 0.0, 1.0, False
+    a_scale, b_scale = a.abs().max(), b.abs().max()
+    a_max, b_max = a_scale.item(), b_scale.item()
+    if a_max == 0.0 or b_max == 0.0:
+        return (1.0, 0.0, True) if a_max == b_max else (0.0, 1.0, True)
+    # Tensor divisors avoid reciprocal overflow on subnormal signals.
     cos = F.cosine_similarity(
-        a.float().flatten().unsqueeze(0),
-        b.float().flatten().unsqueeze(0)).item()
-    rel = ((a.float() - b.float()).abs().max()
-           / (b.float().abs().max() + 1e-8)).item()
+        (a / a_scale).unsqueeze(0), (b / b_scale).unsqueeze(0)).item()
+    scale = a_scale if a_max >= b_max else b_scale
+    rel = (a / scale - b / scale).abs().max().item() * (max(a_max, b_max) / b_max)
+    if not math.isfinite(cos) or not math.isfinite(rel):
+        return 0.0, 1.0, False
     return cos, float(rel), True
+
+
+def _worst_metrics(groups):
+    """Keep the existing report tuple while requiring every group to pass."""
+    cos, rel, finite = 1.0, 0.0, True
+    for group_cos, group_rel, group_finite in groups:
+        # Fail closed even if a future scorer produces nonfinite summary metrics.
+        if not group_finite or not math.isfinite(group_cos) or not math.isfinite(group_rel):
+            return 0.0, 1.0, False
+        cos, rel = min(cos, group_cos), max(rel, group_rel)
+    return cos, rel, finite
+
+
+def prefill_metrics(output, output_ref, state, state_ref, lengths):
+    """Return worst output/state metrics across requests and heads, including empty-request states."""
+    lengths = tuple(lengths)
+    if output.shape != output_ref.shape or state.shape != state_ref.shape:
+        raise ValueError("prefill actual/reference shapes differ")
+    if (output.ndim != 4 or state.ndim != 4 or output.shape[0] != 1
+            or any(length < 0 for length in lengths)
+            or output.shape[1] != sum(lengths) or state.shape[0] != len(lengths)
+            or output.shape[2] != state.shape[1]):
+        raise ValueError("prefill shapes do not match sequence lengths/heads")
+
+    def output_groups():
+        start = 0
+        for length in lengths:
+            stop = start + length
+            for head in range(output.shape[2]):
+                yield tensor_metrics(output[0, start:stop, head],
+                                     output_ref[0, start:stop, head])
+            start = stop
+
+    def state_groups():
+        for seq in range(len(lengths)):
+            for head in range(state.shape[1]):
+                yield tensor_metrics(state[seq, head], state_ref[seq, head])
+
+    return _worst_metrics(output_groups()), _worst_metrics(state_groups())
 
 
 def _rel_max(dtype):
@@ -183,6 +236,7 @@ def run_single(seq_len, h, hg, dtype=torch.bfloat16, seed=42, backend="pla",
     reference, very slow for long sequences, and cycle collection relies only on acu capturing whitelisted kernels.
     ``state_dtype`` selects the dtype of the final_state returned by the kernel (fp32 or bf16);
     the golden is always fp32, and both are promoted to fp32 before comparison.
+    Each output head and final-state head must pass independently.
     """
     torch.manual_seed(seed)
     scale = DK ** -0.5
@@ -196,16 +250,20 @@ def run_single(seq_len, h, hg, dtype=torch.bfloat16, seed=42, backend="pla",
         torch.cuda.synchronize()
         print(f"  single T={seq_len} H={h} Hg={hg} backend={backend} perf-only")
         return True
-    _, o_ref, _, _, ht_ref = ref_gdr.chunk_gated_delta_rule_fwd(
-        q.float(), k.float(), v.float(), g, beta,
-        cu_seqlens=cu, initial_state=None, scale=scale, chunk_size=CS)
+    if seq_len == 0:
+        # The reference GEMM path does not support empty recurrences.
+        o_ref = v.float()
+        ht_ref = torch.zeros(1, h, DK, DV, device=v.device, dtype=torch.float32)
+    else:
+        _, o_ref, _, _, ht_ref = ref_gdr.chunk_gated_delta_rule_fwd(
+            q.float(), k.float(), v.float(), g, beta,
+            cu_seqlens=cu, initial_state=None, scale=scale, chunk_size=CS)
 
-    o_cos, o_rel, o_fin = tensor_metrics(
-        o_cute.reshape(1, seq_len, h, DV).float(),
-        o_ref.reshape(1, seq_len, h, DV).float())
-    ht_cos, ht_rel, ht_fin = tensor_metrics(
-        ht_cute.reshape(1, h, DK, DV).float(),
-        ht_ref.reshape(1, h, DK, DV).float())
+    (o_cos, o_rel, o_fin), (ht_cos, ht_rel, ht_fin) = prefill_metrics(
+        o_cute.reshape(1, seq_len, h, DV),
+        o_ref.reshape(1, seq_len, h, DV),
+        ht_cute.reshape(1, h, DK, DV),
+        ht_ref.reshape(1, h, DK, DV), [seq_len])
 
     rm = _rel_max(dtype)
     # If bf16 was requested we must really get bf16, otherwise the "memory saving" benefit is fake.
@@ -242,6 +300,8 @@ def run_packed(lengths, h, hg, dtype=torch.bfloat16, seed=42, backend="pla",
     # The CP planner is only printed for information; a caselist cannot know in advance whether it activates, so it does not affect the verdict
     use_cp, _, _, _, _ = calc_cp_seqs(cu, CS, h)
 
+    # Snapshot h0 before any in-place backend update can contaminate the oracle.
+    h0_ref = h0.float().clone() if check else None
     packed_o, packed_h = _forward(backend, q, k, v, g, beta, None, cu, h0,
                                   normalize_qk=not check,
                                   state_dtype=state_dtype)
@@ -272,18 +332,21 @@ def run_packed(lengths, h, hg, dtype=torch.bfloat16, seed=42, backend="pla",
     for i, seq_len in enumerate(lengths):
         cu_i = torch.tensor([0, seq_len], device=cu.device, dtype=cu.dtype)
         sl = slice(off, off + seq_len)
-        _, o_i, _, _, h_i = ref_gdr.chunk_gated_delta_rule_fwd(
-            q[:, sl].float(), k[:, sl].float(), v[:, sl].float(),
-            g[:, sl], beta[:, sl],
-            cu_seqlens=cu_i, initial_state=h0[i:i + 1].float(), chunk_size=CS)
+        if seq_len == 0:
+            o_i, h_i = v[:, sl].float(), h0_ref[i:i + 1]
+        else:
+            _, o_i, _, _, h_i = ref_gdr.chunk_gated_delta_rule_fwd(
+                q[:, sl].float(), k[:, sl].float(), v[:, sl].float(),
+                g[:, sl], beta[:, sl],
+                cu_seqlens=cu_i, initial_state=h0_ref[i:i + 1], chunk_size=CS)
         ref_o_parts.append(o_i.reshape(1, seq_len, h, DV))
         ref_h_parts.append(h_i.reshape(1, h, DK, DV))
         off += seq_len
-    ref_o = torch.cat(ref_o_parts, dim=1)
-    ref_h = torch.cat(ref_h_parts, dim=0)
+    ref_o = torch.cat(ref_o_parts, dim=1) if ref_o_parts else v.float()
+    ref_h = torch.cat(ref_h_parts, dim=0) if ref_h_parts else h0_ref
 
-    o_cos, o_rel, o_fin = tensor_metrics(packed_o, ref_o)
-    h_cos, h_rel, h_fin = tensor_metrics(packed_h, ref_h)
+    (o_cos, o_rel, o_fin), (h_cos, h_rel, h_fin) = prefill_metrics(
+        packed_o, ref_o, packed_h, ref_h, lengths)
 
     rm = _rel_max(dtype)
     dtype_ok = packed_h.dtype == state_dtype
