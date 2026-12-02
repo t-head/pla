@@ -37,6 +37,7 @@
  * (rows, D) gmem tensor/layout and all indexing; no MMA atom or AIU copy is
  * introduced because the frozen FLA stage is a zero-MMA FP32 reduction.
  */
+#include "pla_sdk_compat.h"
 #include <hggc_bf16.h>
 #include <hggc_runtime.h>
 
@@ -92,7 +93,7 @@ __global__ void l2norm_bf16_d128_bt16_kernel(
   float sum_sq = 0.0f;
 #pragma unroll
   for (int pair_index = 0; pair_index < 4; ++pair_index) {
-    const float2 pair = __bfloat1622float2(packed_input.pairs[pair_index]);
+    const float2 pair = PLA_BF1622FLOAT2(packed_input.pairs[pair_index]);
     values[pair_index * 2] = pair.x;
     values[pair_index * 2 + 1] = pair.y;
     sum_sq += pair.x * pair.x;
@@ -111,7 +112,7 @@ __global__ void l2norm_bf16_d128_bt16_kernel(
 #pragma unroll
   for (int pair_index = 0; pair_index < 4; ++pair_index) {
     // One final conversion is the only output rounding point.
-    packed_output.pairs[pair_index] = __float22bfloat162_rn(make_float2(
+    packed_output.pairs[pair_index] = PLA_FLOAT22BF162_RN(make_float2(
         values[pair_index * 2] / denominator,
         values[pair_index * 2 + 1] / denominator));
   }
@@ -180,7 +181,7 @@ __device__ __forceinline__ void normalize_pair(
   float sum_sq = 0.0f;
 #pragma unroll
   for (int pair_index = 0; pair_index < 4; ++pair_index) {
-    const float2 pair = __bfloat1622float2(packed_input.pairs[pair_index]);
+    const float2 pair = PLA_BF1622FLOAT2(packed_input.pairs[pair_index]);
     values[pair_index * 2] = pair.x;
     values[pair_index * 2 + 1] = pair.y;
     sum_sq += pair.x * pair.x;
@@ -196,7 +197,7 @@ __device__ __forceinline__ void normalize_pair(
   Bf16x8 packed_output;
 #pragma unroll
   for (int pair_index = 0; pair_index < 4; ++pair_index) {
-    packed_output.pairs[pair_index] = __float22bfloat162_rn(make_float2(
+    packed_output.pairs[pair_index] = PLA_FLOAT22BF162_RN(make_float2(
         values[pair_index * 2] / denominator,
         values[pair_index * 2 + 1] / denominator));
   }
@@ -213,7 +214,7 @@ __device__ __forceinline__ void normalize_pair(
       float decay[8];
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        const float2 g = __bfloat1622float2(packed_gate.pairs[i]);
+        const float2 g = PLA_BF1622FLOAT2(packed_gate.pairs[i]);
         decay[i * 2] = expf(gate.lower / (1.0f + expf(-a * (g.x + bias[i * 2]))));
         decay[i * 2 + 1] = expf(gate.lower / (1.0f + expf(-a * (g.y + bias[i * 2 + 1]))));
       }
@@ -221,7 +222,7 @@ __device__ __forceinline__ void normalize_pair(
       output[0] = make_float4(decay[0], decay[1], decay[2], decay[3]);
       output[1] = make_float4(decay[4], decay[5], decay[6], decay[7]);
       if (lane_in_row == 0) {
-        const float beta = __bfloat162float(gate.raw_beta[token * gate.beta_stride + head]);
+        const float beta = PLA_BF162FLOAT(gate.raw_beta[token * gate.beta_stride + head]);
         gate.beta[local_row] = 1.0f / (1.0f + expf(-beta));
       }
     }

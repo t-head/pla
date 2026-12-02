@@ -31,6 +31,7 @@
  */
 
 #pragma once
+#include "pla_sdk_compat.h"
 // Fused sigmoid gating delta rule -- v-last (V-major) bigbatch kernel.
 //
 // Split out of fused_sigmoid_gating_cuda_bigbatch.cu so the template
@@ -236,7 +237,7 @@ __device__ __forceinline__ void ppu_aiu_load(void *smem_ptr, const void* gmem_pt
 __device__ __forceinline__ void cp_async_commit()
 {
 #ifdef PLA_USE_AIU
-    __pipeline_commit();
+    PLA_PIPE_COMMIT();
 #else
     asm volatile("ppu.cp.async.commit_group;\n" ::);
 #endif
@@ -245,7 +246,7 @@ __device__ __forceinline__ void cp_async_commit()
 template<int PIPE>
 __device__ void cp_async_wait() {
 #ifdef PLA_USE_AIU
-    __pipeline_wait_prior(PIPE);
+    PLA_PIPE_WAIT_PRIOR(PIPE);
 #else
   asm volatile("ppu.cp.async.wait_group %0;" :: "n"(PIPE));
 #endif
@@ -344,7 +345,7 @@ __device__ float block_reduce_sum(scalar_t val, float* shared_mem) {
 template <typename scalar_t>
 __device__ __forceinline__ float2 convert_to_2floats(scalar_t* pTwoVals) {
     ppu_bfloat162 vals = *reinterpret_cast<const ppu_bfloat162*>(pTwoVals);
-    return __bfloat1622float2(vals);
+    return PLA_BF1622FLOAT2(vals);
 }
 
 template<>

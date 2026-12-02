@@ -30,6 +30,7 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "pla_sdk_compat.h"
 #include "heads.h"
 #include "fla_activation.h"
 /* Fixed batch-1 FLA token-intra stage for tc01, H=8, K=128, BT=64, BC=16. */
@@ -77,7 +78,7 @@ __device__ __forceinline__ void load_bf16x4(
   packed.vector = *reinterpret_cast<const uint2*>(address);
 #pragma unroll
   for (int pair_index = 0; pair_index < 2; ++pair_index) {
-    const float2 pair = __bfloat1622float2(packed.pairs[pair_index]);
+    const float2 pair = PLA_BF1622FLOAT2(packed.pairs[pair_index]);
     values[pair_index * 2] = pair.x;
     values[pair_index * 2 + 1] = pair.y;
   }
@@ -119,7 +120,7 @@ __device__ __forceinline__ void publish_qg_vec4(
 #if FLA_QG_FP32_SCALED_Q
     rounded_q[item] = __fmul_rn(q_i[item], scale);
 #else
-    rounded_q[item] = __bfloat162float(__float2bfloat16_rn(q_i[item] * scale));
+    rounded_q[item] = PLA_BF162FLOAT(PLA_FLOAT2BF16_RN(q_i[item] * scale));
 #endif
   }
   constexpr float kLog2E = 0x1.715476p+0f;
@@ -128,7 +129,7 @@ __device__ __forceinline__ void publish_qg_vec4(
   for (int pair = 0; pair < 2; ++pair) {
     const int low = 2 * pair;
     const int high = low + 1;
-    result.pairs[pair] = __floats2bfloat162_rn(
+    result.pairs[pair] = PLA_FLOATS2BF162_RN(
         rounded_q[low] * __exp2f(g_i[low] * kLog2E),
         rounded_q[high] * __exp2f(g_i[high] * kLog2E));
   }
@@ -252,7 +253,7 @@ void token_intra_bf16_d128_bt64_bc16_h8_kernel(
     const float ak = full_warp_sum(local_sum4(ak_terms));
     if (lane == 0) {
       gAqk(static_cast<int64_t>(global_i), head, j % kBT) =
-          __float2bfloat16_rn(aq * scale);
+          PLA_FLOAT2BF16_RN(aq * scale);
       gAkk(static_cast<int64_t>(global_i), head, j - subchunk_start) =
           j < i ? ak : 0.0f;
     }
@@ -425,7 +426,7 @@ __device__ __forceinline__ void chunk_token_batch(
   const int64_t row = (c.bos + i) * c.heads + c.head;
   if (value < P) {
     c.aqk[row * kBT + (c.subchunk_start + j) % kBT] =
-        __float2bfloat16_rn(total * c.scale);
+        PLA_FLOAT2BF16_RN(total * c.scale);
   } else {
     c.akk[row * kBC + j] = j < a ? total : 0.0f;
   }
@@ -568,7 +569,7 @@ __device__ __forceinline__ void chunk_l2_rows(
     float sum_sq = 0.0f;
 #pragma unroll
     for (int pair_index = 0; pair_index < 4; ++pair_index) {
-      const float2 pair = __bfloat1622float2(packed[pass].pairs[pair_index]);
+      const float2 pair = PLA_BF1622FLOAT2(packed[pass].pairs[pair_index]);
       values[pair_index * 2] = pair.x;
       values[pair_index * 2 + 1] = pair.y;
       sum_sq += pair.x * pair.x;
@@ -582,7 +583,7 @@ __device__ __forceinline__ void chunk_l2_rows(
     Bf16x8 packed_output;
 #pragma unroll
     for (int pair_index = 0; pair_index < 4; ++pair_index) {
-      packed_output.pairs[pair_index] = __float22bfloat162_rn(make_float2(
+      packed_output.pairs[pair_index] = PLA_FLOAT22BF162_RN(make_float2(
           values[pair_index * 2] / denominator,
           values[pair_index * 2 + 1] / denominator));
     }
@@ -609,7 +610,7 @@ __device__ __forceinline__ float prepared_exp(float value) {
 
 __device__ __forceinline__ float prepared_component(Bf16x8 const& packed,
                                                     int component) {
-  const float2 pair = __bfloat1622float2(packed.pairs[component >> 1]);
+  const float2 pair = PLA_BF1622FLOAT2(packed.pairs[component >> 1]);
   return component & 1 ? pair.y : pair.x;
 }
 

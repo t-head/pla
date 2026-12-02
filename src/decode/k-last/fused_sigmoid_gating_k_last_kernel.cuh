@@ -31,6 +31,7 @@
  */
 
 #pragma once
+#include "pla_sdk_compat.h"
 
 #include <hggc_runtime.h>
 #include <hggc_fp16.h>
@@ -99,8 +100,8 @@ __device__ __forceinline__ void k_last_store_state4(state_t* ptr, float4 value) 
         *reinterpret_cast<float4*>(ptr) = value;
 #endif
     } else {
-        __ppu_bfloat162 lo = __float22bfloat162_rn(make_float2(value.x, value.y));
-        __ppu_bfloat162 hi = __float22bfloat162_rn(make_float2(value.z, value.w));
+        __ppu_bfloat162 lo = PLA_FLOAT22BF162_RN(make_float2(value.x, value.y));
+        __ppu_bfloat162 hi = PLA_FLOAT22BF162_RN(make_float2(value.z, value.w));
         uint2 packed = make_uint2(*reinterpret_cast<uint32_t*>(&lo),
                                  *reinterpret_cast<uint32_t*>(&hi));
 #ifdef __HGGC_ARCH__

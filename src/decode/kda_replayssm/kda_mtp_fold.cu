@@ -42,6 +42,7 @@
 //   h *= exp(gk), then decay -> delta -> rank-1.
 // Selected ill-conditioned native updates use a separate FP64 recurrence until
 // FP32 stores; that path is intentionally not bitwise identical to the baseline.
+#include "pla_sdk_compat.h"
 #include <hggc_bf16.h>
 #include <hggc_runtime.h>
 
@@ -152,7 +153,7 @@ __device__ __forceinline__ void fold_accurate_rows(
       double squared = 0.0;
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        key[i] = static_cast<double>(__bfloat162float(
+        key[i] = static_cast<double>(PLA_BF162FLOAT(
             rawk[(long)t * KDIM + lane * 4 + i]));
         squared += key[i] * key[i];
       }
@@ -165,7 +166,7 @@ __device__ __forceinline__ void fold_accurate_rows(
         projected += state[i] * key[i];
       }
       projected = warp_bfly_add_double(projected);
-      const double value = static_cast<double>(__bfloat162float(rawv[(long)t * V + v]));
+      const double value = static_cast<double>(PLA_BF162FLOAT(rawv[(long)t * V + v]));
       const double delta = (value - projected) * static_cast<double>(betas[t]);
 #pragma unroll
       for (int i = 0; i < 4; ++i) state[i] = fma(delta, key[i], state[i]);
@@ -215,11 +216,11 @@ __device__ __forceinline__ void stage_window(
       for (int i = 0; i < (BV + 31) / 32; ++i) {
         const int v = lane + i * 32;
         values[i] = v < BV && v_base + v < V ?
-            __bfloat162float(rawv_p[(long)t * V + v_base + v]) : 0.f;
+            PLA_BF162FLOAT(rawv_p[(long)t * V + v_base + v]) : 0.f;
       }
-      const float2 lo = __bfloat1622float2(
+      const float2 lo = PLA_BF1622FLOAT2(
           *reinterpret_cast<const __ppu_bfloat162*>(&packed.x));
-      const float2 hi = __bfloat1622float2(
+      const float2 hi = PLA_BF1622FLOAT2(
           *reinterpret_cast<const __ppu_bfloat162*>(&packed.y));
       float sq = lo.x * lo.x + lo.y * lo.y + hi.x * hi.x + hi.y * hi.y;
       const float kinv = 1.0f / sqrtf(warp_bfly_add(sq, 32) + L2_EPS);
@@ -236,7 +237,7 @@ __device__ __forceinline__ void stage_window(
       float sq = 0.f;
 #pragma unroll
       for (int m = 0; m < K_PER_LANE; ++m) {
-        kv[m] = __bfloat162float(rk[(lane + m * 32) * ks.channel]);
+        kv[m] = PLA_BF162FLOAT(rk[(lane + m * 32) * ks.channel]);
         sq += kv[m] * kv[m];
       }
       sq = warp_bfly_add(sq, 32);
@@ -528,7 +529,7 @@ void fold_kernel(
     for (int r = 0; r < ROWS; ++r) {
       const float sum = warp_bfly_add(shk[r], KGRPS);
       const float vv = STAGE_VALUES ? s_v[t * BV + v_local + r * ROW_STEP] :
-          (v_ok ? __bfloat162float(rawv_p[(long)t * vs.step + v * vs.channel]) : 0.f);
+          (v_ok ? PLA_BF162FLOAT(rawv_p[(long)t * vs.step + v * vs.channel]) : 0.f);
       const float vn = (vv - sum) * (STAGE_VALUES ? s_beta[t] : beta_p[t * bs.step]);
       float state_scale = 0.f, residual_scale = 0.f;
 #pragma unroll

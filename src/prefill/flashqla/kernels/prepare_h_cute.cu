@@ -67,6 +67,7 @@
  *
  * Grid: batch * H, Block: 512 (2 ht + 2 mt groups, each 128 threads)
  */
+#include "pla_sdk_compat.h"
 #include <hggc_runtime.h>
 #include <hggc_fp16.h>
 #include <hggc_bf16.h>
@@ -445,7 +446,7 @@ template <typename Element>
 __device__ __forceinline__ uint32_t ph_pack_rn_b16x2(float lo, float hi) {
   if constexpr (std::is_same_v<Element, __ppu_bfloat16>) {
     union { __ppu_bfloat162 v; uint32_t u; } bits;
-    bits.v = __floats2bfloat162_rn(lo, hi);
+    bits.v = PLA_FLOATS2BF162_RN(lo, hi);
     return bits.u;
   } else {
     union { __half2 v; uint32_t u; } bits;

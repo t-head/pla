@@ -85,6 +85,7 @@
  * A serial merge (kernel3_cp.cu) then composes carries[i+1] = M_i.carries[i]
  * + B_i, and the segment-parallel pass consumes those carries as init_state.
  */
+#include "pla_sdk_compat.h"
 #include <hggc_runtime.h>
 #include <hggc_fp16.h>
 #include <hggc_bf16.h>
@@ -214,7 +215,7 @@ __device__ __forceinline__ uint32_t k2n_pack_bf16_pair(StateT lo, StateT hi) {
     if constexpr (Packed) {
         static_assert(std::is_same_v<StateT, float>);
         union { __ppu_bfloat162 pair; uint32_t word; } bits;
-        bits.pair = __floats2bfloat162_rn(lo, hi);
+        bits.pair = PLA_FLOATS2BF162_RN(lo, hi);
         return bits.word;
     }
 #endif
