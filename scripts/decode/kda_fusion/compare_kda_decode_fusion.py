@@ -244,7 +244,7 @@ def _silu(x):
 
 
 def torch_reference_fp16(inp, lower_bound, fuse_output_norm):
-    """Step-by-step f32 reference; output/conv are cast to fp16 at the end."""
+    """Batched f32 reference; output/conv are cast to fp16 at the end."""
     num_seqs = inp["num_seqs"]
     H = inp["num_heads"]
     dim = H * D
@@ -261,51 +261,36 @@ def torch_reference_fp16(inp, lower_bound, fuse_output_norm):
     output_gate = inp["output_gate"]
     norm_weight = inp["norm_weight"].float()
 
-    out = torch.empty(1, num_seqs, H, D, dtype=torch.float16, device=DEVICE)
+    # Gather original taps before shifting only the selected cache slots.
+    window = torch.cat([conv[state_indices], packed_x.unsqueeze(-1)], dim=-1)
+    channel_weight = weight.transpose(1, 2).reshape(3 * dim, W)
+    mixed = _silu((window * channel_weight).sum(-1))
+    conv[state_indices] = window[..., 1:]
+    q, k, v = mixed.reshape(num_seqs, 3, H, D).unbind(dim=1)
+    q = q / torch.sqrt((q * q).sum(-1, keepdim=True) + 1e-6) * SCALE
+    k = k / torch.sqrt((k * k).sum(-1, keepdim=True) + 1e-6)
+    exp_a = A_log.exp()[None, :, None]
+    g_raw = raw_g[0] + dt_bias.view(H, D)
+    if lower_bound is not None:
+        decay = torch.exp(lower_bound * torch.sigmoid(exp_a * g_raw))
+    else:
+        sp = torch.nn.functional.softplus(g_raw)
+        decay = torch.exp(-exp_a * sp)
+    beta = torch.sigmoid(raw_beta[0])
 
-    for b in range(num_seqs):
-        slot = int(state_indices[b].item())
-        mixed = torch.empty(3 * dim, dtype=torch.float32, device=DEVICE)
-        for seg in range(3):
-            for ch in range(dim):
-                c = seg * dim + ch
-                taps = conv[slot, c, :]
-                x_new = packed_x[b, c]
-                window = torch.cat([taps, x_new.view(1)])
-                acc = torch.dot(weight[seg, :, ch], window)
-                mixed[c] = _silu(acc)
-                conv[slot, c, 0] = taps[1]
-                conv[slot, c, 1] = taps[2]
-                conv[slot, c, 2] = x_new
-        q = mixed[:dim].view(H, D)
-        k = mixed[dim:2 * dim].view(H, D)
-        v = mixed[2 * dim:].view(H, D)
-        q = q / torch.sqrt((q * q).sum(-1, keepdim=True) + 1e-6) * SCALE
-        k = k / torch.sqrt((k * k).sum(-1, keepdim=True) + 1e-6)
-        exp_a = A_log.exp()
-        g_raw = raw_g[0, b] + dt_bias.view(H, D)
-        if lower_bound is not None:
-            decay = torch.exp(lower_bound * torch.sigmoid(exp_a[:, None] * g_raw))
-        else:
-            sp = torch.nn.functional.softplus(g_raw)
-            decay = torch.exp(-exp_a[:, None] * sp)
-        beta = torch.sigmoid(raw_beta[0, b])
-        o = torch.empty(H, D, dtype=torch.float32, device=DEVICE)
-        for h in range(H):
-            S = state[slot, h]
-            S = S * decay[h][None, :]
-            dot_hk = S @ k[h]
-            v_new = (v[h] - dot_hk) * beta[h]
-            S = S + torch.outer(v_new, k[h])
-            o[h] = S @ q[h]
-            state[slot, h] = S
-        if fuse_output_norm:
-            rstd = torch.rsqrt((o * o).mean(-1, keepdim=True) + NORM_EPS)
-            gate = torch.sigmoid(output_gate[b].float())
-            o = o * rstd * norm_weight[None, :] * gate
-        out[0, b] = o.to(torch.float16)
+    # Pointwise products and reductions keep the oracle independent of TF32 matmul.
+    S = state[state_indices] * decay.unsqueeze(-2)
+    dot_hk = (S * k.unsqueeze(-2)).sum(-1)
+    v_new = (v - dot_hk) * beta.unsqueeze(-1)
+    S = S + v_new.unsqueeze(-1) * k.unsqueeze(-2)
+    o = (S * q.unsqueeze(-2)).sum(-1)
+    state[state_indices] = S
+    if fuse_output_norm:
+        rstd = torch.rsqrt((o * o).mean(-1, keepdim=True) + NORM_EPS)
+        gate = torch.sigmoid(output_gate.float())
+        o = o * rstd * norm_weight * gate
 
-    return out, state, conv.to(torch.float16)
+    return o.unsqueeze(0).to(torch.float16), state, conv.to(torch.float16)
 
 
 # ---------------------------------------------------------------------------

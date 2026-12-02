@@ -248,20 +248,37 @@ def klast_packed_ut_test(B, T, H, HV, K, V, pool_size, is_kda=False, dtype=torch
     if passed:
         print(f"  [PASS] B={B} H={H} HV={HV} K={K} V={V}")
 
-def _precision_metrics(actual, ref):
+def _precision_metrics(actual, ref, *, chunk_elements=1 << 24):
     """FAOpBench-style accuracy metrics (see check_precision in OperatorsForge tools/ref_impls.py):
     returns (max_abs, rel_l2, cos_diff).
       rel_l2   = |actual - ref|_2 / |ref|_2
       cos_diff = 1 - cos(actual, ref)
+    Reductions and float/finite/difference temporaries are bounded by chunk_elements.
     """
-    a = actual.float().reshape(-1)
-    r = ref.float().reshape(-1)
-    max_abs = (a - r).abs().max().item()
-    rel_l2 = ((a - r).norm() / r.norm().clamp_min(1e-12)).item()
-    a_norm = a.norm().item()
-    r_norm = r.norm().item()
+    if chunk_elements <= 0:
+        raise ValueError("chunk_elements must be positive")
+    actual = actual.reshape(-1)
+    ref = ref.reshape(-1)
+    max_abs = diff_norm = a_norm = r_norm = 0.0
+    dot_products = []
+    for start in range(0, actual.numel(), chunk_elements):
+        a = actual[start:start + chunk_elements].float()
+        r = ref[start:start + chunk_elements].to(device=a.device, dtype=torch.float32)
+        if not (torch.isfinite(a).all().item() and torch.isfinite(r).all().item()):
+            return float('nan'), float('nan'), float('nan')
+        diff = a - r
+        max_abs = max(max_abs, diff.abs().max().item())
+        # hypot accumulates squared chunk norms, not averages of chunk metrics.
+        diff_norm = math.hypot(diff_norm, diff.norm().item())
+        a_norm = math.hypot(a_norm, a.norm().item())
+        r_norm = math.hypot(r_norm, r.norm().item())
+        dot = torch.dot(a, r).item()
+        if not math.isfinite(dot):
+            return float('nan'), float('nan'), float('nan')
+        dot_products.append(dot)
+    rel_l2 = diff_norm / max(r_norm, 1e-12)
     if a_norm > 1e-30 and r_norm > 1e-30:
-        cos_diff = 1.0 - float(torch.dot(a, r).item() / (a_norm * r_norm))
+        cos_diff = 1.0 - math.fsum(dot_products) / (a_norm * r_norm)
     else:
         cos_diff = float('nan')
     return max_abs, rel_l2, cos_diff
@@ -297,8 +314,8 @@ def klast_mtp_ut_test(B, T, H, HV, K, V, topk=1, is_kda=False, dtype=torch.bfloa
           f"num_heads_qk: {H}, num_heads_v: {HV}, head_dim_qk: {K}, head_dim_v: {V}, "
           f"topk: {topk}, is_kda: {is_kda}, dtype: {dtype}")
     if not mtp.HAS_TRITON:
-        print("  [SKIP] Triton reference not available")
-        print("\nAll tests passed!")
+        print("  [FAIL] Triton reference not available")
+        print("--- case fail!!! ---")
         return
 
     device = "cuda"
@@ -339,38 +356,49 @@ def klast_mtp_ut_test(B, T, H, HV, K, V, topk=1, is_kda=False, dtype=torch.bfloa
                 s, indices, 1.0, True, cu_seqlens, is_kda,
                 True, buf, inter_idx, cache_steps, retrieve_parent_token,
             )
-        return out
+        unchanged = torch.equal(s, state)
+        if not unchanged:
+            print(f"  [FAIL] {impl} source state changed with disable_state_update=True")
+        return out, unchanged, buf
 
     try:
-        out_triton = _run("triton")
-    except RuntimeError:
-        # when the Triton reference is unavailable, only run CUDA as a redundancy check without judging correctness
-        print("  [SKIP] Triton reference raised RuntimeError, CUDA-only run")
-        _run("cuda")
-        print("\nAll tests passed!")
+        out_triton, triton_unchanged, buf_triton = _run("triton")
+    except RuntimeError as e:
+        print(f"  [FAIL] Triton reference raised RuntimeError: {e}")
+        print("--- case fail!!! ---")
         return
-    out_cuda = _run("cuda")
+    if buf_triton.numel() * buf_triton.element_size() > torch.cuda.get_device_properties(device).total_memory // 3:
+        # Keep full-batch kernel calls while paging the large reference cache through host memory.
+        buf_triton = buf_triton.cpu()
+    out_cuda, cuda_unchanged, buf_cuda = _run("cuda")
 
     tree_tag = "yes" if topk > 1 else "no"
     case_tag = f"B={B},T={T},H={H},HV={HV},K={K},V={V},topk={topk},tree={tree_tag},is_kda={is_kda}"
-    max_abs, rel_l2, cos_diff = _precision_metrics(out_cuda, out_triton)
-    ok = (math.isfinite(rel_l2) and rel_l2 < rel_thresh
-          and math.isfinite(cos_diff) and cos_diff <= cos_thresh)
+    ok = triton_unchanged and cuda_unchanged
 
-    # noise signature diagnostic: unbiased orthogonal random noise satisfies cos_diff ≈ rel_l2^2/2;
-    # a clear deviation (ratio >> 1) hints at a systematic component, helping tell noise from real bugs
-    noise_ratio = cos_diff / (rel_l2 * rel_l2 / 2) if rel_l2 > 0 else float('nan')
-    print(f"  out: max_abs={max_abs:.3e} rel_l2={rel_l2:.3e} cos_diff={cos_diff:.3e} "
-          f"noise_sig_ratio={noise_ratio:.2f} "
-          f"(thresh: rel_l2<{rel_thresh}, cos_diff<={cos_thresh})")
+    for name, actual, ref in (("out", out_cuda, out_triton),
+                              ("intermediate_states", buf_cuda, buf_triton)):
+        max_abs, rel_l2, cos_diff = _precision_metrics(actual, ref)
+        passed = (math.isfinite(max_abs)
+                  and math.isfinite(rel_l2) and rel_l2 < rel_thresh
+                  and math.isfinite(cos_diff) and cos_diff <= cos_thresh)
+        ok = ok and passed
+
+        # noise signature diagnostic: unbiased orthogonal random noise satisfies cos_diff ≈ rel_l2^2/2;
+        # a clear deviation (ratio >> 1) hints at a systematic component, helping tell noise from real bugs
+        noise_ratio = cos_diff / (rel_l2 * rel_l2 / 2) if rel_l2 > 0 else float('nan')
+        print(f"  {name}: max_abs={max_abs:.3e} rel_l2={rel_l2:.3e} cos_diff={cos_diff:.3e} "
+              f"noise_sig_ratio={noise_ratio:.2f} "
+              f"(thresh: rel_l2<{rel_thresh}, cos_diff<={cos_thresh})")
+        if not passed:
+            print(f"         Triton mean: {ref.float().mean().item():.6f}, "
+                  f"CUDA mean: {actual.float().mean().item():.6f}")
+            print(f"         Max diff: {max_abs:.6f}, rel_l2: {rel_l2:.6f}, cos_diff: {cos_diff:.6f}")
     if ok:
         print(f"  [PASS] {case_tag}")
         print("\nAll tests passed!")
     else:
         print(f"  [FAIL] {case_tag}")
-        print(f"         Triton mean: {out_triton.float().mean().item():.6f}, "
-              f"CUDA mean: {out_cuda.float().mean().item():.6f}")
-        print(f"         Max diff: {max_abs:.6f}, rel_l2: {rel_l2:.6f}, cos_diff: {cos_diff:.6f}")
         print(f"\nFailed tests: {B}, {T}, {H}, {HV}, {K}, {V}, topk={topk}, is_kda={is_kda}")
 
 def run_cmd(params, kernel, args=None, raw_line=None, caselist_path=None):
@@ -607,8 +635,13 @@ def run_test_klast(args, case_data=None, case_file=None):
         print(f"Testing {mode_label} Step (T={T}) Correctness...")
         print(f"test case info: batch_size: {B}, sqlen: {T}, num_heads_qk: {H}, num_heads_v: {HV}, head_dim_qk: {K}, head_dim_v: {V}")
         f = io.StringIO()
-        with redirect_stdout(f):
-            run_cmd(paras, args.kernel, args, raw_line=args.format, caselist_path=None)
+        try:
+            with redirect_stdout(f):
+                run_cmd(paras, args.kernel, args, raw_line=args.format, caselist_path=None)
+        except Exception:
+            print(f.getvalue(), end="")
+            print("\n--- case fail!!! ---")
+            raise
 
         output = f.getvalue()
         if args.perf:
@@ -711,8 +744,13 @@ def run_test_klast(args, case_data=None, case_file=None):
                     if 'gate_lower_bound' in case:
                         paras['gate_lower_bound'] = case['gate_lower_bound']
                     f = io.StringIO()
-                    with redirect_stdout(f):
-                        run_cmd(paras, args.kernel, args, raw_line=raw_line, caselist_path=case_file)
+                    try:
+                        with redirect_stdout(f):
+                            run_cmd(paras, args.kernel, args, raw_line=raw_line, caselist_path=case_file)
+                    except Exception:
+                        print(f.getvalue(), end="")
+                        print("\n--- case fail!!! ---")
+                        raise
 
                     output = f.getvalue()
                     if "fail" in output or "Fail" in output:

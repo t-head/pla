@@ -15,6 +15,7 @@ package name).
 License: MIT (see fla-org/flash-linear-attention).
 """
 
+import math
 from typing import Optional
 
 import torch
@@ -105,10 +106,14 @@ def assert_close(prefix: str, ref: torch.Tensor, tri: torch.Tensor, ratio: float
                  warning: bool = False):
     ref = ref.float()
     tri = tri.float()
+    if not (torch.isfinite(ref).all() and torch.isfinite(tri).all()):
+        raise AssertionError(f"{prefix}: non-finite reference or actual values")
     # relative L2 error (stable near zero, matches fla-org's assert_close spirit)
     denom = ref.norm().clamp_min(1e-8)
     rel = ((ref - tri).norm() / denom).item()
     msg = f"{prefix}: relative L2 diff = {rel:.6f} (tol={ratio})"
+    if not math.isfinite(rel):
+        raise AssertionError(msg)
     if rel > ratio:
         if warning:
             print(f"[WARN] {msg}")
