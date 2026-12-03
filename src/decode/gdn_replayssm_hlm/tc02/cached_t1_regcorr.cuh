@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // PPU1.5 BF16 T1 update. A warp owns 16 V rows across the full K=128.
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 __device__ __forceinline__ void cached_bulk_bf16(
     BF* target, const BF* source, int channels, int rows, int width, int height,
     int column, int64_t row_stride) {

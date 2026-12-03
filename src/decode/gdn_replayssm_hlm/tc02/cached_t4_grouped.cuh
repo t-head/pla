@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // TC02 cached T4, with one warp for each 16 V rows and FP32 substitution.
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 template <bool OperandA, class Fragment>
 __device__ __forceinline__ void t4_load_qk(Fragment& fragment, const BF* base, int lane) {
   const BF* pair = base + (lane/4)*128 + 2*(lane%4);

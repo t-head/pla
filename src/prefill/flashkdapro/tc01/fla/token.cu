@@ -30,7 +30,7 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 #include "heads.h"
 #include "fla_activation.h"
 /* Fixed batch-1 FLA token-intra stage for tc01, H=8, K=128, BT=64, BC=16. */

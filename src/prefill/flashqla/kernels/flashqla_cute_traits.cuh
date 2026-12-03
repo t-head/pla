@@ -49,7 +49,7 @@
  */
 
 #pragma once
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 
 // flashqla_arch.cuh is the single point of truth for __HGGC_ARCH__ dispatch. It
 // selects the matching actlize ppu0010 / ppu0015 arch/atom/copy headers

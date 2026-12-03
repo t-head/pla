@@ -85,7 +85,7 @@
  * A serial merge (kernel3_cp.cu) then composes carries[i+1] = M_i.carries[i]
  * + B_i, and the segment-parallel pass consumes those carries as init_state.
  */
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 #include <hggc_runtime.h>
 #include <hggc_fp16.h>
 #include <hggc_bf16.h>

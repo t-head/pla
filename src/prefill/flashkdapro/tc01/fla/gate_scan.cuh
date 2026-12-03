@@ -31,7 +31,7 @@
  */
 
 #pragma once
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 #include <hggc_bf16.h>
 #include <hggc_runtime.h>
 #include "cute/tensor.hpp"

@@ -37,7 +37,7 @@
  * (rows, D) gmem tensor/layout and all indexing; no MMA atom or AIU copy is
  * introduced because the frozen FLA stage is a zero-MMA FP32 reduction.
  */
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 #include <hggc_bf16.h>
 #include <hggc_runtime.h>
 

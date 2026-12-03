@@ -30,7 +30,7 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 #include "heads.h"
 #include "fla_activation.h"
 // Frozen FLA standalone recompute, N1/H8/D128/BT64, CuTe C++ tc01 baseline.

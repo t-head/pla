@@ -31,7 +31,7 @@
  */
 
 #pragma once
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 // Device-side helpers shared by the k_last kernel family.
 //
 // Split out of common.cuh so that device translation units never see torch: the

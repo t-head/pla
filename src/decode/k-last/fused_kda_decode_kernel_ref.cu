@@ -16,7 +16,7 @@
  *     be driven from Python and compared against ppu_kda_decode_fusion.
  */
 
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 #include <cstdint>
 #include <hggc_bf16.h>
 #include <hggc_runtime.h>
