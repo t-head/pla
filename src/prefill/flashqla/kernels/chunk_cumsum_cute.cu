@@ -53,7 +53,7 @@
  * from (chunk, head); this is a memory-light kernel, launch parallelism (one
  * block per chunk) is what fills the CUs.
  */
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 #include <hggc_runtime.h>
 #include <hggc_bf16.h>
 #include <hggc_fp16.h>

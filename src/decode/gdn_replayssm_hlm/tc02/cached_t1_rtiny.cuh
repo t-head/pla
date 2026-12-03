@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 template <int TileV, int StatePadding = 0, int Heads = 0, bool Single = false, class Params>
 __global__ __launch_bounds__(2*TileV) void cached_decode_t1_tiny(Params p) {
   constexpr int K = 128, V = 128, L = 16, WarpV = 16, Threads = 2*TileV;

@@ -42,7 +42,7 @@
 //   h *= exp(gk), then decay -> delta -> rank-1.
 // Selected ill-conditioned native updates use a separate FP64 recurrence until
 // FP32 stores; that path is intentionally not bitwise identical to the baseline.
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 #include <hggc_bf16.h>
 #include <hggc_runtime.h>
 

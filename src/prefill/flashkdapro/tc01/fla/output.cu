@@ -30,7 +30,7 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 #include "heads.h"
 // Private frozen-domain FLA output candidate for tc01.
 //

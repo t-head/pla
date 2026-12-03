@@ -1,7 +1,7 @@
 // Copyright (c) 2022-2026 T-Head (Shanghai) Semiconductor Co., Ltd.
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 #include "precision_repair_api.h"
 #include <hggc_bf16.h>
 #include <hggc_fp16.h>

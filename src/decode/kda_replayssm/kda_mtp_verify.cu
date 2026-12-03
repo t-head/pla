@@ -51,7 +51,7 @@
 // commit-side fold:
 //   * q/k normalise with rsqrt-multiply, where the fold uses the division form.
 //   * the ring records PRE-norm k and the PRE-exp gate; the fold re-derives both.
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 #include <hggc_bf16.h>
 #include <hggc_runtime.h>
 

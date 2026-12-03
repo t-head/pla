@@ -67,7 +67,7 @@
  *
  * Grid: batch * H, Block: 512 (2 ht + 2 mt groups, each 128 threads)
  */
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 #include <hggc_runtime.h>
 #include <hggc_fp16.h>
 #include <hggc_bf16.h>

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // B1/H1 BF16 T4 with one checkpoint and one history slot. The consumer
 // warps prepare their operands while producer warps stage the pool.
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 template <int TileV, int Helpers, int Unroll, bool ReuseQk, bool PrepareFold, bool Hoist, bool HvFast, bool PackedMeta, bool DelayNull, class Params>
 __global__ __launch_bounds__(2*TileV+32*Helpers) void cached_t4_broadcast(Params p) {
   constexpr int K=128,V=128,L=16,T=4,WarpV=16,Warps=TileV/WarpV;

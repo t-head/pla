@@ -1,7 +1,7 @@
 // Copyright (c) 2026 T-Head (Shanghai) Semiconductor Co., Ltd.
 // SPDX-License-Identifier: BSD-3-Clause
 // Compiled by the normal FlashQLA extension; no separate library or ABI.
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 #define FLASHQLA_FOLDED_DEFINITIONS_ONLY 1
 #define FLASHQLA_FWD_NAMESPACE flashqla_folded
 #include "fused_fwd_cute.cu"

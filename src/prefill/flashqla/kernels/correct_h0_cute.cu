@@ -52,7 +52,7 @@
  * Algorithm authority: csrc_ppu15/correct_h0_ppu15.cu.
  * Grid: raw_batch * (H * DV/(NGRP*DV_TILE)),  Block: 128*NGRP
  */
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 #include <hggc_runtime.h>
 #include <hggc_fp16.h>
 #include <hggc_bf16.h>

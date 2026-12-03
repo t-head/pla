@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // The supported 16x16 A and 16x8 B operands have two populated rows
 // or columns. The lane/word layout is verified by probe_operands.cu.
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 template <bool Correlation, class Fragment>
 __device__ __forceinline__ void load_pair_operand(
     Fragment& fragment, const BF* input, int stride, int lane) {

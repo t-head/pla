@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // PPU1.5 fixed-length cached update. One warp owns 16 V rows and keeps
 // its projections and forward substitution in TensorCell fragments.
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 template <bool OperandA, int T, class Fragment>
 __device__ __forceinline__ void register_load_qk(Fragment& out, const BF* base, int lane) {
   if constexpr (T==1) {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 
 template <class View>
 __device__ __forceinline__ void cached_copy_bf8(const View& t, int64_t offset, int valid, BF* dst) {

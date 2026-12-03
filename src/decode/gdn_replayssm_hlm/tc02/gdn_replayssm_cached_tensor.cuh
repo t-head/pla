@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 template <int GROUP>
 __device__ __forceinline__ float cached_group_sum(float value) {
   static_assert(GROUP == 2 || GROUP == 4 || GROUP == 8, "GROUP must be 2, 4, or 8");

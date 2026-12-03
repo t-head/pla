@@ -30,7 +30,7 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 #include "heads.h"
 #include "fla_activation.h"
 // Frozen FLA long inter-solve: tc01, N=1, H=8, K=128, BT=64, BC=16.

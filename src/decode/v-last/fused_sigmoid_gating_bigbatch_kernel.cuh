@@ -31,7 +31,7 @@
  */
 
 #pragma once
-#include "pla_sdk_compat.h"
+#include "pla_sdk_builtins.h"
 // Fused sigmoid gating delta rule -- v-last (V-major) bigbatch kernel.
 //
 // Split out of fused_sigmoid_gating_cuda_bigbatch.cu so the template
