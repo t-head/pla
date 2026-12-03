@@ -129,3 +129,81 @@ def test_kimi_k3_real_gate_prefill_matches_reference():
     state_error = reference.err_ratio(final[0].cpu(), expected_final)
     assert output_error < reference.TOL
     assert state_error < reference.TOL
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9),
+                    reason="requires TC02 PPU")
+@pytest.mark.parametrize("cp", ["0", "2"])
+@pytest.mark.parametrize("case", ["real-gate", "radix"])
+def test_passive_carry_precision(monkeypatch, cp, case):
+    """Check weak decay and checkpoint continuation against CPU FP64."""
+    monkeypatch.setenv("PLA_FLASHKDA_CP", cp)
+    tokens = 16384
+    prefix = 64 if case == "radix" else 0
+    total = prefix + tokens
+    heads, active, channel = (1, 0, 0) if prefix else (H, 6, 63)
+    q = torch.zeros(total, heads, D, dtype=torch.bfloat16)
+    q[:, active, channel] = 1
+    basis = torch.ones(1, 1)
+    while basis.size(0) < D:
+        basis = torch.cat((torch.cat((basis, basis), 1),
+                           torch.cat((basis, -basis), 1)), 0)
+    keys = basis[torch.arange(total) % D].clone()
+    keys[:, channel] = 0
+    k = keys[:, None].expand(-1, heads, -1).to(torch.bfloat16).contiguous()
+    if prefix:
+        k[:prefix].zero_()
+        k[:prefix, :, 1] = 1
+        g = torch.full_like(q, -11.5)
+        beta = torch.zeros(total, heads, dtype=torch.bfloat16)
+        alog, bias = torch.zeros(heads), torch.zeros(heads, D)
+    else:
+        assert hashlib.sha256(FIXTURE.read_bytes()).hexdigest() == FIXTURE_SHA256
+        fixture = torch.load(FIXTURE, map_location="cpu", weights_only=True)
+        order = torch.arange(total) % fixture["g"].size(0)
+        g, beta = fixture["g"][order], fixture["beta"][order]
+        alog, bias = fixture["A_log"], fixture["dt_bias"]
+
+    # V and S@K vanish, isolating decay independently of PLA's repair code.
+    log_decay = LOWER_BOUND * torch.sigmoid(alog[active].double().exp()
+        * (g[:, active, channel].double() + bias[active, channel].double()))
+    trajectory = log_decay.cumsum(0).exp()
+    expected_out = torch.zeros(tokens, heads, D, dtype=torch.float64)
+    expected_out[:, active, 0] = trajectory[prefix:] / (D * (1 + 1e-6))**.5
+    expected_state = torch.zeros(1, heads, D, D, dtype=torch.float64)
+    expected_state[0, active, 0, channel] = trajectory[-1]
+    initial = torch.zeros(1, heads, D, D, device="cuda")
+    initial[0, active, 0, channel] = 1
+    q, k, g, beta, alog, bias = [x.cuda() for x in (q, k, g, beta, alog, bias)]
+    v = torch.zeros_like(q)
+
+    def call(start, state, tracking=False):
+        output, final = torch.empty_like(v[start:]), torch.empty_like(initial)
+        checkpoint = torch.empty_like(initial)
+        kwargs = dict(initial_state=state, final_state=final,
+                      cu_seqlens=torch.tensor([0, total - start], device="cuda", dtype=torch.int32),
+                      raw_cu_seqlens=(0, total - start))
+        if tracking:
+            kwargs.update(track_state=checkpoint,
+                          track_chunk_idx=torch.tensor([1], device="cuda", dtype=torch.int32))
+        flashkda_fwd(q[start:], k[start:], v[start:], g[start:], beta[start:],
+                    alog, bias, output, **kwargs)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            flashkda_fwd(q[start:], k[start:], v[start:], g[start:], beta[start:],
+                        alog, bias, output, **kwargs)
+        graph.replay()
+        torch.cuda.synchronize()
+        return output, final, checkpoint
+
+    paths = [("cold_plain", *call(0, initial)[:2])]
+    if prefix:
+        output, final, checkpoint = call(0, initial, tracking=True)
+        paths.append(("cold_tracking", output, final))
+        torch.testing.assert_close(checkpoint[0, active, 0, channel].cpu().double(),
+                                   trajectory[prefix - 1], atol=2e-5, rtol=2e-3)
+        paths.append(("checkpoint_resume", *call(prefix, checkpoint)[:2]))
+    for path, output, final in paths:
+        for actual, expected in ((output[-tokens:], expected_out), (final, expected_state)):
+            error = (actual.cpu().double() - expected).norm() / expected.norm().clamp_min(1e-30)
+            assert error < .025, (path, float(error))

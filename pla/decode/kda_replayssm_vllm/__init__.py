@@ -104,6 +104,10 @@ class _CacheWrites:
         item_bytes = tensor.element_size()
         start = tensor.data_ptr()
         page_stride = tensor.stride(0) * item_bytes
+        # Singleton dimensions may have any stride even in contiguous records.
+        # Describe their actual byte extent so page pruning cannot skip aliases.
+        if tensor.size(0) == 1:
+            page_stride = ((run_count - 1) * run_stride + run_size) * item_bytes
         pages = range(start, start + tensor.size(0) * page_stride, page_stride)
         if run_stride == run_size:
             return cls(pages, range(1), run_size * run_count * item_bytes)
@@ -148,8 +152,9 @@ def _cache_writes(conv, state, layout):
 class KDAReplayCommitContext:
     """Own immutable layer pointers and reusable GPU plan buffers.
 
-    Create outside capture and keep cache and record tensors in place for the
-    context lifetime. Writable cache regions of different layers must be disjoint.
+    Create before the first verify, outside capture, and keep cache and record
+    tensors in place for the context lifetime. Records must be disjoint from
+    every layer's caches and records; writable caches must also be disjoint.
 
     Serialize commits, reads of the returned plan, and replays of graphs
     captured with this context on one stream or through stream event dependencies.
@@ -176,6 +181,7 @@ class KDAReplayCommitContext:
         descriptors = []
         keepalive = []
         layer_writes = []
+        layer_records = []
         for index, layer in enumerate(layers):
             conv, state = layer.kv_cache
             records = layer.replay_records
@@ -187,11 +193,18 @@ class KDAReplayCommitContext:
             if any(t.device != device for t in tensors):
                 raise ValueError("all context layers must share one device")
             writes = _cache_writes(conv, state, conv_state_layout)
-            for previous, other_writes in enumerate(layer_writes):
+            records = tuple(_CacheWrites.from_tensor(t, t.numel() // t.size(0))
+                            for t in tensors[2:] if t.numel())
+            for previous, (other_writes, other_records) in enumerate(zip(layer_writes, layer_records)):
                 if any(a.overlaps(b) for a in writes for b in other_writes):
                     raise ValueError(
                         f"context layers {previous} and {index} have overlapping writable caches")
+                if (any(a.overlaps(b) for a in records for b in (*other_writes, *other_records))
+                        or any(a.overlaps(b) for a in writes for b in other_records)):
+                    raise ValueError(
+                        f"context layers {previous} and {index} have overlapping records/cache")
             layer_writes.append(writes)
+            layer_records.append(records)
             keepalive.extend(tensors)
         result = cls()
         result._keepalive = tuple(keepalive)

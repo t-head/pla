@@ -36,6 +36,23 @@
 #include <cstdint>
 
 namespace flashkda {
+// Existing direct precision-repair window, also used by local token staging.
+inline constexpr int KDA_DIRECT_MAX_TOKENS = 3;
+inline constexpr int KDA_REPAIR_CACHE_MIN_TOKENS = 2048;
+// Optional, write-only radix checkpoint. Indices remain live device inputs.
+struct TrackState {
+    float* state = nullptr;
+    const void* chunk_idx = nullptr;
+    bool int64 = false;
+};
+// Call-local FP32 segment guesses. A complete boundary match is required
+// before publishing them; rejected heads retain the unsplit recurrence.
+struct MmaRepairPartitions {
+    int count = 0;
+    int32_t *cu = nullptr, *prefix = nullptr, *flags = nullptr;
+    int32_t *fallback = nullptr, *track_idx = nullptr;
+    float *state = nullptr, *initial = nullptr, *track = nullptr;
+};
 // Call-local, by-value descriptors. Device offsets/indices remain live inputs
 // on every Graph replay; no mutable metadata is cached in this descriptor.
 struct ConditionedArguments {
@@ -47,23 +64,38 @@ struct ConditionedArguments {
     const void* fast_state = nullptr;
     const float* value_scales = nullptr;
     int32_t* value_flags = nullptr;
+    int32_t* repair_counts = nullptr;
     int tokens, heads, sequences, beta_stride;
+    int64_t q_stride, k_stride, v_stride;
     int initial_slots, final_slots;
     bool state_fp32, fla_normalization;
     bool value_guard = false, preserve_initial = false, publish_fast_state = false;
-    bool force_direct = false;
+    bool force_direct = false, defer_repair = false;
+    bool nonempty = false;
     double scale, lower_bound;
 };
-void launch_conditioned_workspace_snapshot(ConditionedArguments args, const void* ws,
+void launch_conditioned_workspace_snapshot(ConditionedArguments args, void* ws,
                                              int total_tiles, int32_t* flags,
-                                             float* snapshot, hggcStream_t stream);
+                                             float* snapshot, hggcStream_t stream,
+                                              TrackState track = {}, bool local_fp32 = false,
+                                              bool count_only = false);
+void launch_conditioned_mma_snapshot(ConditionedArguments args, void* ws, int tiles,
+                                    int32_t* flags, hggcStream_t stream, bool compact = false);
+bool conditioned_mma_enabled(ConditionedArguments args, int passes = 1);
+void launch_conditioned_mma_recurrence(ConditionedArguments args, const void* workspace,
+    int tiles, const int32_t* prefix, const int32_t* counts, const float* snapshot,
+    hggcStream_t stream, TrackState track = {}, int rows = 0);
 void launch_conditioned_repair(ConditionedArguments args, const int32_t* flags,
-                               const float* snapshot, hggcStream_t stream);
-int64_t conditioned_cache_bytes(int capacity);
+                               const float* snapshot, hggcStream_t stream,
+                               bool cache_short_tokens = false);
+int64_t conditioned_cache_bytes(int capacity, bool tracking = false);
 void launch_conditioned_repair_cached(ConditionedArguments args, const int32_t* flags,
                                       const float* snapshot, void* workspace,
-                                      int capacity, hggcStream_t stream);
+                                      int capacity, hggcStream_t stream, TrackState track = {});
 void launch_conditioned_direct(ConditionedArguments args, bool float_state, hggcStream_t stream,
                                int32_t* output_flags = nullptr, const float* initial_snapshot = nullptr);
 void launch_conditioned_preserve(ConditionedArguments args, float* snapshot, hggcStream_t stream);
+void launch_conditioned_classify_prepared(ConditionedArguments args, void* workspace,
+    const void* keys, int tiles, int32_t* flags, const int32_t* tile_flags,
+    float* snapshot, hggcStream_t stream);
 }  // namespace flashkda
