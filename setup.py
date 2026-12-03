@@ -184,7 +184,7 @@ if "pla.decode" in NAMESPACES:
         Extension(
             name='pla.decode._C',
             sources=decode_sources,
-            depends=[
+            depends=[os.path.join(here, "src", "pla_sdk_builtins.h")] + [
                 os.path.join(here, 'src', 'decode', 'k-last', name)
                 for name in ('generated/tuned_dispatch.h',
                              'fused_sigmoid_gating_k_last_kernel.cuh',
@@ -243,6 +243,7 @@ if "pla.decode.gdn.v_last" in NAMESPACES:
         Extension(
             name='pla.decode.gdn.v_last._C',
             sources=v_last_sources,
+            depends=[os.path.join(here, "src", "pla_sdk_builtins.h")],
             extra_compile_args={
                 'cxx': ['-O3'],
                 'hgcc': [
@@ -302,6 +303,7 @@ for kda_namespace in ("pla.decode.kda_replayssm_sglang", "pla.decode.kda_replays
         Extension(
             name=kda_namespace + '._C',
             sources=kda_sources,
+            depends=[os.path.join(here, "src", "pla_sdk_builtins.h")],
             extra_compile_args={
                 'cxx': ['-O3'] + kda_numerical_flags,
                 'hgcc': [
@@ -361,7 +363,8 @@ if any(ns in NAMESPACES for ns in (
             cached_ppu10,
             cached_ppu15,
         )],
-        depends=[str(decode_dir.parent / "ppu_torch_stream.h")] + sorted(
+        depends=[os.path.join(here, "src", "pla_sdk_builtins.h"),
+                 str(decode_dir.parent / "ppu_torch_stream.h")] + sorted(
             str(header) for directory in (common, sglang, hlm)
             for header in directory.rglob("*") if header.suffix in {".h", ".cuh"}),
         extra_compile_args={
