@@ -257,8 +257,56 @@ __device__ __forceinline__ void stage_window(
 // rawk   [layers, slots, H,  L, K] bf16
 // gk     [layers, slots, HV, L, K] fp32
 // beta   [layers, slots, HV, L]    fp32
+struct TiledRollback : pla::kda_mtp::PackedRollback {};
+struct InlineRollback : pla::kda_mtp::PackedRollback {};
+
+template <typename Copy>
+__device__ __forceinline__ bool is_rollback_block(int heads, const Copy&) {
+  if constexpr (std::is_same_v<Copy, TiledRollback>)
+    return blockIdx.y >= static_cast<unsigned>(heads);
+  return blockIdx.y == static_cast<unsigned>(heads);
+}
+
+template <typename Copy>
+__device__ __forceinline__ void rollback_row(Copy conv, IndexArg slots, int row, int heads) {
+  const int dst = pla::kda_mtp::checked_index(slots, row);
+  const int step = pla::kda_mtp::checked_index(conv.step, row);
+  const int src = conv.source.data ? pla::kda_mtp::checked_index(conv.source, row) : row;
+  if (dst < 0 || dst >= conv.dst_rows || step < 0 || step >= conv.steps ||
+      src < 0 || src >= conv.src_rows) return;
+  const auto* from = static_cast<const uint4*>(conv.src) + src * conv.src_pitch +
+                     step * conv.step_pitch;
+  auto* to = static_cast<uint4*>(conv.dst) + dst * conv.dst_pitch;
+  unsigned block = blockIdx.x, blocks = gridDim.x;
+  if constexpr (std::is_same_v<Copy, TiledRollback>) {
+    block += (blockIdx.y - static_cast<unsigned>(heads)) * gridDim.x;
+    blocks *= gridDim.y - static_cast<unsigned>(heads);
+  }
+  for (int64_t i = block * blockDim.x + threadIdx.x; i < conv.vectors;
+       i += blocks * blockDim.x) to[i] = from[i];
+}
+
+template <typename Copy>
+__device__ __forceinline__ void inline_rollback_row(Copy conv, int dst, int row) {
+  const int start = (static_cast<int>(blockIdx.y) * static_cast<int>(gridDim.x) +
+                     static_cast<int>(blockIdx.x)) * static_cast<int>(blockDim.x);
+  const int vectors = static_cast<int>(conv.vectors);
+  if (start >= vectors) return;
+  const int step = pla::kda_mtp::checked_index(conv.step, row);
+  const int src = conv.source.data ? pla::kda_mtp::checked_index(conv.source, row) : row;
+  if (dst < 0 || dst >= conv.dst_rows || step < 0 || step >= conv.steps ||
+      src < 0 || src >= conv.src_rows) return;
+  const auto* from = static_cast<const uint4*>(conv.src) + src * conv.src_pitch +
+                     step * conv.step_pitch;
+  auto* to = static_cast<uint4*>(conv.dst) + dst * conv.dst_pitch;
+  const int stride = static_cast<int>(gridDim.x) * static_cast<int>(gridDim.y) *
+                     static_cast<int>(blockDim.x);
+  for (int i = start + static_cast<int>(threadIdx.x); i < vectors; i += stride)
+    to[i] = from[i];
+}
+
 template <bool STAGE_VALUES, int ROWS, bool NATIVE = false, bool GLOBAL_STORE = false,
-          bool INPLACE = false, typename StateT = float>
+          bool INPLACE = false, typename StateT = float, bool REVERSE = false, typename... Rollback>
 __global__ __launch_bounds__(STAGE_VALUES ? STAGE_LANES / ROWS : THREADS)
 void fold_kernel(
     StateT* __restrict__ h0, const BF16* __restrict__ rawv,
@@ -269,11 +317,27 @@ void fold_kernel(
     long stride_rawk_layer, long stride_rawk_slot, long stride_gk_layer,
     long stride_gk_slot, long stride_beta_layer, long stride_beta_slot, int H,
     int HV, int V, int L, int null_block_id, bool has_track,
-    pla::kda_mtp::NativeFold native = {}, ReplayIO replay = {}) {
+    pla::kda_mtp::NativeFold native = {}, ReplayIO replay = {}, Rollback... rollback) {
+  static_assert(!REVERSE || (STAGE_VALUES && !NATIVE && sizeof...(Rollback) == 1));
+  constexpr bool INLINE_ROLLBACK = (std::is_same_v<Rollback, InlineRollback> || ...);
+  const int request_row = REVERSE ? gridDim.z - 1 - blockIdx.z : blockIdx.z;
+  if constexpr (sizeof...(Rollback) == 1 && !INLINE_ROLLBACK) {
+    static_assert(STAGE_VALUES && !NATIVE);  // The host excludes tracking for joint rollback.
+    if (is_rollback_block(HV, rollback...)) {
+      rollback_row(rollback..., slot_idx, request_row, HV);
+      return;
+    }
+  }
   constexpr bool PROTECT = NATIVE && GLOBAL_STORE && pla::kda_mtp::kNativeNumericalProtection;
   static_assert(STAGE_VALUES || ROWS == 1, "only the staged path blocks rows");
   constexpr int THREADS = STAGE_VALUES ? STAGE_LANES / ROWS : KDA_FOLD_THREADS;
-  if constexpr (INPLACE) has_track = false;
+  // The tc02 joint launch admits only requests without checkpoint tracking.
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+  constexpr bool UNTRACKED = INPLACE || sizeof...(Rollback) == 1;
+#else
+  constexpr bool UNTRACKED = INPLACE || INLINE_ROLLBACK;
+#endif
+  if constexpr (UNTRACKED) has_track = false;
   constexpr int BV = STAGE_VALUES ? STAGE_BV : KDA_FOLD_BV;
   constexpr int KGRPS = THREADS * ROWS / BV;
   constexpr int ROW_STEP = BV / ROWS;  // a thread's rows are ROW_STEP apart
@@ -282,7 +346,7 @@ void fold_kernel(
   // All index loads issue before any branch on them so their cold misses
   // overlap; the head/layer split is 32-bit (a long divide here was a
   // ~100-instruction software sequence ahead of the loads).
-  const int i_n = STAGE_VALUES ? blockIdx.z : blockIdx.y;
+  const int i_n = STAGE_VALUES ? request_row : blockIdx.y;
   int* precision_flag = nullptr;
   if constexpr (PROTECT) {
     precision_flag = native.precision_flags +
@@ -302,17 +366,27 @@ void fold_kernel(
   const int slot = read_index(slot_idx, i_n);
   if constexpr (!(NATIVE && GLOBAL_STORE))
     n_commit = read_index(accept_lens, i_n);
+  if constexpr (INLINE_ROLLBACK) {
+    static_assert(STAGE_VALUES && !NATIVE && sizeof...(Rollback) == 1);
+    inline_rollback_row((rollback, ...), slot, i_n);
+  }
   // Without tracking the host aliases track_* to slot_idx/accept_lens, so the
   // unconditional loads stay in bounds and need no branch.
-  const int t_track_raw = INPLACE ? 0 : read_index(track_step, i_n);
-  const int slot_track_raw = INPLACE ? null_block_id : read_index(track_idx, i_n);
+  const int t_track_raw = UNTRACKED ? 0 : read_index(track_step, i_n);
+  const int slot_track_raw = UNTRACKED ? null_block_id : read_index(track_idx, i_n);
   const int t_track = has_track ? t_track_raw - (NATIVE ? 1 : 0) : -1;
   const int slot_track = has_track ? slot_track_raw : null_block_id;
   const int i_vtile = blockIdx.x;
   const int i_hvl = STAGE_VALUES ? blockIdx.y : blockIdx.z;
-  const long i_layer = i_hvl / HV;
-  const int i_hv = i_hvl % HV;
-  const int i_h = i_hv / (HV / H);
+  // Joint rollback has one layer. Its copy CTAs have already returned.
+  constexpr bool one_layer = (INPLACE && sizeof...(Rollback) == 1) || INLINE_ROLLBACK;
+  const long i_layer = one_layer ? 0 : i_hvl / HV;
+  const int i_hv = one_layer ? static_cast<int>(blockIdx.y) : i_hvl % HV;
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+  const int i_h = (one_layer && H == HV) ? i_hv : i_hv / (HV / H);
+#else
+  const int i_h = (INLINE_ROLLBACK && H == HV) ? i_hv : i_hv / (HV / H);
+#endif
   if (slot <= null_block_id || n_commit <= 0) return;
   if constexpr (NATIVE) {
     const int64_t* table = native.layers + i_layer * pla::kda_mtp::kReplayColumns;
@@ -659,24 +733,35 @@ __global__ void conv_scatter_kernel(
 namespace pla {
 namespace kda_mtp {
 
-static bool fold_inplace_supported() {
+enum class FoldDevice { kOther, kTc01_64cu, kTc02 };
+
+static FoldDevice fold_device() {
   thread_local int cached_device = -1;
-  thread_local bool cached_supported = false;
+  thread_local FoldDevice kind = FoldDevice::kOther;
   int device = -1;
-  if (hggcGetDevice(&device) != hggcSuccess) return false;
+  if (hggcGetDevice(&device) != hggcSuccess) return FoldDevice::kOther;
   if (device != cached_device) {
     int major = 0, minor = 0;
     if (hggcDeviceGetAttribute(&major, hggcDevAttrComputeCapabilityMajor, device) != hggcSuccess ||
         hggcDeviceGetAttribute(&minor, hggcDevAttrComputeCapabilityMinor, device) != hggcSuccess)
-      return false;
-    cached_supported = major == 8 && minor == 9;
+      return FoldDevice::kOther;
+    FoldDevice next = FoldDevice::kOther;
+    if (major == 8 && minor == 9) {
+      next = FoldDevice::kTc02;
+    } else if (major == 8 && minor == 0) {
+      int cus = 0;
+      if (hggcDeviceGetAttribute(&cus, hggcDevAttrMultiProcessorCount, device) != hggcSuccess)
+        return FoldDevice::kOther;
+      if (cus == 64) next = FoldDevice::kTc01_64cu;
+    }
+    kind = next;
     cached_device = device;
   }
-  return cached_supported;
+  return kind;
 }
 
 template <typename StateT>
-void launch_fold_typed(
+bool launch_fold_typed(
     void* h0, const void* rawv, const void* rawk,
     const float* gk, const float* beta,
     IndexArg slot_idx, IndexArg accept_lens,
@@ -687,7 +772,8 @@ void launch_fold_typed(
     int64_t gk_s0, int64_t gk_s1,
     int64_t beta_s0, int64_t beta_s1,
     int layers, int B, int num_k_heads, int HV, int V, int L,
-    int null_block_id, bool has_track, ReplayIO replay, hggcStream_t stream) {
+    int null_block_id, bool has_track, ReplayIO replay, hggcStream_t stream,
+    const PackedRollback* rollback) {
   // The staged layout is sized by the runtime L (host enforces 1..32, which
   // stays under 37 KiB of shared memory), so no ring-length condition applies;
   // mamba tracking is the same per-step state store on either path.
@@ -707,6 +793,104 @@ void launch_fold_typed(
             stage_values ? head_layers : B, stage_values ? B : head_layers);
   const int smem = static_cast<int>(sizeof(float)) * L *
       (2 * KDIM + (stage_values ? tile + 1 : 0));
+  if (rollback) {
+    if (!std::is_same_v<StateT, float> || !stage_values || rows != 2 ||
+        layers != 1 || grid.y >= 65535 || has_track || !replay.state_aligned) return false;
+    if constexpr (std::is_same_v<StateT, float>) {
+      if (fold_device() == FoldDevice::kTc02) {
+        // On 39-CU tc02 (14 blocks/CU = 546 CTAs/wave):
+        // - HV <= 4 (+25% CTAs) and HV == 32 (4608 vecs on 1 copy row) always win inline.
+        // - For HV <= 16: S4/S6/S16 benefit from parallel 96-sreg copy CTAs unless +1 row
+        //   spills a wave; S2/S3/S8 and wave-spilling cases win inline.
+        // - For HV == 24: use 2-row tiled rollback when it fits in the same wave count as 1 row,
+        //   halving copy work per thread; otherwise 1-row packed rollback.
+        // - For HV >= 48: parallel one_layer=true tiled copy CTAs (4 vecs/thread/row).
+        constexpr int64_t kWave = 14 * 39;
+        const int64_t fold_ctas = static_cast<int64_t>(grid.x) * HV * B;
+        const int64_t packed_ctas = static_cast<int64_t>(grid.x) * (HV + 1) * B;
+        const bool saves_wave =
+            ((fold_ctas + kWave - 1) / kWave) < ((packed_ctas + kWave - 1) / kWave);
+        const bool packed_steps =
+            rollback->steps == 4 || rollback->steps == 6 || rollback->steps == 16;
+        if (HV <= 4 || HV == 32 || (HV <= 16 && (!packed_steps || saves_wave))) {
+          fold_kernel<true, 2, false, false, false, StateT, false, InlineRollback>
+              <<<grid, threads, smem, stream>>>(
+                static_cast<StateT*>(h0), static_cast<const BF16*>(rawv),
+                static_cast<const BF16*>(rawk), gk, beta, slot_idx, accept_lens,
+                track_idx, track_step, h0_s0, h0_s1, rawv_s0, rawv_s1, rawk_s0,
+                rawk_s1, gk_s0, gk_s1, beta_s0, beta_s1, num_k_heads, HV, V,
+                L, null_block_id, false, {}, replay, InlineRollback{*rollback});
+          return true;
+        }
+        const int64_t vectors_per_row = static_cast<int64_t>(grid.x) * threads * 4;
+        const int64_t copy_rows = (rollback->vectors + vectors_per_row - 1) / vectors_per_row;
+        const bool tile_hv24 = HV == 24 && copy_rows == 2 &&
+            ((static_cast<int64_t>(grid.x) * (HV + 2) * B + kWave - 1) / kWave) ==
+            ((packed_ctas + kWave - 1) / kWave);
+        if (HV == 48 || HV >= 64 || tile_hv24) {
+          if (copy_rows > 65535 - grid.y) return false;
+          const dim3 joint_grid(grid.x, grid.y + static_cast<unsigned>(copy_rows), grid.z);
+          fold_kernel<true, 2, false, false, true, StateT, false, TiledRollback>
+              <<<joint_grid, threads, smem, stream>>>(
+                static_cast<StateT*>(h0), static_cast<const BF16*>(rawv),
+                static_cast<const BF16*>(rawk), gk, beta, slot_idx, accept_lens,
+                track_idx, track_step, h0_s0, h0_s1, rawv_s0, rawv_s1, rawk_s0,
+                rawk_s1, gk_s0, gk_s1, beta_s0, beta_s1, num_k_heads, HV, V,
+                L, null_block_id, false, {}, replay, TiledRollback{*rollback});
+          return true;
+        }
+        const dim3 joint_grid(grid.x, grid.y + 1, grid.z);
+        fold_kernel<true, 2, false, false, true, StateT, false, pla::kda_mtp::PackedRollback>
+            <<<joint_grid, threads, smem, stream>>>(
+              static_cast<StateT*>(h0), static_cast<const BF16*>(rawv),
+              static_cast<const BF16*>(rawk), gk, beta, slot_idx, accept_lens,
+              track_idx, track_step, h0_s0, h0_s1, rawv_s0, rawv_s1, rawk_s0,
+              rawk_s1, gk_s0, gk_s1, beta_s0, beta_s1, num_k_heads, HV, V,
+              L, null_block_id, false, {}, replay, *rollback);
+        return true;
+      }
+    }
+    // With few heads, the copy row moves short four-token folds into another wave.
+    const int64_t head_rows = static_cast<int64_t>(B) * HV;
+    if (HV <= 4 && rollback->steps == 4 && head_rows > 160 && head_rows <= 192 &&
+        fold_device() == FoldDevice::kTc01_64cu) return false;
+    const auto launch_mode = [&](const auto& copy, unsigned copy_rows, auto order, auto inplace) {
+      constexpr bool reverse = decltype(order)::value;
+      const dim3 joint_grid(grid.x, grid.y + copy_rows, grid.z);
+      fold_kernel<true, 2, false, false, decltype(inplace)::value, StateT, reverse>
+          <<<joint_grid, threads, smem, stream>>>(
+            static_cast<StateT*>(h0), static_cast<const BF16*>(rawv),
+            static_cast<const BF16*>(rawk), gk, beta, slot_idx, accept_lens,
+            track_idx, track_step, h0_s0, h0_s1, rawv_s0, rawv_s1, rawk_s0,
+            rawk_s1, gk_s0, gk_s1, beta_s0, beta_s1, num_k_heads, HV, V,
+              L, null_block_id, false, {}, replay, copy);
+    };
+    // At 128 x 128 FP32 elements per head, 1024 heads occupy 64 MiB.
+    // Start with the request tiles touched most recently by verify.
+    const bool reverse_requests = head_rows > 1024 &&
+        fold_device() == FoldDevice::kTc01_64cu;
+    const bool short_untracked = L == 16 &&
+        ((rollback->steps == 6 && head_rows > 640 && head_rows <= 768) ||
+         (rollback->steps == 4 && head_rows > 128 && head_rows <= 160)) &&
+        fold_device() == FoldDevice::kTc01_64cu;
+    const auto launch_joint = [&](const auto& copy, unsigned copy_rows) {
+      if (reverse_requests)
+        launch_mode(copy, copy_rows, std::true_type{}, std::false_type{});
+      else if (short_untracked)
+        launch_mode(copy, copy_rows, std::false_type{}, std::true_type{});
+      else
+        launch_mode(copy, copy_rows, std::false_type{}, std::false_type{});
+    };
+    if (HV == 48 || HV >= 64) {
+      const int64_t vectors_per_row = static_cast<int64_t>(grid.x) * threads * 4;
+      const int64_t rows = (rollback->vectors + vectors_per_row - 1) / vectors_per_row;
+      if (rows > 65535 - grid.y) return false;
+      launch_joint(TiledRollback{*rollback}, static_cast<unsigned>(rows));
+    } else {
+      launch_joint(*rollback, 1);
+    }
+    return true;
+  }
 #define PLA_FOLD_LAUNCH(STAGE, ROWS, INPLACE)                                  \
   do {                                                                        \
     if (smem > 48 * 1024)                                                      \
@@ -737,9 +921,9 @@ void launch_fold_typed(
           packed(rawk_s0, rawk_s1, ring_slot, replay.ring_rows) &&
           packed(gk_s0, gk_s1, ring_slot, replay.ring_rows) &&
           packed(beta_s0, beta_s1, beta_slot, replay.ring_rows) &&
-          fold_inplace_supported()) {
+          fold_device() == FoldDevice::kTc02) {
         PLA_FOLD_LAUNCH(true, 2, true);
-        return;
+        return true;
       }
     }
   }
@@ -748,9 +932,10 @@ void launch_fold_typed(
   else if (rows == 4) PLA_FOLD_LAUNCH(true, 4, false);
   else PLA_FOLD_LAUNCH(true, 2, false);
 #undef PLA_FOLD_LAUNCH
+  return true;
 }
 
-void launch_fold(
+bool try_launch_fold(
     void* h0, const void* rawv, const void* rawk,
     const float* gk, const float* beta,
     IndexArg slot_idx, IndexArg accept_lens,
@@ -761,16 +946,31 @@ void launch_fold(
     int64_t gk_s0, int64_t gk_s1,
     int64_t beta_s0, int64_t beta_s1,
     int layers, int B, int num_k_heads, int HV, int V, int L,
-    int null_block_id, bool has_track, ReplayIO replay, hggcStream_t stream) {
+    int null_block_id, bool has_track, ReplayIO replay, hggcStream_t stream,
+    const PackedRollback* rollback) {
 #define PLA_TYPED_FOLD_ARGS h0, rawv, rawk, gk, beta, slot_idx, accept_lens, \
     track_idx, track_step, h0_s0, h0_s1, rawv_s0, rawv_s1, rawk_s0, rawk_s1, \
     gk_s0, gk_s1, beta_s0, beta_s1, layers, B, num_k_heads, HV, V, L, \
-    null_block_id, has_track, replay, stream
+    null_block_id, has_track, replay, stream, rollback
   if (replay.dtype == StateDType::kBFloat16)
-    launch_fold_typed<BF16>(PLA_TYPED_FOLD_ARGS);
+    return launch_fold_typed<BF16>(PLA_TYPED_FOLD_ARGS);
   else
-    launch_fold_typed<float>(PLA_TYPED_FOLD_ARGS);
+    return launch_fold_typed<float>(PLA_TYPED_FOLD_ARGS);
 #undef PLA_TYPED_FOLD_ARGS
+}
+
+void launch_fold(
+    void* h0, const void* rawv, const void* rawk, const float* gk, const float* beta,
+    IndexArg slot_idx, IndexArg accept_lens, IndexArg track_idx, IndexArg track_step,
+    int64_t h0_s0, int64_t h0_s1, int64_t rawv_s0, int64_t rawv_s1,
+    int64_t rawk_s0, int64_t rawk_s1, int64_t gk_s0, int64_t gk_s1,
+    int64_t beta_s0, int64_t beta_s1, int layers, int B, int num_k_heads,
+    int HV, int V, int L, int null_block_id, bool has_track,
+    ReplayIO replay, hggcStream_t stream) {
+  try_launch_fold(h0, rawv, rawk, gk, beta, slot_idx, accept_lens,
+                  track_idx, track_step, h0_s0, h0_s1, rawv_s0, rawv_s1,
+                  rawk_s0, rawk_s1, gk_s0, gk_s1, beta_s0, beta_s1, layers,
+                  B, num_k_heads, HV, V, L, null_block_id, has_track, replay, stream, nullptr);
 }
 
 namespace {

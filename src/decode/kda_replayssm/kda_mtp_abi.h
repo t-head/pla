@@ -108,6 +108,16 @@ struct IndexArg {
   int64_t stride = 1;
 };
 
+// A single-layer, untracked rollback with matching contiguous inner layouts.
+// Pitches and lengths below count 16-byte vectors.
+struct PackedRollback {
+  void* dst;
+  const void* src;
+  IndexArg step, source;
+  int64_t dst_pitch, src_pitch, step_pitch, vectors;
+  int dst_rows, src_rows, steps;
+};
+
 struct ReplayIO {
   StateDType dtype = StateDType::kFloat32;
   StateStrides state;
@@ -221,6 +231,20 @@ void launch_fold(
     int64_t beta_s0, int64_t beta_s1,
     int layers, int B, int num_k_heads, int HV, int V, int L,
     int null_block_id, bool has_track, ReplayIO replay, hggcStream_t stream);
+
+bool try_launch_fold(
+    void* h0, const void* rawv, const void* rawk,
+    const float* gk, const float* beta,
+    IndexArg slot_idx, IndexArg accept_lens,
+    IndexArg track_idx, IndexArg track_step,
+    int64_t h0_s0, int64_t h0_s1,
+    int64_t rawv_s0, int64_t rawv_s1,
+    int64_t rawk_s0, int64_t rawk_s1,
+    int64_t gk_s0, int64_t gk_s1,
+    int64_t beta_s0, int64_t beta_s1,
+    int layers, int B, int num_k_heads, int HV, int V, int L,
+    int null_block_id, bool has_track, ReplayIO replay, hggcStream_t stream,
+    const PackedRollback* rollback);
 
 void launch_conv_scatter(
     ConvDType dtype, int km1,

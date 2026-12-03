@@ -211,7 +211,7 @@ void kda_verify_dspark(torch::Tensor x_q, torch::Tensor x_k, torch::Tensor x_v,
       conv_strides(cs_q), conv_strides(cs_k), conv_strides(cs_v),
       window_strides(ic_q), window_strides(ic_k), window_strides(ic_v),
       kda_replay_io(h0, ring_rawv, ring_rawk, ring_g, ring_beta, false,
-                    ring_idx, ic_q.size(0), T)};
+                    slot_idx, ring_idx, ic_q.size(0), T)};
 
   pla::kda_mtp::OnormArgs onorm{nullptr, nullptr, nullptr, 0, 0.f};
   torch::Tensor onorm_staging;

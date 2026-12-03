@@ -91,7 +91,8 @@ inline bool kda_dense_inner(const torch::Tensor& t, int first) {
 inline pla::kda_mtp::ReplayIO kda_replay_io(
     const torch::Tensor& h0, const torch::Tensor& rawv, const torch::Tensor& rawk,
     const torch::Tensor& gate, const torch::Tensor& beta, bool stacked,
-    const std::optional<torch::Tensor>& ring_indices, int scratch_rows = 0, int tokens = 0) {
+    const torch::Tensor& slot_idx, const std::optional<torch::Tensor>& ring_indices,
+    int scratch_rows = 0, int tokens = 0) {
   pla::kda_mtp::ReplayIO io;
   const int row = stacked ? 1 : 0;
   io.dtype = h0.scalar_type() == torch::kBFloat16 ?
@@ -101,7 +102,7 @@ inline pla::kda_mtp::ReplayIO kda_replay_io(
   io.rawk = kda_ring_strides(rawk, stacked);
   io.gate = kda_ring_strides(gate, stacked);
   io.beta = kda_ring_strides(beta, stacked, true);
-  if (ring_indices) io.rings = kda_index(*ring_indices);
+  if (ring_indices && !ring_indices->is_same(slot_idx)) io.rings = kda_index(*ring_indices);
   io.state_slots = h0.size(row);
   io.ring_rows = rawv.size(row);
   io.scratch_rows = scratch_rows;

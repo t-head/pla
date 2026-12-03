@@ -179,7 +179,7 @@ using pla::kda_mtp::OnormArgs;
 // The trailing pack carries only the active mode argument. SGLang plain
 // takes no extra argument, SGLang norm modes take OnormArgs, and native
 // replay takes NativeVerify with plain output.
-enum class Out { kPlain, kNorm, kStage };
+enum class Out { kPlain, kNorm, kStage, kStageWindow16, kNormPrefetch4, kNormWide256, kNormWide256Prefetch4, kNormSinglePass4, kPlainSinglePass4, kPlainPacked6, kPlainTile6, kPlainTc02S4, kNormTc02S4, kNormTc02S2, kNormTc02S8Eager };
 
 template <typename T, bool ENABLED, typename... Args>
 __device__ __forceinline__ T verify_arg(const Args&... args) {
@@ -216,6 +216,17 @@ __global__ __launch_bounds__(32 * ONORM_ROWS_PER_CTA) void onorm_kernel(
   dst[3] = __float2bfloat16(onorm_value(onorm, tok, channel + 3, lane * 4 + 3, o.w, rms));
 }
 
+template <int PITCH>
+struct VerifyConv {
+  float wq[CONV_WIN][PITCH], wk[CONV_WIN][PITCH], wv[CONV_WIN][PITCH];
+  float cw_q[CONV_W][PITCH], cw_k[CONV_W][PITCH], cw_v[CONV_W][PITCH];
+};
+
+// Shared by the channel-preparation workers and the recurrent value-row workers.
+struct __align__(16) PreparedToken {
+  float q[DIM], k[DIM], decay[DIM], v[DIM], beta;
+};
+
 struct Smem {
   float q[DIM];
   float k[DIM];
@@ -223,12 +234,7 @@ struct Smem {
   float v[DIM];
   float beta;
   float red[THREADS / 32 + 1];
-  float wq[CONV_WIN][DIM];
-  float wk[CONV_WIN][DIM];
-  float wv[CONV_WIN][DIM];
-  float cw_q[CONV_W][DIM];
-  float cw_k[CONV_W][DIM];
-  float cw_v[CONV_W][DIM];
+  VerifyConv<DIM> conv;
 };
 
 // Layout strides come from the torch-free ABI so the host wrapper and this
@@ -253,7 +259,8 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
     IndexArg slot_idx, IndexArg scratch_idx,
     IndexArg cu_seqlens, int H, int T_LOOP, int L, float scale,
     float lower_bound, VerifyStrides strides, Args... args) {
-  static_assert(MODE != Out::kNorm, "the generic kernel stages a normed output");
+  static_assert(MODE != Out::kNorm && MODE != Out::kNormPrefetch4,
+                "the generic kernel stages a normed output");
   static_assert(!NATIVE || MODE == Out::kPlain, "native replay emits plain output");
   static_assert(sizeof...(Args) == (NATIVE || MODE != Out::kPlain ? 1 : 0),
                 "verify takes only the argument for its active layout or epilogue");
@@ -304,7 +311,7 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
     if (ring_writer)
       for (int t = 0; t < (NATIVE ? n_tok : T_LOOP); ++t)
         for (int j = tid; j < DIM; j += THREADS) {
-          if constexpr (MODE == Out::kStage)
+          if constexpr (MODE == Out::kStage || MODE == Out::kStageWindow16)
             onorm.staging[(long)(bos + t) * H * DIM + head_off + j] = 0.f;
           else
             out[(long)(bos + t) * H * DIM + head_off + j] = __float2bfloat16(0.f);
@@ -314,31 +321,138 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
 
   extern __shared__ char smem_raw[];
   Smem& sh = *reinterpret_cast<Smem*>(smem_raw);
+  constexpr bool BUFFERED = MODE == Out::kStageWindow16;
+  static_assert(!BUFFERED || ((VS == 1 || VS == 2) && !NATIVE && THREADS == 2 * DIM));
+  auto* prepared = reinterpret_cast<PreparedToken*>(smem_raw);
   // Used only by the native instantiation. Each warp covers 32/KGRPS rows.
   __shared__ float condition[PROTECT ? 4 : 1][PROTECT ? 4 : 1][PROTECT ? KGRPS : 1];
 
   const int v_local = tid / KGRPS;
   const int k_grp = tid % KGRPS;
 
-  for (int j = tid; j < DIM; j += THREADS) {
+  const float exp_A = __expf(A_log[i_hv]);
+  auto init_conv = [&](auto& conv, int lane, int j, int first) {
 #pragma unroll
     for (int w = 0; w < CONV_W; ++w) {
-      sh.cw_q[w][j] = w_q[(head_off + j) * CONV_W + w];
-      sh.cw_k[w][j] = w_k[(head_off + j) * CONV_W + w];
-      sh.cw_v[w][j] = w_v[(head_off + j) * CONV_W + w];
+      conv.cw_q[w][lane] = w_q[(head_off + j) * CONV_W + w];
+      conv.cw_k[w][lane] = w_k[(head_off + j) * CONV_W + w];
+      conv.cw_v[w][lane] = w_v[(head_off + j) * CONV_W + w];
     }
 #pragma unroll
     for (int w = 0; w < CONV_WIN; ++w) {
-      sh.wq[w][j] = __bfloat162float(cs_q[
+      conv.wq[w][lane] = first ? __bfloat162float(x_q[
+          (bos + first - CONV_WIN + w) * strides.x_q + head_off + j]) : __bfloat162float(cs_q[
           slot * strides.cs_q.slot + (head_off + j) * strides.cs_q.channel +
           w * strides.cs_q.window]);
-      sh.wk[w][j] = __bfloat162float(cs_k[
+      conv.wk[w][lane] = first ? __bfloat162float(x_k[
+          (bos + first - CONV_WIN + w) * strides.x_k + head_off + j]) : __bfloat162float(cs_k[
           slot * strides.cs_k.slot + (head_off + j) * strides.cs_k.channel +
           w * strides.cs_k.window]);
-      sh.wv[w][j] = __bfloat162float(cs_v[
+      conv.wv[w][lane] = first ? __bfloat162float(x_v[
+          (bos + first - CONV_WIN + w) * strides.x_v + head_off + j]) : __bfloat162float(cs_v[
           slot * strides.cs_v.slot + (head_off + j) * strides.cs_v.channel +
           w * strides.cs_v.window]);
     }
+  };
+  auto prepare_channel = [&](auto& conv, int lane, int j, int t, int tok, auto& token) {
+    const float xq = __bfloat162float(x_q[tok * strides.x_q + head_off + j]);
+    const float xk = __bfloat162float(x_k[tok * strides.x_k + head_off + j]);
+    const float xv = __bfloat162float(x_v[tok * strides.x_v + head_off + j]);
+
+    float cq, ck, cv;
+    if constexpr (BUFFERED) {
+      // Match the tc01 generic: round the oldest tap's product, fuse the current
+      // tap, then accumulate the two middle taps. Fast-math may interchange the
+      // first multiply and FMA when the four coefficients move into registers.
+      cq = __fmaf_rn(xq, conv.cw_q[3][lane], __fmul_rn(conv.wq[0][lane], conv.cw_q[0][lane]));
+      ck = __fmaf_rn(xk, conv.cw_k[3][lane], __fmul_rn(conv.wk[0][lane], conv.cw_k[0][lane]));
+      cv = __fmaf_rn(xv, conv.cw_v[3][lane], __fmul_rn(conv.wv[0][lane], conv.cw_v[0][lane]));
+#pragma unroll
+      for (int w = 1; w < CONV_WIN; ++w) {
+        cq = __fmaf_rn(conv.wq[w][lane], conv.cw_q[w][lane], cq);
+        ck = __fmaf_rn(conv.wk[w][lane], conv.cw_k[w][lane], ck);
+        cv = __fmaf_rn(conv.wv[w][lane], conv.cw_v[w][lane], cv);
+      }
+    } else {
+      cq = xq * conv.cw_q[CONV_W - 1][lane];
+      ck = xk * conv.cw_k[CONV_W - 1][lane];
+      cv = xv * conv.cw_v[CONV_W - 1][lane];
+#pragma unroll
+      for (int w = 0; w < CONV_WIN; ++w) {
+        cq += conv.wq[w][lane] * conv.cw_q[w][lane];
+        ck += conv.wk[w][lane] * conv.cw_k[w][lane];
+        cv += conv.wv[w][lane] * conv.cw_v[w][lane];
+      }
+    }
+    cq = ppu_silu(cq);
+    ck = ppu_silu(ck);
+    cv = ppu_silu(cv);
+
+    const float gk = lower_bound *
+                     ppu_sigmoid(gate_product(exp_A, (__bfloat162float(g_in[
+                                            tok * strides.g + head_off + j]) +
+                                            dt_bias[head_off + j])));
+    if (ring_writer) {
+      auto offset = [&](const auto& layout) {
+        const long inner = (static_cast<long>(i_hv) * L + t) * DIM + j;
+        if constexpr (NATIVE) return static_cast<long>(ring_row) * H * L * DIM + inner;
+        if constexpr (BUFFERED) return static_cast<long>(ring_row) * layout.row + inner;
+        return static_cast<long>(ring_offset(layout, 0, ring_row, i_hv, t, j));
+      };
+      ring_rawk[offset(replay.rawk)] = __float2bfloat16(ck);
+      ring_rawv[offset(replay.rawv)] = __float2bfloat16(cv);
+      ring_g[offset(replay.gate)] = gk;
+    }
+
+    token.q[j] = cq;
+    token.k[j] = ck;
+    token.v[j] = cv;
+    token.decay[j] = __expf(gk);
+
+    // advance, then snapshot: the window AFTER consuming x_t is what the conv
+    // rollback restores
+    conv.wq[0][lane] = conv.wq[1][lane]; conv.wq[1][lane] = conv.wq[2][lane]; conv.wq[2][lane] = xq;
+    conv.wk[0][lane] = conv.wk[1][lane]; conv.wk[1][lane] = conv.wk[2][lane]; conv.wk[2][lane] = xk;
+    conv.wv[0][lane] = conv.wv[1][lane]; conv.wv[1][lane] = conv.wv[2][lane]; conv.wv[2][lane] = xv;
+    if (ring_writer) {
+      const int64_t iq = srow * strides.ic_q.row + t * strides.ic_q.step +
+                         (head_off + j) * strides.ic_q.channel;
+      const int64_t ik = srow * strides.ic_k.row + t * strides.ic_k.step +
+                         (head_off + j) * strides.ic_k.channel;
+      const int64_t iv = srow * strides.ic_v.row + t * strides.ic_v.step +
+                         (head_off + j) * strides.ic_v.channel;
+#pragma unroll
+      for (int w = 0; w < CONV_WIN; ++w) {
+        ic_q[iq + w * strides.ic_q.window] = __float2bfloat16(conv.wq[w][lane]);
+        ic_k[ik + w * strides.ic_k.window] = __float2bfloat16(conv.wk[w][lane]);
+        ic_v[iv + w * strides.ic_v.window] = __float2bfloat16(conv.wv[w][lane]);
+      }
+    }
+  };
+  auto prepare_beta = [&](float& beta, int t, int tok) {
+    beta = ppu_sigmoid(__bfloat162float(beta_in[tok * strides.beta + i_hv]));
+    if (ring_writer) {
+      const long index = NATIVE ? (static_cast<long>(ring_row) * H + i_hv) * L + t :
+          (BUFFERED ? static_cast<long>(ring_row) * replay.beta.row + i_hv * L + t :
+                      ring_offset(replay.beta, 0, ring_row, i_hv, t));
+      ring_beta[index] = beta;
+    }
+  };
+
+  if constexpr (BUFFERED) {
+    // Each half CTA prepares eight consecutive tokens. The later half reconstructs
+    // its initial causal window from three tokens in this request.
+    const int channel = tid % DIM;
+    const int first = (tid / DIM) * 8;
+    VerifyConv<1> conv;
+    init_conv(conv, 0, channel, first);
+#pragma unroll 1
+    for (int t = first; t < first + 8; ++t) {
+      prepare_channel(conv, 0, channel, t, bos + t, prepared[t]);
+      if (channel == 0) prepare_beta(prepared[t].beta, t, bos + t);
+    }
+  } else {
+    for (int j = tid; j < DIM; j += THREADS) init_conv(sh.conv, j, j, 0);
   }
 
   float4 st[PASSES_PB][F4_PER_THREAD];
@@ -353,75 +467,50 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
       st[p][i] = state_load4(row + 4 * (k_grp + KGRPS * i));
   }
 
-  const float exp_A = __expf(A_log[i_hv]);
   __syncthreads();
+  if constexpr (BUFFERED && VS == 1) {
+    // A warp owns a complete token. Use the original four FMA terms per lane
+    // and the same butterfly before multiplying each component in place.
+    const int lane = tid & 31;
+    for (int t = tid >> 5; t < 16; t += THREADS / 32) {
+      float lq = 0.f, lk = 0.f;
+#pragma unroll
+      for (int m = 0; m < DIM / 32; ++m) {
+        const float q = prepared[t].q[lane + m * 32];
+        const float k = prepared[t].k[lane + m * 32];
+        lq = __fmaf_rn(q, q, lq);
+        lk = __fmaf_rn(k, k, lk);
+      }
+      lq = bfly_add(lq, 32);
+      lk = bfly_add(lk, 32);
+      float nq = 0.f, nk = 0.f;
+      if (lane == 0) {
+        nq = rsqrtf(lq + L2_EPS) * scale;
+        nk = rsqrtf(lk + L2_EPS);
+      }
+      nq = __shfl_sync(0xffffffffu, nq, 0, 32);
+      nk = __shfl_sync(0xffffffffu, nk, 0, 32);
+#pragma unroll
+      for (int m = 0; m < DIM / 32; ++m) {
+        prepared[t].q[lane + m * 32] *= nq;
+        prepared[t].k[lane + m * 32] *= nk;
+      }
+    }
+    __syncthreads();
+  }
 
   for (int t = 0; t < (NATIVE ? n_tok : T_LOOP); ++t) {
-    // the DSL clamps the token index so a short request re-reads its last token
-    const int tok = bos + (t < n_tok ? t : n_tok - 1);
-    const long ro_base = ((long)ring_row * H + i_hv) * (long)L * DIM + (long)t * DIM;
-
-    for (int j = tid; j < DIM; j += THREADS) {
-      const float xq = __bfloat162float(x_q[tok * strides.x_q + head_off + j]);
-      const float xk = __bfloat162float(x_k[tok * strides.x_k + head_off + j]);
-      const float xv = __bfloat162float(x_v[tok * strides.x_v + head_off + j]);
-
-      float cq = xq * sh.cw_q[CONV_W - 1][j];
-      float ck = xk * sh.cw_k[CONV_W - 1][j];
-      float cv = xv * sh.cw_v[CONV_W - 1][j];
-#pragma unroll
-      for (int w = 0; w < CONV_WIN; ++w) {
-        cq += sh.wq[w][j] * sh.cw_q[w][j];
-        ck += sh.wk[w][j] * sh.cw_k[w][j];
-        cv += sh.wv[w][j] * sh.cw_v[w][j];
-      }
-      cq = ppu_silu(cq);
-      ck = ppu_silu(ck);
-      cv = ppu_silu(cv);
-
-      const float gk = lower_bound *
-                       ppu_sigmoid(gate_product(exp_A, (__bfloat162float(g_in[
-                                              tok * strides.g + head_off + j]) +
-                                              dt_bias[head_off + j])));
-      if (ring_writer) {
-        ring_rawk[NATIVE ? ro_base + j : ring_offset(replay.rawk, 0, ring_row, i_hv, t, j)] = __float2bfloat16(ck);
-        ring_rawv[NATIVE ? ro_base + j : ring_offset(replay.rawv, 0, ring_row, i_hv, t, j)] = __float2bfloat16(cv);
-        ring_g[NATIVE ? ro_base + j : ring_offset(replay.gate, 0, ring_row, i_hv, t, j)] = gk;
-      }
-
-      sh.q[j] = cq;
-      sh.k[j] = ck;
-      sh.v[j] = cv;
-      sh.decay[j] = __expf(gk);
-
-      // advance, then snapshot: the window AFTER consuming x_t is what the conv
-      // rollback restores
-      sh.wq[0][j] = sh.wq[1][j]; sh.wq[1][j] = sh.wq[2][j]; sh.wq[2][j] = xq;
-      sh.wk[0][j] = sh.wk[1][j]; sh.wk[1][j] = sh.wk[2][j]; sh.wk[2][j] = xk;
-      sh.wv[0][j] = sh.wv[1][j]; sh.wv[1][j] = sh.wv[2][j]; sh.wv[2][j] = xv;
-      if (ring_writer) {
-        const int64_t iq = srow * strides.ic_q.row + t * strides.ic_q.step +
-                           (head_off + j) * strides.ic_q.channel;
-        const int64_t ik = srow * strides.ic_k.row + t * strides.ic_k.step +
-                           (head_off + j) * strides.ic_k.channel;
-        const int64_t iv = srow * strides.ic_v.row + t * strides.ic_v.step +
-                           (head_off + j) * strides.ic_v.channel;
-#pragma unroll
-        for (int w = 0; w < CONV_WIN; ++w) {
-          ic_q[iq + w * strides.ic_q.window] = __float2bfloat16(sh.wq[w][j]);
-          ic_k[ik + w * strides.ic_k.window] = __float2bfloat16(sh.wk[w][j]);
-          ic_v[iv + w * strides.ic_v.window] = __float2bfloat16(sh.wv[w][j]);
-        }
-      }
+    if constexpr (!BUFFERED) {
+      const int tok = bos + (t < n_tok ? t : n_tok - 1);
+      for (int j = tid; j < DIM; j += THREADS)
+        prepare_channel(sh.conv, j, j, t, tok, sh);
+      if (tid == 0) prepare_beta(sh.beta, t, tok);
+      __syncthreads();
     }
-    if (tid == 0) {
-      sh.beta = ppu_sigmoid(__bfloat162float(beta_in[tok * strides.beta + i_hv]));
-      if (ring_writer)
-        ring_beta[NATIVE ? ((long)ring_row * H + i_hv) * L + t :
-                  ring_offset(replay.beta, 0, ring_row, i_hv, t)] = sh.beta;
-    }
-    __syncthreads();  // phase 1 done writing sh.q/k/v/decay
-
+    const float* query = BUFFERED ? prepared[t].q : sh.q;
+    const float* key = BUFFERED ? prepared[t].k : sh.k;
+    const float* decay = BUFFERED ? prepared[t].decay : sh.decay;
+    const float* value = BUFFERED ? prepared[t].v : sh.v;
     // L2 norm.  On the low-batch VS>=2 path, every warp redundantly computes
     // the same 128-channel reduction.  The extra TSM reads/FALU work are cheap
     // at this under-filled grid and avoid the dominant cross-warp publication
@@ -434,8 +523,8 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
       float lq = 0.f, lk = 0.f;
 #pragma unroll
       for (int m = 0; m < DIM / 32; ++m) {
-        const float qq = sh.q[lane + m * 32];
-        const float kk = sh.k[lane + m * 32];
+        const float qq = query[lane + m * 32];
+        const float kk = key[lane + m * 32];
         lq += qq * qq;
         lk += kk * kk;
       }
@@ -449,13 +538,13 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
       }
       nq = __shfl_sync(0xffffffffu, nq, 0, 32);
       nk = __shfl_sync(0xffffffffu, nk, 0, 32);
-    } else {
+    } else if constexpr (!BUFFERED) {
       if (wid == 0) {
         float lq = 0.f, lk = 0.f;
 #pragma unroll
         for (int m = 0; m < DIM / 32; ++m) {
-          const float qq = sh.q[lane + m * 32];
-          const float kk = sh.k[lane + m * 32];
+          const float qq = query[lane + m * 32];
+          const float kk = key[lane + m * 32];
           lq += qq * qq;
           lk += kk * kk;
         }
@@ -475,7 +564,7 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
     // one __syncthreads per token. VS<2 (high batch, occupancy-bound): keep the
     // original in-place normalize pass -- measured faster there, since the extra
     // live scalars cost occupancy where syncs are already hidden by many warps.
-    if constexpr (VS < 2) {
+    if constexpr (VS < 2 && !BUFFERED) {
       for (int j = tid; j < DIM; j += THREADS) {
         sh.q[j] *= nq;
         sh.k[j] *= nk;
@@ -485,10 +574,10 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
     const float kfold = (VS >= 2) ? nk : 1.0f;   // compile-time select
     const float qfold = (VS >= 2) ? nq : 1.0f;
 
-    const float4* sq4 = reinterpret_cast<const float4*>(sh.q);
-    const float4* sk4 = reinterpret_cast<const float4*>(sh.k);
-    const float4* sd4 = reinterpret_cast<const float4*>(sh.decay);
-    const float beta = sh.beta;
+    const float4* sq4 = reinterpret_cast<const float4*>(query);
+    const float4* sk4 = reinterpret_cast<const float4*>(key);
+    const float4* sd4 = reinterpret_cast<const float4*>(decay);
+    const float beta = BUFFERED ? prepared[t].beta : sh.beta;
 
 #pragma unroll
     for (int p = 0; p < PASSES_PB; ++p) {
@@ -514,7 +603,7 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
         }
       }
       shk = bfly_add(shk, KGRPS) * kfold;   // kfold = nk (VS>=2) or 1 (folded)
-      const float vn = (sh.v[v] - shk) * beta;
+      const float vn = (value[v] - shk) * beta;
       const float vnk = vn * kfold;         // rank-1: st += vn * (kfold*k)
 
       float shq = 0.f;
@@ -571,13 +660,13 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
         }
       }
       if (k_grp == 0 && t < n_tok) {
-        if constexpr (MODE == Out::kStage)
+        if constexpr (MODE == Out::kStage || MODE == Out::kStageWindow16)
           onorm.staging[(long)(bos + t) * H * DIM + head_off + v] = shq;
         else
           out[(long)(bos + t) * H * DIM + head_off + v] = __float2bfloat16(shq);
       }
     }
-    __syncthreads();
+    if constexpr (!BUFFERED) __syncthreads();
     if constexpr (PROTECT) {
       if (native.precision_flags && tid < 4) {
         float sr = 0.f, sb = 0.f, qr = 0.f, qb = 0.f;
@@ -682,7 +771,7 @@ struct VerifySteps {
 
 template <int STEPS, int VS, bool EAGER, Out MODE, bool NATIVE = false,
           typename StateT = float, typename... Args>
-__global__ __launch_bounds__(128) void verify_steps_kernel(
+__global__ __launch_bounds__((MODE == Out::kNormWide256 || MODE == Out::kNormWide256Prefetch4) ? 256 : 128) void verify_steps_kernel(
     const BF16* __restrict__ x_q, const BF16* __restrict__ x_k,
     const BF16* __restrict__ x_v, const BF16* __restrict__ g_in,
     const BF16* __restrict__ beta_in, const float* __restrict__ w_q,
@@ -697,10 +786,40 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
     float scale, float lower_bound, VerifyStrides strides,
     const StateT* __restrict__ h0, Args... args) {
   static_assert(!NATIVE || MODE == Out::kPlain, "native replay emits plain output");
-  static_assert(sizeof...(Args) == (NATIVE || MODE != Out::kPlain ? 1 : 0),
+  constexpr bool tc02_s4 = MODE == Out::kPlainTc02S4 || MODE == Out::kNormTc02S4;
+  constexpr bool tc02_s2 = MODE == Out::kNormTc02S2;
+  constexpr bool tc02_s8 = MODE == Out::kNormTc02S8Eager;
+  constexpr bool tc02_packed = tc02_s2 || tc02_s8;
+  constexpr bool tc02_fast = tc02_s4 || tc02_s2 || tc02_s8;
+  constexpr bool tc02_fast_norm = MODE == Out::kNormTc02S4 || tc02_s2 || tc02_s8;
+  if constexpr (MODE == Out::kPlainPacked6 || tc02_packed) {
+    const long channels = static_cast<long>(H) * DIM;
+    const long qkv = 3 * channels;
+    const long window = 3 * qkv;
+    strides.x_q = strides.x_k = strides.x_v = qkv;
+    strides.g = channels;
+    strides.beta = H;
+    strides.cs_q = strides.cs_k = strides.cs_v = {window, 1, qkv};
+    strides.ic_q = strides.ic_k = strides.ic_v = {STEPS * window, window, 1, qkv};
+    strides.replay.state.slot = channels * DIM;
+    strides.replay.rawk.row = strides.replay.rawv.row = strides.replay.gate.row = 16 * channels;
+    strides.replay.beta.row = 16L * H;
+    L = 16;
+  }
+  constexpr bool plain = MODE == Out::kPlain || MODE == Out::kPlainSinglePass4 || MODE == Out::kPlainPacked6 || MODE == Out::kPlainTile6 || MODE == Out::kPlainTc02S4;
+  static_assert(!tc02_s4 ||
+                (STEPS == 4 && VS == 1 && !EAGER && !NATIVE && sizeof(StateT) == sizeof(float)),
+                "tc02 four-step lazy float projection");
+  static_assert(!tc02_s2 ||
+                (STEPS == 2 && VS == 1 && !EAGER && !NATIVE && sizeof(StateT) == sizeof(float)),
+                "tc02 two-step lazy float norm projection");
+  static_assert(!tc02_s8 ||
+                (STEPS == 8 && VS == 1 && EAGER && !NATIVE && sizeof(StateT) == sizeof(float)),
+                "tc02 eight-step eager float norm projection");
+  static_assert(sizeof...(Args) == (NATIVE || !plain ? 1 : 0),
                 "verify takes only the argument for its active layout or epilogue");
   const auto native = verify_arg<NativeVerify, NATIVE>(args...);
-  [[maybe_unused]] const auto onorm = verify_arg<OnormArgs, MODE != Out::kPlain>(args...);
+  [[maybe_unused]] const auto onorm = verify_arg<OnormArgs, !plain>(args...);
   constexpr bool PROTECT = NATIVE && pla::kda_mtp::kNativeNumericalProtection;
   using Layout = VerifySteps<STEPS>;
   static_assert(!PROTECT || Layout::SUMS >= 4 * STEPS + 1,
@@ -709,7 +828,11 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
   constexpr int ROWS = DIM / VS;  // value rows projected by this CTA
   constexpr int GROUPS = 8;       // threads per state row
   constexpr int VECTORS = DIM / 4 / GROUPS;
-  constexpr int PASS_ROWS = 128 / GROUPS;
+  constexpr bool WIDE = MODE == Out::kNormWide256 || MODE == Out::kNormWide256Prefetch4;
+  static_assert(!WIDE || (STEPS == 2 && VS == 1 && !EAGER && !NATIVE &&
+                          sizeof(StateT) == sizeof(float)), "two-step fused FP32 projection");
+  constexpr int PROJECTION_THREADS = WIDE ? 256 : 128;
+  constexpr int PASS_ROWS = PROJECTION_THREADS / GROUPS;
   constexpr int PASSES = ROWS / PASS_ROWS;
   // The split grids are latency-bound and keep the first two passes of state
   // rows in flight across the channel phases (all rows for VS>=4; holding all
@@ -718,11 +841,22 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
   // for a 72-register build), so by default it keeps no state in flight and
   // lets other CTAs hide the per-pass loads; EAGER keeps two passes anyway.
   constexpr int EARLY = VS == 1 && !EAGER ? 0 : PASSES < 2 ? PASSES : 2;
-  constexpr int PREFETCH = PASSES < 2 ? PASSES : 2;
+  // The isolated small-grid norm mode leaves every original instantiation intact.
+  constexpr bool single_pass = MODE == Out::kNormSinglePass4 || MODE == Out::kPlainSinglePass4 || tc02_s4;
+  static_assert(MODE != Out::kPlainPacked6 || (STEPS == 6 && VS == 1 && !EAGER && !NATIVE));
+  constexpr int PREFETCH = (single_pass || MODE == Out::kPlainPacked6) ? 1 :
+      MODE == Out::kNormPrefetch4 || MODE == Out::kNormWide256Prefetch4 ? 4 :
+      PASSES < 2 ? PASSES : 2;
+  static_assert(!(MODE == Out::kNormSinglePass4 || MODE == Out::kPlainSinglePass4) ||
+                (STEPS == 4 && VS == 1 && !EAGER && !NATIVE && sizeof(StateT) == sizeof(float)),
+                "four-step lazy fused float projection");
+  static_assert(MODE != Out::kNormPrefetch4 ||
+                (STEPS == 2 && VS == 1 && !EAGER && !NATIVE &&
+                 sizeof(StateT) == sizeof(float)), "two-step lazy float norm only");
   static_assert(VS == 1 || VS == 2 || VS == 4 || VS == 8, "value split");
   static_assert(VS == 1 || !EAGER, "split CTAs always load early");
   static_assert(PASSES >= 1 && PASSES % PREFETCH == 0, "state passes");
-  static_assert(MODE != Out::kNorm || VS == 1,
+  static_assert((MODE != Out::kNorm && MODE != Out::kNormPrefetch4) || VS == 1,
                 "the in-CTA norm needs every value row of the head");
   const int n = blockIdx.y, h = blockIdx.x;
   const int row0 = VS == 1 ? 0 : static_cast<int>(blockIdx.z) * ROWS;
@@ -732,6 +866,7 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
     static_assert(VS == 1, "native conditioning owns all four value tiles");
     static_assert(Layout::SUMS >= 4 * STEPS, "native conditioning scratch capacity");
   }
+  const bool channel_worker = !WIDE || tid < DIM;
   const int channel = tid;
   const long ch = h * DIM + channel;
   float4 wq, wk, wv;
@@ -744,7 +879,8 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
     bias = dt_bias[ch];
   };
   // Weight addresses are request-independent; load before bounds checks to hide index latency.
-  if constexpr (!NATIVE) load_weights();
+  // Native, tc02_s4, and tc02_s2 defer weights until after index validation to reduce vregs.
+  if constexpr (!NATIVE && !tc02_s4 && !tc02_s2) { if (channel_worker) load_weights(); }
   int slot, bos, n_tok, srow;
   if constexpr (NATIVE) {
     auto read_index = [](IndexArg arg, int i) -> int64_t {
@@ -766,6 +902,16 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
     n_tok = static_cast<int>(end - begin);
     slot = source <= native.null_block_id ? -1 : static_cast<int>(source);
     srow = n;
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+  } else if constexpr (tc02_packed) {
+    // Issue request index loads together before validation so cold misses overlap.
+    slot = pla::kda_mtp::checked_index(slot_idx, n);
+    bos = pla::kda_mtp::checked_index(cu, n);
+    const int end = pla::kda_mtp::checked_index(cu, n + 1);
+    srow = pla::kda_mtp::checked_index(scratch_idx, n);
+    n_tok = end - bos;
+    if (bos < 0 || end < bos || end > strides.replay.tokens) return;
+#endif
   } else {
     slot = pla::kda_mtp::checked_index(slot_idx, n);
     bos = pla::kda_mtp::checked_index(cu, n);
@@ -781,14 +927,14 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
         (slot >= 0 && (ring_row < 0 || ring_row >= replay.ring_rows ||
          srow < 0 || srow >= replay.scratch_rows))) return;
   }
-  // Native preserves the original post-validation weight load.
-  if constexpr (NATIVE) load_weights();
+  // Native, tc02_s4, and tc02_s2 defer weights until after index validation.
+  if constexpr (NATIVE || tc02_s4 || tc02_s2) load_weights();
   if (slot < 0) {
     if constexpr (PROTECT) {
       if (native.precision_flags && tid < 4)
         native.precision_flags[((long)n * H + h) * 4 + tid] = 0;
     }
-    for (int i = tid; i < (NATIVE ? n_tok : STEPS) * ROWS; i += 128) {
+    for (int i = tid; i < (NATIVE ? n_tok : STEPS) * ROWS; i += PROJECTION_THREADS) {
       if constexpr (MODE == Out::kStage)
         onorm.staging[(long)(bos + i / ROWS) * H * DIM + h * DIM + row0 + i % ROWS] =
             0.f;
@@ -811,11 +957,15 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
   __shared__ float partial[WARPS][Layout::SUMS];
   __shared__ float total[Layout::TOTAL];
   __shared__ __align__(16) float result[2 * STEPS][DIM];
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+  alignas(tc02_fast_norm ? 16 : 4) __shared__ float stage[STEPS][ROWS];
+#else
   __shared__ float stage[STEPS][ROWS];
+#endif
   __shared__ float query_terms[PROTECT ? STEPS : 1][PROTECT ? DIM : 1];
   __shared__ float state_max[PROTECT ? ROWS : 1];
   float q[STEPS], k[STEPS], d[STEPS], v[STEPS];
-  {
+  if (channel_worker) {
     float cq[3], ck[3], cv[3];
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
@@ -861,9 +1011,16 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
         const long ri = ((long)n * H + h) * L * DIM + step * DIM + channel;
         // Stepwise dispatch validates dense inner strides and preserves independent row pitches.
         const long inner = (long)h * L * DIM + step * DIM + channel;
-        rawk[NATIVE ? ri : (long)ring_row * replay.rawk.row + inner] = __float2bfloat16(k[step]);
-        rawv[NATIVE ? ri : (long)ring_row * replay.rawv.row + inner] = __float2bfloat16(v[step]);
-        ring_g[NATIVE ? ri : (long)ring_row * replay.gate.row + inner] = g;
+        if constexpr (tc02_fast) {
+          const long rbase = (long)ring_row * replay.rawk.row + inner;
+          rawk[rbase] = __float2bfloat16(k[step]);
+          rawv[rbase] = __float2bfloat16(v[step]);
+          ring_g[rbase] = g;
+        } else {
+          rawk[NATIVE ? ri : (long)ring_row * replay.rawk.row + inner] = __float2bfloat16(k[step]);
+          rawv[NATIVE ? ri : (long)ring_row * replay.rawv.row + inner] = __float2bfloat16(v[step]);
+          ring_g[NATIVE ? ri : (long)ring_row * replay.gate.row + inner] = g;
+        }
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
           ic_q[srow * strides.ic_q.row + step * strides.ic_q.step +
@@ -882,7 +1039,7 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
       }
     }
   }
-  {
+  if (channel_worker) {
     float terms[Layout::SUMS];
 #pragma unroll
     for (int t = 0; t < STEPS; ++t) {
@@ -904,7 +1061,63 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
                                  [&](int i, float s) { partial[warp][i] = s; });
   }
   __syncthreads();
-  if (tid < Layout::SUMS) {
+  if constexpr (MODE == Out::kPlainTile6) {
+    // Each warp owns the same twelve norms. Its full set of lanes exchanges
+    // them before publishing its subset of the two triangular corrections.
+    if (warp < (Layout::SUMS + 31) / 32) {
+    auto reduced = [&](int i) {
+      float s = partial[0][i];
+#pragma unroll
+      for (int w = 1; w < WARPS; ++w) s += partial[w][i];
+      return s;
+    };
+      float norm = 0.f;
+      if (lane < 2 * STEPS) {
+        norm = rsqrtf(reduced(lane) + L2_EPS);
+        if (lane < STEPS) norm *= scale;
+      }
+      const bool is_q = tid >= Layout::KQ_OFF;
+      const int i = tid - (is_q ? Layout::KQ_OFF : Layout::KK_OFF);
+      const int row = (i >= 1) + (i >= 3) + (i >= 6) + (i >= 10) + (i >= 15);
+      const int p = i < 0 ? 0 : i - row * (row + 1) / 2;
+      const int t = row + !is_q;
+      const float kp = __shfl_sync(0xffffffffu, norm, STEPS + p, 32);
+      const float qt = __shfl_sync(0xffffffffu, norm, is_q ? t : STEPS + t, 32);
+      if (tid < Layout::SUMS)
+        total[tid] = tid < 2 * STEPS ? norm : reduced(tid) * kp * qt;
+    }
+  } else if constexpr (tc02_fast) {
+    if (warp < (Layout::SUMS + 31) / 32) {
+      auto reduced = [&](int i) {
+        float s = partial[0][i];
+#pragma unroll
+        for (int w = 1; w < WARPS; ++w) s += partial[w][i];
+        return s;
+      };
+      float norm = 0.f;
+      if (lane < 2 * STEPS) {
+        norm = rsqrtf(reduced(lane) + L2_EPS);
+        if (lane < STEPS) norm *= scale;
+      }
+      const bool is_q = tid >= Layout::KQ_OFF;
+      const int i = tid - (is_q ? Layout::KQ_OFF : Layout::KK_OFF);
+      int row = 0;
+      if constexpr (STEPS == 2) {
+        row = (i >= 1);
+      } else if constexpr (STEPS == 4) {
+        row = (i >= 1) + (i >= 3) + (i >= 6);
+      } else if constexpr (STEPS == 8) {
+        row = (i >= 1) + (i >= 3) + (i >= 6) + (i >= 10) +
+              (i >= 15) + (i >= 21) + (i >= 28);
+      }
+      const int p = i < 0 ? 0 : i - row * (row + 1) / 2;
+      const int t = row + !is_q;
+      const float kp = __shfl_sync(0xffffffffu, norm, STEPS + p, 32);
+      const float qt = __shfl_sync(0xffffffffu, norm, is_q ? t : STEPS + t, 32);
+      if (tid < Layout::SUMS)
+        total[tid] = tid < 2 * STEPS ? norm : reduced(tid) * kp * qt;
+    }
+  } else if (tid < Layout::SUMS) {
     auto reduced = [&](int i) {
       float s = partial[0][i];
 #pragma unroll
@@ -933,7 +1146,7 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
     total[tid] = val;
   }
   __syncthreads();
-  {
+  if (channel_worker) {
     float update_k[STEPS], update_v[STEPS];
     float cum = 1.f;  // D(step, -1)
 #pragma unroll
@@ -978,6 +1191,48 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
     }
   }
   __syncthreads();
+  if constexpr (MODE == Out::kPlainTile6) {
+    static_assert(STEPS == 6 && VS == 1 && !NATIVE && sizeof(StateT) == sizeof(float));
+    constexpr int ROW_TILE = 4;
+    static_assert(PASSES % ROW_TILE == 0);
+#pragma unroll
+    for (int base = 0; base < PASSES; base += ROW_TILE) {
+      float dot[ROW_TILE][STEPS] = {};
+      float4 slice[2][ROW_TILE];
+      auto load_slice = [&](int bank, int i) {
+#pragma unroll
+        for (int r = 0; r < ROW_TILE; ++r) {
+          const int pass = base + r;
+          slice[bank][r] = pass < EARLY ? early[pass < EARLY ? pass : 0][i] :
+              state_load4(state + (rlocal + pass * PASS_ROWS) * DIM + 4 * (kg + GROUPS * i));
+        }
+      };
+      load_slice(0, 0);
+#pragma unroll
+      for (int i = 0; i < VECTORS; ++i) {
+        if (i + 1 < VECTORS) load_slice((i + 1) & 1, i + 1);
+        const int f4 = kg + GROUPS * i;
+#pragma unroll
+        for (int t = 0; t < STEPS; ++t) {
+          const float4 a = reinterpret_cast<const float4*>(result[t])[f4];
+#pragma unroll
+          for (int r = 0; r < ROW_TILE; ++r) {
+            const float4 h4 = slice[i & 1][r];
+            dot[r][t] = fmaf(h4.w, a.w, fmaf(h4.z, a.z,
+                fmaf(h4.y, a.y, fmaf(h4.x, a.x, dot[r][t]))));
+          }
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < ROW_TILE; ++r) {
+        const int row = rlocal + (base + r) * PASS_ROWS;
+        group_sums<STEPS, GROUPS>(dot[r], lane, [&](int t, float sum) {
+          out[(long)(bos + t) * H * DIM + h * DIM + row] =
+              __float2bfloat16(sum + result[STEPS + t][row]);
+        });
+      }
+    }
+  } else {
 #pragma unroll
   for (int pass = 0; pass < PASSES; pass += PREFETCH) {
     float4 loaded[PREFETCH][VECTORS];
@@ -1038,26 +1293,37 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
       });
     }
   }
-  if constexpr (MODE == Out::kNorm) {
+  }
+  if constexpr (MODE == Out::kPlainTile6) return;
+  if constexpr (MODE == Out::kNorm || MODE == Out::kNormPrefetch4 || WIDE || MODE == Out::kNormSinglePass4 || tc02_fast_norm) {
     // Thread tid owns value row tid of every step; issue its gate and weight
     // loads before the barrier so they overlap it.
-    float gate[STEPS];
+    float gate[STEPS], weight;
+    if (channel_worker) {
+    const long gate_stride = tc02_packed ? static_cast<long>(H) * DIM : onorm.gate_stride;
 #pragma unroll
     for (int step = 0; step < STEPS; ++step) {
       const int tok = bos + (step < n_tok ? step : n_tok - 1);
       gate[step] = __bfloat162float(static_cast<const BF16*>(onorm.gate)[
-          tok * onorm.gate_stride + ch]);
+          tok * gate_stride + ch]);
     }
-    const float weight = onorm.weight[channel];
+    weight = onorm.weight[channel];
+    }
     __syncthreads();
+    if (!channel_worker) return;
 #pragma unroll
     for (int step = 0; step < STEPS; ++step) {
       // Every warp reduces the whole row itself rather than publishing one sum.
       float sum = 0.f;
+      if constexpr (tc02_fast_norm) {
+        const float4 o = reinterpret_cast<const float4*>(stage[step])[lane];
+        sum = o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w;
+      } else {
 #pragma unroll
-      for (int m = 0; m < DIM / 32; ++m) {
-        const float o = stage[step][lane + m * 32];
-        sum += o * o;
+        for (int m = 0; m < DIM / 32; ++m) {
+          const float o = stage[step][lane + m * 32];
+          sum += o * o;
+        }
       }
       const float rms = rsqrtf(bfly_add(sum, 32) * (1.0f / DIM) + onorm.eps);
       if (step < n_tok)
@@ -1110,6 +1376,12 @@ __global__ __launch_bounds__(128) void verify_steps_kernel(
       }
       return;
     }
+  }
+  if constexpr (MODE == Out::kPlainTc02S4) {
+#pragma unroll
+    for (int step = 0; step < STEPS; ++step)
+      out[(long)(bos + step) * H * DIM + ch] = __float2bfloat16(stage[step][channel]);
+    return;
   }
   for (int i = tid; i < STEPS * ROWS; i += 128) {
     const int step = i / ROWS, r = i % ROWS;
@@ -1340,7 +1612,7 @@ void launch_verify_vsplit(
     int H, int N, int t_loop, int ring_len,
     float scale, float lower_bound, VerifyStrides strides,
     const OnormArgs& onorm, hggcStream_t stream) {
-  const int smem = static_cast<int>(sizeof(Smem));
+  const int smem = MODE == Out::kStageWindow16 ? 16 * sizeof(PreparedToken) : sizeof(Smem);
   dim3 grid(H, N, VS);
 #define PLA_VERIFY_GENERIC_ARGS                                                \
       static_cast<const BF16*>(x_q), static_cast<const BF16*>(x_k),            \
@@ -1372,10 +1644,12 @@ void launch_verify_vsplit(
 
 // The plain output keeps its original instantiation; a normed output is staged
 // in fp32 for onorm_kernel.
-template <typename StateT, int VS, typename... Args>
+template <typename StateT, int VS, bool WINDOW16 = false, typename... Args>
 void launch_verify_generic(const OnormArgs& onorm, hggcStream_t stream,
                            Args... args) {
-  if (onorm.gate == nullptr)
+  if constexpr (WINDOW16)
+    launch_verify_vsplit<StateT, VS, Out::kStageWindow16>(args..., onorm, stream);
+  else if (onorm.gate == nullptr)
     launch_verify_vsplit<StateT, VS, Out::kPlain>(args..., onorm, stream);
   else
     launch_verify_vsplit<StateT, VS, Out::kStage>(args..., onorm, stream);
@@ -1413,6 +1687,117 @@ bool verify_steps_eager_at(int64_t ctas, int device) {
   }
   return verify_steps_eager(ctas, caps.first, caps.second);
 }
+
+// Cache the CC 8.x minor version for shape-based dispatch; retry failed queries.
+int verify_cc8_minor_at(int device) {
+  static thread_local int cached_device = -1;
+  static thread_local int cc_minor = -1;
+  if (cached_device != device) {
+    int major = 0, minor = 0;
+    if (hggcDeviceGetAttribute(&major, hggcDevAttrComputeCapabilityMajor, device) !=
+            hggcSuccess ||
+        hggcDeviceGetAttribute(&minor, hggcDevAttrComputeCapabilityMinor, device) !=
+            hggcSuccess)
+      return -1;
+    cc_minor = major == 8 ? minor : -1;
+    cached_device = device;
+  }
+  return cc_minor;
+}
+
+bool verify_tc01_at(int device) {
+  return verify_cc8_minor_at(device) == 0;
+}
+
+bool verify_norm_prefetch4_at(int H, int N, int device) {
+  const int64_t ctas = static_cast<int64_t>(H) * N;
+  return ctas > 8 && ctas <= 36 && verify_tc01_at(device);
+}
+
+
+bool verify_norm_wide256_at(int H, int N, int device) {
+  const int64_t ctas = static_cast<int64_t>(H) * N;
+  return ctas > 36 && ctas <= 48 && verify_tc01_at(device);
+}
+
+int verify_compute_units_at(int device) {
+  static thread_local int cached_device = -1;
+  static thread_local int cus = 0;
+  if (cached_device != device) {
+    int count = 0;
+    if (hggcDeviceGetAttribute(&count, hggcDevAttrMultiProcessorCount, device) != hggcSuccess)
+      return 0;
+    cus = count;
+    cached_device = device;
+  }
+  return cus;
+}
+
+bool verify_tc01_64cu_at(int device) {
+  return verify_tc01_at(device) && verify_compute_units_at(device) == 64;
+}
+
+bool verify_tc02_39cu_at(int device) {
+  return verify_cc8_minor_at(device) == 9 && verify_compute_units_at(device) == 39;
+}
+
+template <int STEPS>
+bool verify_steps_eager_tc02(int64_t ctas, bool norm, int device, bool tc02_39cu,
+                             bool float_aligned_l16) {
+  const int64_t forced = verify_eager_override();
+  if (forced != 0) return forced > 0;
+  if (tc02_39cu && float_aligned_l16) {
+    if constexpr (STEPS == 2) {
+      if (norm) {
+        if (ctas > 48 && ctas <= 168) return true;
+        if (ctas > 512 && ctas <= 16 * 39) return false;
+      }
+    } else if constexpr (STEPS == 3) {
+      if (!norm && ctas >= 232 && ctas <= 312) return true;
+    } else if constexpr (STEPS == 4) {
+      if (norm && ctas > 60 && ctas <= 192) return true;
+      if (ctas > 468 && ctas <= 546) return false;
+    } else if constexpr (STEPS == 6) {
+      if (!norm && ctas > 468) return false;
+    } else if constexpr (STEPS == 8) {
+      if (norm) {
+        if (ctas >= 60 && ctas <= 6 * 39) return true;
+        if (ctas > 390) return false;
+      }
+    }
+  }
+  return verify_steps_eager_at<STEPS>(ctas, device);
+}
+
+bool verify_single_pass4_at(int H, int N, int device, bool norm) {
+  const int64_t ctas = static_cast<int64_t>(H) * N;
+  if ((ctas <= 1536 || ctas > 1728) && (!norm || ctas <= 2304 || ctas > 2400)) return false;
+  return verify_tc01_64cu_at(device);
+}
+bool steps_packed(int H, int steps, const VerifyStrides& strides) {
+  const long channels = static_cast<long>(H) * DIM;
+  const long qkv = 3 * channels;
+  const long window = 3 * qkv;
+  const auto packed_conv = [=](const auto& s) {
+    return s.channel == 1 && s.window == qkv && s.slot == window;
+  };
+  const auto packed_scratch = [=](const auto& s) {
+    return s.channel == 1 && s.window == qkv && s.step == window &&
+           s.row == static_cast<long>(steps) * window;
+  };
+  if (strides.x_q != qkv || strides.x_k != qkv || strides.x_v != qkv ||
+      strides.g != channels || strides.beta != H ||
+      !packed_conv(strides.cs_q) || !packed_conv(strides.cs_k) || !packed_conv(strides.cs_v) ||
+      !packed_scratch(strides.ic_q) || !packed_scratch(strides.ic_k) || !packed_scratch(strides.ic_v) ||
+      strides.replay.state.slot != channels * DIM || strides.replay.rawk.row != 16 * channels ||
+      strides.replay.rawv.row != 16 * channels || strides.replay.gate.row != 16 * channels ||
+      strides.replay.beta.row != 16L * H) return false;
+  return true;
+}
+bool plain_six_packed(int H, const VerifyStrides& strides) {
+  return steps_packed(H, 6, strides);
+}
+
 }  // namespace
 
 template <typename StateT>
@@ -1436,8 +1821,37 @@ void launch_verify_typed(
       reinterpret_cast<uintptr_t>(w_q) % 16 == 0 &&
       reinterpret_cast<uintptr_t>(w_k) % 16 == 0 &&
       reinterpret_cast<uintptr_t>(w_v) % 16 == 0) {
-    const int split = norm ? verify_steps_split_norm(H, N, t_loop)
-                           : verify_steps_split(H, N, t_loop);
+    int split = norm ? verify_steps_split_norm(H, N, t_loop)
+                     : verify_steps_split(H, N, t_loop);
+    const bool tc02_39cu = verify_tc02_39cu_at(device);
+    const bool float_aligned_l16 =
+        std::is_same_v<StateT, float> && ring_len == 16 && strides.replay.state_aligned;
+    if constexpr (sizeof(StateT) == sizeof(float)) {
+      const int64_t ctas = static_cast<int64_t>(H) * N;
+      if (!norm && t_loop == 4 && split == 2 && ctas >= 64 && ctas <= 72 &&
+          ring_len == 16 && strides.replay.state_aligned && verify_split_override() == 0 &&
+          verify_eager_override() == 0 && verify_tc01_64cu_at(device)) {
+        split = 4;
+      }
+      // Isolated crossover experiment; indices and accepts remain device-dynamic.
+      if (!norm && verify_split_override() == 0 && strides.replay.state_aligned &&
+          t_loop == 4 && ring_len == 16 &&
+          (static_cast<int64_t>(H) * N >= 176 && static_cast<int64_t>(H) * N < 200) &&
+          current_device_is_ppu15()) {
+        split = 1;
+      }
+      if (tc02_39cu && verify_split_override() == 0 && float_aligned_l16) {
+        if (!norm) {
+          if ((t_loop == 3 || t_loop == 4) && ctas >= 64 && ctas <= 96) split = 4;
+          else if (t_loop == 4 && ctas >= 144 && ctas < 200) split = 1;
+          else if (t_loop == 6 && ctas >= 120 && ctas <= 144) split = 2;
+        } else {
+          if (t_loop == 2 && ctas > 8 && ctas <= 48) split = 4;
+          else if (t_loop == 4 && ctas >= 48 && ctas <= 60) split = 4;
+          else if (t_loop == 8 && ctas > 12 && ctas <= 54) split = 4;
+        }
+      }
+    }
 #define PLA_VERIFY_STEPS_ARGS                                                  \
       static_cast<const BF16*>(x_q), static_cast<const BF16*>(x_k),            \
       static_cast<const BF16*>(x_v), static_cast<const BF16*>(g_in),           \
@@ -1464,7 +1878,8 @@ void launch_verify_typed(
     case 4: PLA_VERIFY_STEPS_MODES(STEPS, 4, false, Out::kStage) break;        \
     case 2: PLA_VERIFY_STEPS_MODES(STEPS, 2, false, Out::kStage) break;        \
     default:                                                                   \
-      if (verify_steps_eager_at<STEPS>(static_cast<int64_t>(H) * N, device))   \
+      if (verify_steps_eager_tc02<STEPS>(static_cast<int64_t>(H) * N, norm,    \
+                                         device, tc02_39cu, float_aligned_l16)) \
         PLA_VERIFY_STEPS_MODES(STEPS, 1, true, Out::kNorm)                     \
       else                                                                     \
         PLA_VERIFY_STEPS_MODES(STEPS, 1, false, Out::kNorm)                    \
@@ -1473,13 +1888,122 @@ void launch_verify_typed(
     bool launched = true;
     switch (t_loop) {
       case 1: PLA_VERIFY_STEPS_LAUNCH(1); break;
-      case 2: PLA_VERIFY_STEPS_LAUNCH(2); break;
+      case 2:
+        if constexpr (std::is_same_v<StateT, float>) {
+          const int64_t ctas = static_cast<int64_t>(H) * N;
+          if (norm && split == 1 && ring_len == 16 && strides.replay.state_aligned &&
+              ctas > 512 &&
+              verify_split_override() == 0 && verify_eager_override() == 0 &&
+              tc02_39cu) {
+            if (steps_packed(H, 2, strides) && onorm.gate_stride == static_cast<long>(H) * DIM) {
+              verify_steps_kernel<2, 1, false, Out::kNormTc02S2, false, StateT, OnormArgs>
+                  <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
+              break;
+            }
+            if (ctas <= 16 * 39) {
+              verify_steps_kernel<2, 1, false, Out::kNorm, false, StateT, OnormArgs>
+                  <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
+              break;
+            }
+          }
+        }
+        if constexpr (sizeof(StateT) == sizeof(float)) {
+          if (norm && split == 1 && strides.replay.state_aligned && ring_len == 16 &&
+              verify_split_override() == 0 && verify_eager_override() == 0 &&
+              verify_norm_wide256_at(H, N, device) &&
+              !verify_steps_eager_at<2>(static_cast<int64_t>(H) * N, device)) {
+            verify_steps_kernel<2, 1, false, Out::kNormWide256, false, StateT, OnormArgs>
+                <<<dim3(H, N), 256, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
+            break;
+          }
+          if (norm && split == 1 && strides.replay.state_aligned && ring_len == 16 &&
+              verify_split_override() == 0 && verify_eager_override() == 0 &&
+              verify_norm_prefetch4_at(H, N, device)) {
+            verify_steps_kernel<2, 1, false, Out::kNormWide256Prefetch4, false, StateT, OnormArgs>
+                <<<dim3(H, N), 256, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
+            break;
+          }
+        }
+        PLA_VERIFY_STEPS_LAUNCH(2); break;
       case 3: PLA_VERIFY_STEPS_LAUNCH(3); break;
-      case 4: PLA_VERIFY_STEPS_LAUNCH(4); break;
+      case 4:
+        if constexpr (sizeof(StateT) == sizeof(float)) {
+          const int64_t ctas = static_cast<int64_t>(H) * N;
+          const bool shared_ring_pitch =
+              strides.replay.rawk.row == strides.replay.rawv.row &&
+              strides.replay.rawk.row == strides.replay.gate.row;
+          if (tc02_39cu && split == 1 && float_aligned_l16 && shared_ring_pitch &&
+              (norm ? ctas >= 200 : ctas > 468) &&
+              !verify_steps_eager_tc02<4>(ctas, norm, device, tc02_39cu, float_aligned_l16)) {
+            if (norm)
+              verify_steps_kernel<4, 1, false, Out::kNormTc02S4, false, StateT, OnormArgs>
+                  <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
+            else
+              verify_steps_kernel<4, 1, false, Out::kPlainTc02S4, false, StateT>
+                  <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);
+            break;
+          }
+          if (split == 1 && strides.replay.state_aligned && ring_len == 16 &&
+              verify_split_override() == 0 && verify_eager_override() == 0 &&
+              verify_single_pass4_at(H, N, device, norm) &&
+              !verify_steps_eager_at<4>(ctas, device)) {
+            if (norm)
+              verify_steps_kernel<4, 1, false, Out::kNormSinglePass4, false, StateT, OnormArgs>
+                  <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
+            else
+              verify_steps_kernel<4, 1, false, Out::kPlainSinglePass4, false, StateT>
+                  <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);
+            break;
+          }
+        }
+        PLA_VERIFY_STEPS_LAUNCH(4); break;
       case 5: PLA_VERIFY_STEPS_LAUNCH(5); break;
-      case 6: PLA_VERIFY_STEPS_LAUNCH(6); break;
+      case 6:
+        if constexpr (std::is_same_v<StateT, float>) {
+          const int64_t heads = static_cast<int64_t>(H) * N;
+          if (!norm && split == 1 && ring_len == 16 && strides.replay.state_aligned &&
+              H <= 16 && heads > 1280 && heads <= 1408 && verify_split_override() == 0 &&
+              verify_eager_override() == 0 && verify_tc01_64cu_at(device) &&
+              plain_six_packed(H, strides)) {
+            verify_steps_kernel<6, 1, false, Out::kPlainPacked6, false, StateT>
+                <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);
+            break;
+          }
+          if (!norm && split == 1 && ring_len == 16 && strides.replay.state_aligned &&
+              verify_split_override() == 0 && verify_eager_override() == 0 &&
+              heads >= 156 && heads <= 390 && tc02_39cu) {
+            verify_steps_kernel<6, 1, false, Out::kPlainTile6, false, StateT>
+                <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);
+            break;
+          }
+          if (!norm && split == 1 && ring_len == 16 && strides.replay.state_aligned &&
+              verify_split_override() == 0 && verify_eager_override() == 0 &&
+              (heads > 640 && heads <= 768) &&
+              verify_tc01_64cu_at(device)) {
+            if (verify_steps_eager_at<6>(heads, device)) {
+              verify_steps_kernel<6, 1, true, Out::kPlainTile6, false, StateT>
+                  <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);
+            } else {
+              verify_steps_kernel<6, 1, false, Out::kPlainTile6, false, StateT>
+                  <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);
+            }
+            break;
+          }
+        }
+        PLA_VERIFY_STEPS_LAUNCH(6); break;
       case 7: PLA_VERIFY_STEPS_LAUNCH(7); break;
-      case 8: PLA_VERIFY_STEPS_LAUNCH(8); break;
+      case 8:
+        if constexpr (sizeof(StateT) == sizeof(float)) {
+          const int64_t ctas = static_cast<int64_t>(H) * N;
+          if (tc02_39cu && norm && split == 1 && float_aligned_l16 &&
+              steps_packed(H, 8, strides) && onorm.gate_stride == static_cast<long>(H) * DIM &&
+              verify_steps_eager_tc02<8>(ctas, norm, device, tc02_39cu, float_aligned_l16)) {
+            verify_steps_kernel<8, 1, true, Out::kNormTc02S8Eager, false, StateT, OnormArgs>
+                <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
+            break;
+          }
+        }
+        PLA_VERIFY_STEPS_LAUNCH(8); break;
       default: launched = false; break;  // wider windows use the generic path
     }
 #undef PLA_VERIFY_STEPS_LAUNCH
@@ -1495,14 +2019,57 @@ void launch_verify_typed(
       cs_v, a_log, dt_bias, h0, out, ic_q, ic_k, ic_v, ring_rawv, ring_rawk,   \
       ring_g, ring_beta, slot_idx, scratch_idx, cu_seqlens, H, N, t_loop,      \
       ring_len, scale, lower_bound, strides
+  if constexpr (std::is_same_v<StateT, float> && THREADS == 2 * DIM && KGRPS == 4) {
+    const int64_t heads = static_cast<int64_t>(H) * N;
+    if (VSPLIT_FORCE == 0 && norm && t_loop == 16 && ring_len == 16 &&
+        strides.replay.dense_rings && strides.replay.state_aligned &&
+        verify_fast_gate() >= 0 && heads >= verify_fast_gate() &&
+        hggcGetDevice(&device) == hggcSuccess && verify_tc02_39cu_at(device)) {
+      if (heads < 60 || (heads > 78 && heads <= 192)) {
+        launch_verify_generic<StateT, 2, true>(PLA_VERIFY_ARGS);
+      } else {
+        launch_verify_generic<StateT, 1, true>(PLA_VERIFY_ARGS);
+      }
+      launch_onorm(out, onorm, rows, H, stream);
+      return;
+    }
+  }
   int vsplit = VSPLIT_FORCE;
   if (vsplit == 0) {
     vsplit = (CAN_SPLIT2 && static_cast<long>(H) * N < KDA_V_VSPLIT_GATE) ? 2 : 1;
   }
   const bool split2 = CAN_SPLIT2 && vsplit == 2;
   if (split2) {
-    if constexpr (CAN_SPLIT2) launch_verify_generic<StateT, 2>(PLA_VERIFY_ARGS);
+    if constexpr (CAN_SPLIT2) {
+      if constexpr (std::is_same_v<StateT, float> && THREADS == 2 * DIM && KGRPS == 4) {
+        // Prepare the sixteen-step convolution window once per split on the
+        // measured small grids. The 64-CU board crosses over above 128 heads.
+        const int64_t heads = static_cast<int64_t>(H) * N;
+        if (norm && strides.replay.dense_rings && t_loop == 16 && ring_len == 16 &&
+            heads >= 16 && heads <= 192 && verify_fast_gate() >= 0 && heads >= verify_fast_gate() &&
+            hggcGetDevice(&device) == hggcSuccess &&
+            ((heads > 128 && verify_tc01_64cu_at(device)) ||
+             (verify_cc8_minor_at(device) == 9 && verify_compute_units_at(device) == 39))) {
+          launch_verify_generic<StateT, 2, true>(PLA_VERIFY_ARGS);
+          launch_onorm(out, onorm, rows, H, stream);
+          return;
+        }
+      }
+      launch_verify_generic<StateT, 2>(PLA_VERIFY_ARGS);
+    }
   } else {
+    if constexpr (std::is_same_v<StateT, float> && THREADS == 2 * DIM && KGRPS == 4) {
+      const int64_t heads = static_cast<int64_t>(H) * N;
+      if (norm && t_loop == 16 && ring_len == 16 && strides.replay.dense_rings &&
+          strides.replay.state_aligned && heads >= 256 && heads <= 2560 &&
+          verify_fast_gate() >= 0 && heads >= verify_fast_gate() &&
+          hggcGetDevice(&device) == hggcSuccess &&
+          verify_cc8_minor_at(device) == 9 && verify_compute_units_at(device) == 39) {
+        launch_verify_generic<StateT, 1, true>(PLA_VERIFY_ARGS);
+        launch_onorm(out, onorm, rows, H, stream);
+        return;
+      }
+    }
     launch_verify_generic<StateT, 1>(PLA_VERIFY_ARGS);
   }
 #undef PLA_VERIFY_ARGS

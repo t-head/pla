@@ -57,14 +57,15 @@ void check_fold(const torch::Tensor& t, const char* nm, int dim) {
 
 }  // namespace
 
-void kda_fold_all_layers(torch::Tensor h0, torch::Tensor rawv,
+static bool fold_all_layers(torch::Tensor h0, torch::Tensor rawv,
                          torch::Tensor rawk, torch::Tensor gk,
                          torch::Tensor beta, torch::Tensor slot_idx,
                          torch::Tensor accept_lens,
                          std::optional<torch::Tensor> track_idx,
                          std::optional<torch::Tensor> track_step,
                          int64_t num_k_heads, int64_t null_block_id,
-                         std::optional<torch::Tensor> ring_idx) {
+                         std::optional<torch::Tensor> ring_idx,
+                         const pla::kda_mtp::PackedRollback* rollback) {
   if (pla::bypass::enabled()) {
     if (pla::instrument::show_params()) pla::instrument::dump_metadata("kda_fold_all_layers", {
         {"h0", &h0}, {"rawv", &rawv}, {"rawk", &rawk}, {"gk", &gk},
@@ -74,7 +75,7 @@ void kda_fold_all_layers(torch::Tensor h0, torch::Tensor rawv,
         {"ring_idx", ring_idx ? &*ring_idx : nullptr}},
         "num_k_heads=" + std::to_string(num_k_heads) +
         " null_block_id=" + std::to_string(null_block_id));
-    return;
+    return true;
   }
   sanity_fold_all_layers_inputs(h0, rawv, rawk, gk, beta, slot_idx, accept_lens,
                                 track_idx, track_step, num_k_heads, null_block_id, ring_idx);
@@ -127,25 +128,91 @@ void kda_fold_all_layers(torch::Tensor h0, torch::Tensor rawv,
     check_index(*track_idx);
     check_index(*track_step);
   }
-  if (B == 0) return;
+  if (B == 0) return true;
   const bool has_track = track_idx.has_value() && track_step.has_value();
 
   sanity_fold_all_layers_values(h0, rawv, rawk, beta, slot_idx, accept_lens,
                                 track_idx, track_step, B, L, slots, null_block_id, ring_idx, ring_rows);
 
-  const auto replay = kda_replay_io(h0, rawv, rawk, gk, beta, true, ring_idx);
+  const auto replay = kda_replay_io(h0, rawv, rawk, gk, beta, true, slot_idx, ring_idx);
   const auto ti = kda_index(has_track ? *track_idx : slot_idx);
   const auto ts = kda_index(has_track ? *track_step : accept_lens);
 
-  pla::kda_mtp::launch_fold(
+  const bool launched = pla::kda_mtp::try_launch_fold(
       h0.data_ptr(), rawv.data_ptr(), rawk.data_ptr(),
       gk.data_ptr<float>(), beta.data_ptr<float>(), kda_index(slot_idx),
       kda_index(accept_lens), ti, ts,
       h0.stride(0), h0.stride(1), rawv.stride(0), rawv.stride(1),
       rawk.stride(0), rawk.stride(1), gk.stride(0), gk.stride(1),
       beta.stride(0), beta.stride(1), layers, B, (int)num_k_heads, HV, V, L,
-      (int)null_block_id, has_track, replay, pla::current_stream());
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+      (int)null_block_id, has_track, replay, pla::current_stream(), rollback);
+  if (launched) C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return launched;
+}
+
+void kda_fold_all_layers(torch::Tensor h0, torch::Tensor rawv,
+                         torch::Tensor rawk, torch::Tensor gk,
+                         torch::Tensor beta, torch::Tensor slot_idx,
+                         torch::Tensor accept_lens,
+                         std::optional<torch::Tensor> track_idx,
+                         std::optional<torch::Tensor> track_step,
+                         int64_t num_k_heads, int64_t null_block_id,
+                         std::optional<torch::Tensor> ring_idx) {
+  fold_all_layers(h0, rawv, rawk, gk, beta, slot_idx, accept_lens, track_idx,
+                  track_step, num_k_heads, null_block_id, ring_idx, nullptr);
+}
+
+// Views backed by the same allocation can rely on the original launch order.
+// A conservative byte-range check also covers separate storages over one buffer.
+static bool overlaps(const torch::Tensor& a, const torch::Tensor& b) {
+  const auto x = reinterpret_cast<uintptr_t>(a.storage().data_ptr().get());
+  const auto y = reinterpret_cast<uintptr_t>(b.storage().data_ptr().get());
+  return x <= y ? y - x < a.storage().nbytes() : x - y < b.storage().nbytes();
+}
+
+bool kda_try_fold_rollback(torch::Tensor h0, torch::Tensor rawv, torch::Tensor rawk,
+                           torch::Tensor gk, torch::Tensor beta, torch::Tensor slots,
+                           torch::Tensor accept, int64_t heads, int64_t null_block,
+                           std::optional<torch::Tensor> rings, torch::Tensor dst,
+                           torch::Tensor src, torch::Tensor step,
+                           std::optional<torch::Tensor> source) {
+  if (pla::bypass::enabled() || pla::sanity::enabled() ||
+      !h0.is_cuda() || h0.dim() != 5 || h0.size(0) != 1 ||
+      h0.scalar_type() != torch::kFloat32 || slots.dim() != 1 || slots.numel() == 0 ||
+      src.dim() != 5 || dst.dim() != 4 || src.size(0) != 1 || dst.size(0) != 1 ||
+      src.device() != h0.device() || dst.device() != h0.device() ||
+      src.scalar_type() != torch::kBFloat16 || dst.scalar_type() != torch::kBFloat16 ||
+      dst.size(2) != src.size(3) || dst.size(3) != src.size(4) ||
+      heads <= 0 || heads > INT32_MAX || dst.size(2) != 3 * heads * 128 || dst.size(3) != 3 ||
+      dst.stride(2) != src.stride(3) || dst.stride(3) != src.stride(4) ||
+      !((dst.stride(2) == 1 && dst.stride(3) == dst.size(2)) ||
+        (dst.stride(2) == 3 && dst.stride(3) == 1)) ||
+      (reinterpret_cast<uintptr_t>(dst.data_ptr()) | reinterpret_cast<uintptr_t>(src.data_ptr())) % 16 ||
+      src.stride(1) % 8 || src.stride(2) % 8 || dst.stride(1) % 8 ||
+      dst.size(1) > INT32_MAX || src.size(1) > INT32_MAX || src.size(2) > INT32_MAX ||
+      pla::kda_mtp::conv_packed_gate() != 0) return false;
+  const auto valid_index = [&](const torch::Tensor& t) {
+    return t.device() == h0.device() && t.dim() == 1 && t.numel() == slots.numel() &&
+           (t.scalar_type() == torch::kInt32 || t.scalar_type() == torch::kInt64);
+  };
+  if (!valid_index(step) || (source && !valid_index(*source))) return false;
+  for (const auto& input : {h0, rawv, rawk, gk, beta, slots, accept, step, src})
+    if (input.device() != h0.device() || overlaps(dst, input)) return false;
+  if ((rings && (rings->device() != h0.device() || overlaps(dst, *rings))) ||
+      (source && (overlaps(dst, *source) || overlaps(h0, *source))) ||
+      overlaps(h0, src) || overlaps(h0, slots) || overlaps(h0, step)) return false;
+
+  kda_positive_layout(dst, "conv destination");
+  kda_positive_layout(src, "conv source", false);
+  kda_positive_layout(step, "conv step indices");
+  if (source) kda_positive_layout(*source, "conv source indices");
+  pla::kda_mtp::PackedRollback rollback{
+      dst.data_ptr(), src.data_ptr(), kda_index(step),
+      source ? kda_index(*source) : pla::kda_mtp::IndexArg{nullptr, false, 1},
+      dst.stride(1) / 8, src.stride(1) / 8, src.stride(2) / 8, dst.size(2) * 3 / 8,
+      static_cast<int>(dst.size(1)), static_cast<int>(src.size(1)), static_cast<int>(src.size(2))};
+  return fold_all_layers(h0, rawv, rawk, gk, beta, slots, accept, std::nullopt,
+                         std::nullopt, heads, null_block, rings, &rollback);
 }
 
 void kda_conv_window_scatter(torch::Tensor dst, torch::Tensor src,

@@ -92,12 +92,18 @@ void kda_conv_window_scatter(torch::Tensor dst, torch::Tensor src,
                              torch::Tensor dst_idx, torch::Tensor step_idx,
                              std::optional<torch::Tensor> src_idx);
 
+bool kda_try_fold_rollback(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
+                           torch::Tensor, torch::Tensor, torch::Tensor, int64_t, int64_t,
+                           std::optional<torch::Tensor>, torch::Tensor, torch::Tensor,
+                           torch::Tensor, std::optional<torch::Tensor>);
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     (void)pla::bypass::enabled();
     (void)pla::instrument::show_params();
 
 
   namespace py = pybind11;
+  m.def("try_fold_rollback", &kda_try_fold_rollback);
   m.def("verify_dspark", &kda_verify_dspark,
         "SGLang KDA MTP verify (fused_kda_decode_mtp_dspark), CACHE_RING mode; "
         "recurrent/conv state read-only, per-step raw inputs written to rings, "

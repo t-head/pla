@@ -320,6 +320,64 @@ def run_ring_case(ring_len, index_dtype):
           "accept, tracking, untouched slots, graph replay")
 
 
+def run_joint_rollback_case(heads, padded_requests=0):
+    cfg = Cfg(bs=3, heads=heads, num_spec=3, pool=5, ring_pool=6, scratch_pool=4)
+    ci = build_commit_inputs(cfg)
+    channels = 3 * cfg.dim
+    gen = torch.Generator(device="cuda").manual_seed(211)
+    # The production pool stores [width, QKV channels] contiguously.
+    def window(*outer):
+        pool = torch.randn(*outer, 3, channels, device="cuda",
+                           dtype=torch.bfloat16, generator=gen)
+        return pool.transpose(-1, -2)
+
+    ci["conv"] = [window(1, cfg.slots)]
+    ci["intermediate_conv_window"] = [window(1, cfg.scratch_rows, cfg.draft_token_num)]
+    ci["ring_indices"] = torch.tensor([1, 3, 2], device="cuda")
+    ci["src_indices_raw"] = torch.tensor([2, 0, 1], device="cuda")
+    # Keep distinct live requests at both ends of the grid. Masked requests
+    # exercise large-grid traversal without allocating extra state slots.
+    def pad_requests(values, fill):
+        if not padded_requests:
+            return values
+        return torch.cat((values[:1], values.new_full((padded_requests,), fill), values[1:]))
+
+    for key in ("state_batch_indices", "ring_indices", "src_indices_raw",
+                "accept_lens", "last_correct_step_indices"):
+        ci[key] = pad_requests(ci[key], 0 if key == "accept_lens" else -1)
+    state = SpecState.from_commit_inputs(ci)
+    checkpoint = state.temporal.clone()
+    conv = state.conv[0].clone()
+
+    def commit():
+        commit_kda_replayssm_after_verify(
+            spec_state=state, state_batch_indices=ci["state_batch_indices"],
+            accept_lens=ci["accept_lens"], last_correct_step_indices=ci["last_correct_step_indices"],
+            ring_indices=ci["ring_indices"], src_indices_raw=ci["src_indices_raw"], null_block_id=0)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        commit()
+    # Row zero can roll back its convolution while the null checkpoint is masked.
+    # Ring, source, and accepted length can each disable a different update.
+    for rings, sources, accepted, steps in (
+            ([1, -1, 2], [2, 1, -1], [0, 2, 1], [2, 1, 0]),
+            ([3, 2, 1], [1, -1, 0], [0, 3, 0], [1, -1, 3])):
+        for key, values in (("ring_indices", rings), ("src_indices_raw", sources),
+                            ("accept_lens", accepted), ("last_correct_step_indices", steps)):
+            ci[key].copy_(pad_requests(ci[key].new_tensor(values), 0 if key == "accept_lens" else -1))
+        reference = dict(ci, temporal=checkpoint, conv=[conv])
+        want = fold_reference(reference, cfg, null_block_id=0)
+        want_conv = conv_scatter_reference(reference)
+        for invoke in (commit, graph.replay):
+            state.temporal.copy_(checkpoint)
+            state.conv[0].copy_(conv)
+            invoke()
+            error = score(state.temporal, want, "joint commit")
+            assert error["finite"] and error["max_rel"] <= 5e-6, error
+            assert torch.equal(state.conv[0], want_conv), "independent rollback mask"
+
+
 def run_conv_case(dtype, width, index_dtype):
     gen = torch.Generator(device="cuda").manual_seed(1234)
     src = torch.randn(2, 4, 3, 129, width, device="cuda", dtype=dtype, generator=gen)
@@ -431,6 +489,10 @@ def run_mapped_case(dtype, layout="pitched", steps=8, inner=False,
 
 
 def main():
+    for heads in (6, 48, 96):
+        run_joint_rollback_case(heads)
+    run_joint_rollback_case(8, padded_requests=15)
+    run_joint_rollback_case(8, padded_requests=126)
     for dtype in (torch.float32, torch.bfloat16):
         for layout in ("pitched", "envelope", "unaligned"):
             run_mapped_case(dtype, layout)

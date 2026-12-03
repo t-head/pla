@@ -215,6 +215,14 @@ def commit_kda_replayssm_after_verify(
             source = source.transpose(-1, -2)
         conv_pairs.append((destination, source))
     num_k_heads = spec_state.replayssm_rawk.shape[2]
+    joint = getattr(_C, "try_fold_rollback", None)
+    if joint is not None and len(conv_pairs) == 1 and mamba_track_indices is None:
+        destination, source = conv_pairs[0]
+        if joint(spec_state.temporal, spec_state.replayssm_rawv, spec_state.replayssm_rawk,
+                 spec_state.replayssm_g, spec_state.replayssm_beta, state_batch_indices,
+                 accept_lens, num_k_heads, null_block_id, ring_indices, destination,
+                 source, last_correct_step_indices, src_indices_raw):
+            return
     _C.fold_all_layers(
         spec_state.temporal,
         spec_state.replayssm_rawv,
