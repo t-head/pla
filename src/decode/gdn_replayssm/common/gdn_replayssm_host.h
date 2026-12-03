@@ -55,8 +55,8 @@ inline int capacity(int64_t value, const char* name) {
 
 inline int window(int64_t steps, int64_t length) {
   TORCH_CHECK(steps > 0 && steps <= 32, "max_spec_len must be in [1, 32]");
-  TORCH_CHECK(length >= 2 * steps,
-              "max_cache_len must be at least 2 * max_spec_len");
+  TORCH_CHECK(length >= steps,
+              "max_cache_len must be at least max_spec_len");
   return static_cast<int>(steps);
 }
 

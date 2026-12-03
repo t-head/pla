@@ -30,6 +30,7 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#define PLA_K_LAST_SHARED_LAUNCHERS
 #include "../fused_sigmoid_gating_k_last_packed_kernel.cuh"
 
 // Wrappers: BV=64, WARP_NUM=8, STAGE_NUM=4, HV_PER_CTA=1

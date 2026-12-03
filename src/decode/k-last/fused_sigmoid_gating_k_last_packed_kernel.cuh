@@ -39,7 +39,8 @@
 #include <stdexcept>
 
 #include "../../pla_device_helpers.cuh"
-#include "k_last_shared_layout.h"
+#include "fused_sigmoid_gating_k_last_kernel.cuh"
+#include "k_last_launch.h"
 
 
 // =============================================================================
@@ -546,3 +547,226 @@ __global__ void fused_sigmoid_gating_delta_kernel_packed(
         cp_async_wait<0>();
     }
 }
+
+namespace pla::k_last {
+
+template <typename StateT, bool kUseBulkAiu, int NumWarps, int RowSplits = 1,
+          int StatePitch = kD, bool Normalize = true>
+__global__ void k_last_decode_packed_rows_kernel(
+    const BF16* __restrict__ mixed_qkv, const BF16* __restrict__ gate,
+    const BF16* __restrict__ beta, const BF16* __restrict__ dt_bias,
+    const float* __restrict__ A_log, StateT* __restrict__ state,
+    BF16* __restrict__ out, const int32_t* __restrict__ cu_seqlens,
+    const int32_t* __restrict__ state_indices, int64_t state_slot_stride,
+    int H, int state_slots, int tokens, float scale, float gate_parameter, uint32_t flags) {
+#if defined(__HGGC_ARCH__) && (__HGGC_ARCH__ == 100 || __HGGC_ARCH__ == 150)
+    // Including the runtime's hidden arguments, this entry fits the 32 input
+    // SREG slots. Keep pitches/default softplus attributes out of global km.
+    static_assert(Normalize);
+    decode_rows<StateT, kUseBulkAiu, NumWarps, RowSplits, StatePitch, true>(
+        mixed_qkv, mixed_qkv + H*kD, mixed_qkv + 2*H*kD, gate, beta, dt_bias,
+        A_log, state, out, cu_seqlens, state_indices, state_slot_stride,
+        3*H*kD, 3*H*kD, 3*H*kD, H*kD, H, H, state_slots, tokens,
+        scale, gate_parameter, 20.f, (flags & 1) != 0, (flags & 2) != 0);
+#endif
+}
+
+template <typename StateT, int RowSplits>
+__global__ void k_last_verify_packed_rows_kernel(
+    uint32_t shape, uint32_t pool_capacities, float scale, float lower_bound,
+    const BF16* __restrict__ mixed_qkv, const BF16* __restrict__ gate,
+    const BF16* __restrict__ beta, const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias, const StateT* __restrict__ state,
+    StateT* __restrict__ cache, BF16* __restrict__ out,
+    const int32_t* __restrict__ cu_seqlens, const int32_t* __restrict__ state_indices,
+    const int32_t* __restrict__ cache_indices) {
+#if defined(__HGGC_ARCH__) && (__HGGC_ARCH__ == 100 || __HGGC_ARCH__ == 150)
+    // Two metadata words keep the entire ABI in input SREGs. The host checks
+    // representability before encoding; larger or ragged layouts use the full
+    // entry below. This changes metadata transport, not recurrence precision.
+    const int H = shape & UINT16_MAX;
+    const int max_steps = (shape >> 16) & UINT8_MAX;
+    const int cache_steps = shape >> 24;
+    const int state_slots = pool_capacities & UINT16_MAX;
+    const int cache_slots = pool_capacities >> 16;
+    const int tokens = int(gridDim.z) * max_steps;
+    const int64_t state_elems = int64_t(H) * kD * kD;
+    verify_rows<StateT, RowSplits>(
+        mixed_qkv, mixed_qkv + H*kD, mixed_qkv + 2*H*kD, gate, beta, A_log, dt_bias,
+        state, cache, out, cu_seqlens, state_indices, cache_indices,
+        state_elems, int64_t(cache_steps)*state_elems, state_elems,
+        3*H*kD, 3*H*kD, 3*H*kD, H*kD, H, max_steps, tokens,
+        state_slots, cache_slots, scale, lower_bound);
+#endif
+}
+
+
+}  // namespace pla::k_last
+
+// Emit the shared launchers once, from the always-generated default packed TU.
+// Other configurations only instantiate their original tunable kernels.
+#ifdef PLA_K_LAST_SHARED_LAUNCHERS
+namespace pla::k_last {
+
+template <typename State, bool Bulk, int Warps, int Splits, int Pitch = kD>
+void launch_decode(const KLastDecodeArgs& args, hggcStream_t stream) {
+    constexpr int Rows = Bulk ? kD / Splits : kStages * Warps;
+    constexpr int Smem = sizeof(State)*Rows*Pitch + sizeof(float)*(3*kD+1) + sizeof(BF16)*kD;
+    const int head_elems = args.heads * kD;
+    const uintptr_t q = reinterpret_cast<uintptr_t>(args.q);
+    const bool packed = args.q_stride == 3*head_elems && args.k_stride == args.q_stride
+        && args.v_stride == args.q_stride && args.gate_stride == head_elems
+        && args.beta_stride == args.heads
+        && (args.use_lower_bound || (args.softplus_beta_or_lower_bound == 1.f
+                                    && args.softplus_threshold == 20.f))
+        && reinterpret_cast<uintptr_t>(args.k) == q + head_elems*sizeof(BF16)
+        && reinterpret_cast<uintptr_t>(args.v) == q + 2*head_elems*sizeof(BF16);
+    auto launch = [&](auto normalize) {
+        constexpr bool Normalize = decltype(normalize)::value;
+        if constexpr (Normalize) {
+            if (packed) {
+                k_last_decode_packed_rows_kernel<State, Bulk, Warps, Splits, Pitch, true>
+                    <<<dim3(Splits, args.heads, args.batch), dim3(32, Warps), Smem, stream>>>(
+                        static_cast<const BF16*>(args.q), static_cast<const BF16*>(args.gate),
+                        static_cast<const BF16*>(args.beta), static_cast<const BF16*>(args.dt_bias),
+                        args.a_log, static_cast<State*>(args.state), static_cast<BF16*>(args.out),
+                        args.cu_seqlens, args.state_indices, args.state_stride, args.heads,
+                        args.state_slots, args.tokens, args.scale, args.softplus_beta_or_lower_bound,
+                        (args.use_lower_bound ? 1u : 0u) | (args.is_sglang ? 2u : 0u));
+                return;
+            }
+        }
+        k_last_decode_rows_kernel<State, Bulk, Warps, Splits, Pitch, Normalize>
+        <<<dim3(Splits, args.heads, args.batch), dim3(32, Warps), Smem, stream>>>(
+            static_cast<const BF16*>(args.q),
+            static_cast<const BF16*>(args.k),
+            static_cast<const BF16*>(args.v),
+            static_cast<const BF16*>(args.gate),
+            static_cast<const BF16*>(args.beta),
+            static_cast<const BF16*>(args.dt_bias),
+            args.a_log,
+            static_cast<State*>(args.state),
+            static_cast<BF16*>(args.out),
+            args.cu_seqlens,
+            args.state_indices,
+            args.state_stride,
+            args.q_stride,
+            args.k_stride,
+            args.v_stride,
+            args.gate_stride,
+            args.beta_stride,
+            args.heads,
+            args.state_slots,
+            args.tokens,
+            args.scale,
+            args.softplus_beta_or_lower_bound,
+            args.softplus_threshold,
+            args.use_lower_bound,
+            args.is_sglang);
+    };
+    if (args.use_qk_l2norm) launch(std::true_type{});
+    else launch(std::false_type{});
+}
+template <typename State, int Splits>
+void launch_verify(const KLastVerifyArgs& args, hggcStream_t stream) {
+    constexpr int Rows = kD / Splits;
+    constexpr bool DoubleScratch = sizeof(State) == sizeof(BF16) && Splits == 4;
+    constexpr int StateBytes = sizeof(State) * Rows * kD;
+    constexpr int ScratchBytes = (DoubleScratch ? 2 : 1) * VerifyScratch<Rows>::kStrideBytes;
+    constexpr int Smem = StateBytes > ScratchBytes ? StateBytes : ScratchBytes;
+    const int head_elems = args.heads * kD;
+    const int64_t state_elems = int64_t(head_elems) * kD;
+    const uintptr_t q = reinterpret_cast<uintptr_t>(args.q);
+    const bool packed = args.q_stride == 3*head_elems && args.k_stride == args.q_stride
+        && args.v_stride == args.q_stride && args.gate_stride == head_elems
+        && args.state_stride == state_elems && args.cache_step_stride == state_elems
+        && args.cache_stride >= int64_t(args.max_steps)*state_elems
+        && args.cache_stride % state_elems == 0
+        && args.heads <= UINT16_MAX && args.max_steps <= UINT8_MAX
+        && args.cache_stride/state_elems <= UINT8_MAX
+        && args.state_slots <= UINT16_MAX && args.cache_slots <= UINT16_MAX
+        && int64_t(args.tokens) == int64_t(args.batch)*args.max_steps
+        && reinterpret_cast<uintptr_t>(args.k) == q + head_elems*sizeof(BF16)
+        && reinterpret_cast<uintptr_t>(args.v) == q + 2*head_elems*sizeof(BF16);
+    if (packed) {
+        k_last_verify_packed_rows_kernel<State, Splits>
+            <<<dim3(Splits, args.heads, args.batch), dim3(32, kWarps), Smem, stream>>>(
+                uint32_t(args.heads) | (uint32_t(args.max_steps) << 16)
+                    | (uint32_t(args.cache_stride/state_elems) << 24),
+                uint32_t(args.state_slots) | (uint32_t(args.cache_slots) << 16),
+                args.scale, args.lower_bound,
+                static_cast<const BF16*>(args.q), static_cast<const BF16*>(args.gate),
+                static_cast<const BF16*>(args.beta), args.a_log, args.dt_bias,
+                static_cast<const State*>(args.state), static_cast<State*>(args.cache),
+                static_cast<BF16*>(args.out), args.cu_seqlens, args.state_indices, args.cache_indices);
+        return;
+    }
+    k_last_verify_rows_kernel<State, Splits>
+        <<<dim3(Splits, args.heads, args.batch), dim3(32, kWarps), Smem, stream>>>(
+            static_cast<const BF16*>(args.q),
+            static_cast<const BF16*>(args.k),
+            static_cast<const BF16*>(args.v),
+            static_cast<const BF16*>(args.gate),
+            static_cast<const BF16*>(args.beta),
+            args.a_log,
+            args.dt_bias,
+            static_cast<const State*>(args.state),
+            static_cast<State*>(args.cache),
+            static_cast<BF16*>(args.out),
+            args.cu_seqlens,
+            args.state_indices,
+            args.cache_indices,
+            args.state_stride,
+            args.cache_stride,
+            args.cache_step_stride,
+            args.q_stride,
+            args.k_stride,
+            args.v_stride,
+            args.gate_stride,
+            args.heads,
+            args.max_steps,
+            args.tokens,
+            args.state_slots,
+            args.cache_slots,
+            args.scale,
+            args.lower_bound);
+}
+
+}  // namespace pla::k_last
+
+namespace pla {
+void launch_k_last_decode(const KLastDecodeArgs& args, KLastDecodePlan plan, hggcStream_t stream) {
+    if (args.bf16_state) {
+        if (plan.kind == KLastDecodePlan::Kind::Small) k_last::launch_decode<k_last::BF16, true, 4, 8, 128>(args, stream);
+        else {
+            auto bulk = [&](auto pitch) {
+                constexpr int Pitch = decltype(pitch)::value;
+                if (plan.kind == KLastDecodePlan::Kind::BulkSplit)
+                    k_last::launch_decode<k_last::BF16, true, 8, 2, Pitch>(args, stream);
+                else k_last::launch_decode<k_last::BF16, true, 8, 1, Pitch>(args, stream);
+            };
+            if (plan.state_pitch == 136) bulk(std::integral_constant<int, 136>{});
+            else bulk(std::integral_constant<int, 128>{});
+        }
+    } else {
+        if (plan.kind == KLastDecodePlan::Kind::SmallBulk) k_last::launch_decode<float, true, 4, 8, 128>(args, stream);
+        else if (plan.kind == KLastDecodePlan::Kind::Small) k_last::launch_decode<float, false, 4, 4>(args, stream);
+        else k_last::launch_decode<float, false, 8, 1>(args, stream);
+    }
+}
+
+
+void launch_k_last_verify(const KLastVerifyArgs& args, int splits, hggcStream_t stream) {
+    if (args.bf16_state) {
+        if (splits == 16) k_last::launch_verify<k_last::BF16, 16>(args, stream);
+        else if (splits == 8) k_last::launch_verify<k_last::BF16, 8>(args, stream);
+        else k_last::launch_verify<k_last::BF16, 4>(args, stream);
+    } else {
+        if (splits == 16) k_last::launch_verify<float, 16>(args, stream);
+        else k_last::launch_verify<float, 8>(args, stream);
+    }
+}
+
+
+}  // namespace pla
+#endif

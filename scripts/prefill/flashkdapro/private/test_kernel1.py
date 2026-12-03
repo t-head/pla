@@ -35,6 +35,8 @@ INV, Mqk) per (tile, head) against the blueprint math (torch_ref.py chunk loop),
 computed here in fp32 to avoid depending on the reference's cuBLAS/inline-CUDA
 helpers. Accuracy is judged by err_ratio (bf16 storage + 2-ulp approx).
 """
+import math
+
 import torch
 
 CH, D = 16, 128
@@ -121,8 +123,11 @@ def main():
     ok = True
     for n in names:
         r = err_ratio(outs[n].reshape(-1), ref[n].reshape(-1))
-        status = "OK" if r < 3e-2 else "FAIL"
-        if r >= 3e-2: ok = False
+        passed = (torch.isfinite(outs[n]).all().item()
+                  and torch.isfinite(ref[n]).all().item()
+                  and math.isfinite(r) and r < 3e-2)
+        status = "OK" if passed else "FAIL"
+        if not passed: ok = False
         print(f"  {n:4s} err_ratio={r:.4e}  {status}")
     assert ok, "Kernel1 prepare mismatch vs reference"
     print("KERNEL1 OK: prepare matches torch reference within err_ratio<3e-2")

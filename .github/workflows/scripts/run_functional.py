@@ -15,10 +15,9 @@ import time
 import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
-from functional_cases import BASELINE, cases
+from functional_cases import BASELINE, BOARDS, cases
 
 ROOT = Path(__file__).resolve().parents[3]
-BOARDS = ("OAM-810E", "ZW-M890P")
 PHASES = ("decode", "prefill")
 EXTENSION_DIRS = {
     "pla/decode", "pla/decode/gdn/v_last", "pla/decode/gdn_replayssm",
@@ -163,10 +162,16 @@ def stage_wheel(wheel, root=ROOT):
 def validate_inventory(selected):
     if not selected:
         raise ValueError("Test matrix is empty")
+    if len({case.name for case in selected}) != len(selected):
+        raise ValueError("Duplicate test group names")
     for case in selected:
-        script = ROOT / ("tests" if case.report == "pytest" else "") / case.argv[0]
-        if not script.is_file():
-            raise FileNotFoundError(script)
+        scripts = [arg for arg in case.argv if arg.endswith(".py")] if case.report == "pytest" else case.argv[:1]
+        for name in scripts:
+            script = ROOT / ("tests" if case.report == "pytest" else "") / name
+            if not script.is_file():
+                raise FileNotFoundError(script)
+        if not case.boards or not set(case.boards) <= set(BOARDS):
+            raise ValueError(f"Invalid boards for {case.name}: {case.boards}")
         lists = list(case.lists) + [arg.split("=", 1)[1] for arg in case.argv
                                    if arg.startswith("--caselist=")]
         for name in lists:
@@ -185,16 +190,23 @@ def prepare(case, directory):
         cwd = ROOT / "tests"
         command = [sys.executable, "-m", "pytest", *case.argv, "-v",
                    "-o", "console_output_style=classic", f"--junitxml={directory / 'pytest.xml'}"]
-    elif case.report == "jsonl":
+    if case.lists:
         lists = directory / "lists"
         lists.mkdir()
         expected = 0
         for name in case.lists:
             source = ROOT / name
-            shutil.copyfile(source, lists / source.name)
-            expected += sum(line.startswith("[KDA]") for line in source.read_text().splitlines())
-        command += [f"--list-dir={lists}", f"--output={directory / 'replay.jsonl'}",
-                    f"--expected-list-files={len(case.lists)}", f"--expected-records={expected}"]
+            text = source.read_text()
+            if case.sample_rows:
+                rows = [line for line in text.splitlines() if line.lstrip().startswith("[")]
+                text = "\n".join(rows[:case.sample_rows]) + "\n"
+            (lists / source.name).write_text(text)
+            expected += sum(line.startswith("[KDA]") for line in text.splitlines())
+        if case.report == "jsonl":
+            command += [f"--list-dir={lists}", f"--output={directory / 'replay.jsonl'}",
+                        f"--expected-list-files={len(case.lists)}", f"--expected-records={expected}"]
+        else:
+            command.append(f"--caselist={lists}")
     return command, cwd, expected
 
 
@@ -233,11 +245,14 @@ def run_case(case, output, timeout):
         children = [item("report", "FAIL", str(exc))]
     if rc:
         children.append(item("process", "FAIL", f"exit={rc}; log: {case.name}/stdout.log"))
+    if not any(child["status"] == "PASS" for child in children):
+        children.append(item("execution", "FAIL", "No applicable test passed; all-skipped is not validation"))
     counts = Counter(child["status"] for child in children)
-    status = "FAIL" if counts["FAIL"] else ("SKIP" if not counts["PASS"] else "PASS")
+    status = "FAIL" if counts["FAIL"] else "PASS"
     result = {"name": case.name, "status": status, "returncode": rc,
               "seconds": round(time.monotonic() - started, 2), "children": children,
-              "command": command, "log": f"{case.name}/stdout.log"}
+              "command": command, "log": f"{case.name}/stdout.log",
+              "source_lists": case.lists, "sample_rows_per_list": case.sample_rows}
     print(f"{case.name}: {status} {dict(counts)} ({result['seconds']}s)", flush=True)
     if status == "FAIL":
         print_fail_blocks(case, text)
@@ -312,12 +327,12 @@ def summarize(root, boards=BOARDS):
                 annotations.append(f"::error::PLA {board}/{phase}: no report received; check build, scheduling, or environment logs")
                 failed = True
                 continue
-            expected = {case.name for case in cases() if case.phase == phase} | {"environment"}
+            expected = {case.name for case in cases(board) if case.phase == phase} | {"environment"}
             actual = {row["name"] for row in report["results"]}
             if actual != expected or len(actual) != len(report["results"]):
                 texts.append(f"FAIL: Incomplete test group inventory for {board}/{phase}.\n")
                 failed = True
-            bad_rows = [row for row in report["results"] if row["status"] not in ("PASS", "SKIP")]
+            bad_rows = [row for row in report["results"] if row["status"] != "PASS"]
             failed |= bool(bad_rows)
             texts.append(markdown(report))
             if not bad_rows:
@@ -367,7 +382,7 @@ def main():
         return 0
     if args.summary_root is not None:
         return summarize(args.summary_root, (args.board,) if args.board else BOARDS)
-    selected = [case for case in cases() if not args.phase or case.phase == args.phase]
+    selected = [case for case in cases(args.board) if not args.phase or case.phase == args.phase]
     validate_inventory(selected)
     if args.list:
         for case in selected:
@@ -389,9 +404,11 @@ def main():
 
     signal.signal(signal.SIGTERM, terminate)
     try:
+        capability = {"OAM-810E": (8, 0), "ZW-M890P": (8, 9)}[args.board]
         probe = (
             "import importlib, torch; "
             "assert torch.cuda.is_available(), 'PPU unavailable'; "
+            f"assert torch.cuda.get_device_capability(0) == {capability!r}, 'Unexpected board capability'; "
             "print('torch=', torch.__version__, 'devices=', torch.cuda.device_count()); "
             "print(torch.cuda.get_device_name(0)); "
             "[print(importlib.import_module(n).__file__) for n in "
@@ -422,7 +439,7 @@ def main():
     finally:
         save_report(report, output)
         print(markdown(report), flush=True)
-    return int(any(row["status"] not in ("PASS", "SKIP") for row in report["results"]))
+    return int(any(row["status"] != "PASS" for row in report["results"]))
 
 
 if __name__ == "__main__":

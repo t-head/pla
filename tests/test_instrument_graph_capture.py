@@ -365,31 +365,42 @@ inline Tensor empty(std::initializer_list<int64_t>, TensorOptions) { return {}; 
 ''')
             (tmp / "ATen/cuda/CUDAContext.h").write_text(r'''
 #pragma once
+struct CUstream_st;
+using cudaStream_t = CUstream_st*;
 namespace at { namespace cuda {
-struct Stream { int stream() const { return 0; } };
+struct Stream { cudaStream_t stream() const { return nullptr; } };
 inline Stream getCurrentCUDAStream() { return {}; }
 inline Stream getCurrentCUDAStream(int) { return {}; }
 }}
 ''')
-            (tmp / "cuda_runtime_api.h").write_text(r'''
+            (tmp / "hggc_runtime_api.h").write_text(r'''
 #pragma once
 #include <cstddef>
-enum cudaStreamCaptureStatus {
-    cudaStreamCaptureStatusNone, cudaStreamCaptureStatusActive, cudaStreamCaptureStatusInvalidated
+#include <cstring>
+// Native PPU and ATen stream handles are distinct opaque pointer types.
+struct hggcStream_st;
+using hggcStream_t = hggcStream_st*;
+enum hggcStreamCaptureStatus {
+    hggcStreamCaptureStatusNone, hggcStreamCaptureStatusActive, hggcStreamCaptureStatusInvalidated
 };
-typedef int cudaError_t;
-constexpr int cudaSuccess = 0, cudaErrorUnknown = 999;
-enum cudaMemcpyKind { cudaMemcpyDeviceToHost };
-inline int probe_result = cudaSuccess, cleared_errors = 0;
-inline auto probe_status = cudaStreamCaptureStatusNone;
-inline int cudaStreamIsCapturing(int, cudaStreamCaptureStatus* out) {
+enum hggcError_t { hggcSuccess = 0, hggcErrorUnknown = 999 };
+enum hggcMemcpyKind { hggcMemcpyDeviceToHost };
+inline hggcError_t probe_result = hggcSuccess;
+inline int cleared_errors = 0, runtime_copies = 0;
+inline auto probe_status = hggcStreamCaptureStatusNone;
+inline hggcError_t hggcStreamIsCapturing(hggcStream_t, hggcStreamCaptureStatus* out) {
     *out = probe_status;
     return probe_result;
 }
-inline int cudaGetLastError() { ++cleared_errors; return probe_result; }
-inline const char* cudaGetErrorString(cudaError_t) { return "mock"; }
-inline int cudaMemcpyAsync(void*, const void*, std::size_t, cudaMemcpyKind, int) { return cudaSuccess; }
-inline int cudaStreamSynchronize(int) { return cudaSuccess; }
+inline hggcError_t hggcGetLastError() { ++cleared_errors; return probe_result; }
+inline const char* hggcGetErrorString(hggcError_t) { return "mock"; }
+inline hggcError_t hggcMemcpyAsync(void* dst, const void* src, std::size_t bytes,
+                                  hggcMemcpyKind, hggcStream_t) {
+    ++runtime_copies;
+    std::memcpy(dst, src, bytes);
+    return hggcSuccess;
+}
+inline hggcError_t hggcStreamSynchronize(hggcStream_t) { return hggcSuccess; }
 ''')
             (tmp / "c10/cuda/CUDAGuard.h").write_text(r'''
 #pragma once
@@ -414,19 +425,19 @@ int main() {
     };
     assert(emit().find("cu_seqlens_q:[0,2,4]") != std::string::npos);
     assert(host_copies == 1);
-    for (auto state : {cudaStreamCaptureStatusActive, cudaStreamCaptureStatusInvalidated}) {
+    for (auto state : {hggcStreamCaptureStatusActive, hggcStreamCaptureStatusInvalidated}) {
         host_copies = 0;
         probe_status = state;
         assert(emit().find("cu_seqlens_q:") == std::string::npos);
-        assert(host_copies == 0);
+        assert(host_copies == 0 && runtime_copies == 0);
     }
     host_copies = 0;
-    probe_status = cudaStreamCaptureStatusNone;
-    probe_result = cudaErrorUnknown;
+    probe_status = hggcStreamCaptureStatusNone;
+    probe_result = hggcErrorUnknown;
     assert(emit().find("cu_seqlens_q:") == std::string::npos);
-    assert(host_copies == 0 && cleared_errors == 1);
+    assert(host_copies == 0 && runtime_copies == 0 && cleared_errors == 1);
 
-    probe_result = cudaSuccess;
+    probe_result = hggcSuccess;
     const at::Tensor empty_request{0, 2, 2};
     auto tag = generate_ut_tag(2, 2, 128, 128, 4, 8, "bf16", false, &empty_request);
     assert(tag.find("cu_seqlens_q:[0,2,2]") != std::string::npos);

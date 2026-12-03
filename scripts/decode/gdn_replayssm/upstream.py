@@ -37,6 +37,52 @@ def check_source(root):
                     "provenance": "original public API differential, not extracted upstream numerical UT"}
 
 
+def load_conv_scatter(root):
+    """Load only the unchanged, SHA-verified conv scatter dependency closure."""
+    import torch
+    import triton
+    import triton.language as tl
+
+    relative = "python/sglang/kernels/ops/mamba/mamba_state_scatter_triton.py"
+    expected = "457e30c896ea37d38c38b01ed0b77aaf3f88721128b7e36ac668a9dad4f39a91"
+    path = Path(root).expanduser().resolve() / relative
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError("unknown upstream conv scatter source SHA256")
+    source = raw.decode("utf-8")
+    tree = ast.parse(source, filename=str(path))
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    selected, pending = set(), ["fused_conv_window_scatter_with_mask"]
+    while pending:
+        name = pending.pop()
+        if name in selected:
+            continue
+        selected.add(name)
+        pending.extend(node.id for node in ast.walk(functions[name])
+                       if isinstance(node, ast.Name) and node.id in functions
+                       and node.id not in selected)
+    closure = ast.Module([node for node in tree.body
+                          if isinstance(node, ast.FunctionDef) and node.name in selected],
+                         type_ignores=[])
+    name = "_gdn_conv_scatter_" + expected[:16]
+    filename = f"<{name}.py>"
+    module = types.ModuleType(name)
+    module.__file__ = filename
+    module.__dict__.update(torch=torch, triton=triton, tl=tl)
+    linecache.cache[filename] = (len(source), None, source.splitlines(keepends=True), filename)
+    sys.modules[name] = module
+    try:
+        exec(compile(closure, filename, "exec"), module.__dict__)
+    except BaseException:
+        sys.modules.pop(name, None)
+        linecache.cache.pop(filename, None)
+        raise
+    module.PROVENANCE = dict(source_path=str(path), source_commit=SOURCE_COMMIT,
+                             source_sha256=expected, sha_verified=True,
+                             mode="unchanged conv-scatter AST closure")
+    return module
+
+
 def load_upstream(root, *, tf32_supported=False, gfx95_supported=False):
     source, provenance = check_source(root)
     name = "_gdn_replay_upstream_" + SOURCE_SHA256[:16]

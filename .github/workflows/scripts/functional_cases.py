@@ -1,14 +1,12 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 from dataclasses import dataclass
+from pathlib import Path
 
 
+BOARDS = ("OAM-810E", "ZW-M890P")
+ROOT = Path(__file__).resolve().parents[3]
 BASELINE = "38646e904784fbd3beeadafa2b9485dabc5cc09e"
-# GDN models exercised by the decode/prefill CI matrix. Qwen4-Max is the
-# content-identical rename of the former Qwen3.7-Max, so it inherits the same
-# "no cuda reference kernel" and enlarged k_last_mtp timeout handling. The
-# newer Qwen3.8-Flash-Next list ships in caselist/ but is intentionally not
-# onboarded as a CI case here (align-only refresh, no new coverage).
 GDN_MODELS = (
     "Qwen3.5-397B-A17B", "Qwen4-Max",
 )
@@ -27,9 +25,16 @@ class Case:
     report: str = "exit"
     legacy: bool = False
     lists: tuple = ()
+    boards: tuple = BOARDS
+    sample_rows: int = 0
 
 
-def cases():
+def model_lists(phase, family):
+    return tuple(str(path.relative_to(ROOT)) for path in sorted(
+        (ROOT / "caselist" / phase).glob(f"*_{family}_op.list")))
+
+
+def cases(board=None):
     result = []
     for model in GDN_MODELS:
         kernels = ("k_last", "k_last_packed", "k_last_mtp")
@@ -54,17 +59,12 @@ def cases():
     result.extend([
         Case("gdn-noncontiguous-stride", "decode",
              ("scripts/decode/test_gdn_noncontiguous_stride.py",), 900),
-        Case("gdn-replayssm-common", "decode", ("tests/test_gdn_replay_contracts.py", "--device=cuda:0",
-             "--test=test_compact_materialize_preserves_residuals_and_decay_suffix",
-             "--test=test_verify_generic_and_indexed_materialize_are_graph_safe_without_allocations"), 600),
-        Case("gdn-replayssm-sglang", "decode", ("tests/test_gdn_replay.py", "--suite=device", "--device=cuda:0",
-             "--test=test_extended_cursor_base_feeds_verify_and_fold",
-             "--test=test_compact_keeps_value_residual_and_cross_term",
-             "--test=test_graph_replay_restores_mutated_state"), 600),
-        Case("gdn-replayssm-hlm", "decode", ("tests/test_gdn_replay_cached.py", "--device=cuda:0",
-             "--test=test_tp1_t4_packed_and_separate_mixed_inline_fold",
-             "--test=test_inline_adapter_graph_reads_new_counts_and_old_prefix",
-             "--test=test_layered_commit_rejects_work_metadata_aliasing_state"), 600),
+        Case("gdn-replayssm-common", "decode",
+             ("tests/test_gdn_replay_contracts.py", "--device=cuda:0"), 3600),
+        Case("gdn-replayssm-sglang", "decode",
+             ("tests/test_gdn_replay.py", "--suite=device", "--device=cuda:0"), 3600),
+        Case("gdn-replayssm-hlm", "decode",
+             ("tests/test_gdn_replay_cached.py", "--device=cuda:0"), 3600),
         Case("kda-mega-fusion", "decode", ("tests/test_kda_decode_mega.py",
              "--dtype=bf16", f"--caselist={kimi}", "--max-batches=4"), 3600, "markers"),
         Case("kda-mtp-sglang", "decode", ("tests/test_kda_mtp_sglang.py",
@@ -72,6 +72,11 @@ def cases():
              "--bs-cap=64", "--layers=2,4"), 2400, "markers"),
         Case("kda-replayssm-vllm", "decode", ("tests/test_kda_replayssm_vllm.py", "--phase=functional"),
              1800, "markers"),
+        Case("kda-mega-fusion-fp16", "decode",
+             ("scripts/decode/kda_fusion/compare_kda_decode_fusion.py", "--dtype=fp16"), 1200),
+        Case("kda-mtp-windows", "decode", ("tests/test_kda_mtp_sglang.py",
+             f"--caselist={kimi}", "--phase=verify", "--bs-cap=1",
+             "--num-specs=0,1,2,3,4,5,6,7", "--index-dtypes=int32,int64"), 1800, "markers"),
         Case("kda-spec-recurrent", "decode", ("scripts/decode/test_kda_decode.py",), 1200),
         Case("kda-pad-slot", "decode", ("scripts/decode/kda_fusion/test_pad_slot.py",), 900),
         Case("kda-commit-layouts", "decode",
@@ -83,6 +88,26 @@ def cases():
         Case("generated-k-last", "decode", ("tests/test_generated_k_last.py",), 600),
         Case("instrument-graph-capture", "decode",
              ("tests/test_instrument_graph_capture.py",), 1200),
+    ])
+    for kernel in ("k_last", "k_last_packed", "k_last_mtp"):
+        result.append(Case(
+            f"model-tp-{kernel}", "decode",
+            ("tests/test_op_forge.py", f"--kernel={kernel}"), 2400, "markers",
+            lists=model_lists("decode", "gdn") + model_lists("decode", "kda"), sample_rows=2))
+    result.extend([
+        Case("cpu-accuracy-contracts", "decode",
+             ("test_ppu_build.py", "test_kda_build_modes.py", "test_gdn_replay_namespaces.py",
+              "test_accuracy_guards.py", "test_prefill_metrics.py"), 300, "pytest"),
+        Case("instrument-cpu-contract", "decode",
+             ("test_instrument_graph_capture.py",), 120, "pytest"),
+        Case("gdn-replay-common-static", "decode",
+             ("tests/test_gdn_replay_contracts.py", "--static"), 120),
+        Case("gdn-replay-cached-static", "decode",
+             ("tests/test_gdn_replay_cached.py", "--static"), 120),
+        Case("gdn-replay-sglang-static", "decode",
+             ("tests/test_gdn_replay.py", "--suite=static"), 120),
+        Case("gdn-replay-oracle", "decode",
+             ("tests/test_gdn_replay.py", "--suite=oracle", "--device=cpu"), 120),
     ])
     for model in GDN_MODELS:
         result.append(Case(
@@ -112,7 +137,8 @@ def cases():
     ):
         result.append(Case(name, "prefill",
                            (f"scripts/prefill/flashkdapro/private/{script}",),
-                           timeout, "exit", True))
+                           timeout, "exit", True,
+                           boards=("OAM-810E",) if name == "flashkda-tc01-auto-cp" else BOARDS))
     result.extend([
         Case("prefill-instrument-contract", "prefill",
              ("tests/test_prefill_instrument.py",), 120),
@@ -125,11 +151,33 @@ def cases():
         Case("flashqla-cp-planner-contract", "prefill",
              ("scripts/prefill/flashqla/private/test_cp_planner_cpu.py",), 600),
     ])
-    # Real-model gating accuracy gate plus the synthetic CP/state/scheduling
-    # regressions in the same files: full-script pytest run per dev request;
-    # tc01-only cases skip by design on non-tc01 boards.
-    result.append(Case(
-        "real-gate-prefill", "prefill",
-        ("test_kimi_k3_real_gate_prefill.py", "test_qwen38_real_gate_prefill.py"),
-        1800, "pytest"))
-    return result
+    for phase in ("master", "master-short", "master-cp", "prepare-diagonal"):
+        result.append(Case(
+            f"flashkda-{phase}", "prefill",
+            ("tests/test_kda_prefill_flashkdapro.py", f"--phase={phase}"),
+            2400, "markers", boards=("ZW-M890P",)))
+    result.extend([
+        Case("flashkda-default-dispatch", "prefill",
+             ("tests/test_kda_prefill_flashkdapro.py", "--phase=dispatch"), 3600, "markers"),
+        Case("flashkda-model-tp", "prefill", ("tests/test_kda_prefill_flashkdapro.py",
+             "--phase=caselist", "--tp=1,2,4,8,16,32"), 1800, "markers"),
+        Case("flashqla-canonical", "prefill",
+             ("scripts/prefill/flashqla/e2e_acc_full.py",), 3600),
+        Case("flashqla-model-tp", "prefill",
+             ("tests/test_op_forge_prefill.py", "--state-dtype=both"), 2400, "markers",
+             lists=model_lists("prefill", "gdn"), sample_rows=2),
+        Case("real-gate-kimi-prefill", "prefill",
+             ("test_kimi_k3_real_gate_prefill.py",), 1800, "pytest"),
+        Case("real-gate-qwen-prefill", "prefill",
+             ("test_qwen38_real_gate_prefill.py",), 1800, "pytest"),
+    ])
+    for mode, extra in (("device", ("--kda-exact-b1-cu",)),
+                        ("trusted", ("--kda-trusted-host-offsets",))):
+        result.append(Case(
+            f"kda-model-tp-serving-{mode}", "prefill",
+            ("scripts/prefill/generalized_prefill_replay.py", "--family=kda",
+             "--mode=accuracy", "--reference=fla", "--kda-indexed-state", *extra),
+            2400, "jsonl", lists=model_lists("prefill", "kda"), sample_rows=2))
+    result.append(Case("kda-prefill-tc02", "prefill",
+                       ("test_kda_prefill_tc02.py",), 1800, "pytest", boards=("ZW-M890P",)))
+    return [case for case in result if board is None or board in case.boards]

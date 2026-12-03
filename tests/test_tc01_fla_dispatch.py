@@ -111,6 +111,8 @@ class DispatchTests(unittest.TestCase):
         self.addCleanup(modules.stop)
         torch = types.ModuleType('torch')
         torch.Tensor = HostTensor
+        torch.dtype = type('dtype', (), {})
+        torch.float32, torch.bfloat16 = 'torch.float32', 'torch.bfloat16'
         torch.int32, torch.int64 = 'torch.int32', 'torch.int64'
         torch.cuda = types.SimpleNamespace(
             get_device_capability=Mock(return_value=(8, 0)),
@@ -167,6 +169,16 @@ class DispatchTests(unittest.TestCase):
         with patch.object(self.ops._sanity, 'offsets', side_effect=AssertionError('illegal offsets')):
             with self.assertRaisesRegex(AssertionError, 'illegal offsets'):
                 self.package.flashkda_fwd(*self.inputs(), cu_seqlens=cu)
+
+    def test_resident_precision_selectors_are_removed(self):
+        for name, value in (('state_accum_dtype', self.torch.bfloat16),
+                            ('state_accum_dtype', self.torch.float32),
+                            ('state_accum_dtype', None),
+                            ('state_accum_fp32', False)):
+            with self.subTest(name=name, value=value):
+                with self.assertRaisesRegex(TypeError, 'unexpected keyword argument'):
+                    self.package.flashkda_fwd(*self.inputs(), **{name: value})
+        self.torch.cuda.get_device_capability.assert_not_called()
         self.legacy.assert_not_called()
 
     def test_default_and_empty_use_rules_for_both_backends(self):

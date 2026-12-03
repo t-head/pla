@@ -47,9 +47,7 @@ The generalized replay is opt-in because it is a long-running exhaustive gate::
       --generalized-gdn-shard-index 0 \
       --generalized-gdn-output /tmp/gdn-accuracy-shard0.jsonl
 
-Gate: primary O comparison uses the pla prefill kernels; the numpy reference is
-retained for failure/debug localization and final-state diagnostics when the
-kernel path does not expose ht.
+Gate: output and final state are checked against the FP32 Torch reference; --debug-numpy enables extra CPU diagnostics without affecting the verdict.
 """
 # The pure-torch oracle is an internal test dependency, not an installed API.
 import argparse
@@ -94,6 +92,10 @@ EXPECTED_GDN_RECORDS = 20_890
 def parse_cli_args(argv=None):
     parser = argparse.ArgumentParser(
         description="FlashQLA canonical and generalized-list E2E accuracy",
+    )
+    parser.add_argument(
+        "--debug-numpy", action="store_true",
+        help="Run the slow CPU NumPy diagnostic reference; it does not affect the accuracy verdict.",
     )
     parser.add_argument(
         "--generalized-gdn", choices=("off", "append", "only"), default="off",
@@ -352,6 +354,7 @@ def run_e2e(
     compare_no_cp=False,
     expected_fallback=None,
     seed=42,
+    debug_numpy=False,
 ):
     """Run full pipeline E2E and compare primarily against the vendored FlashQLA
     torch reference (ref_gdr).
@@ -365,7 +368,7 @@ def run_e2e(
 
     if fast_decay and slow_decay:
         raise ValueError("fast_decay and slow_decay are mutually exclusive")
-    if expected_fallback not in (None, "zero", "nonzero", "serial"):
+    if expected_fallback not in (None, "cp", "zero", "nonzero", "serial"):
         raise ValueError(f"invalid expected_fallback: {expected_fallback}")
 
     q = (torch.randn(1, seq_len, Hg, DK, device=dev) * 0.1).to(dtype)
@@ -416,7 +419,7 @@ def run_e2e(
     # ht. It is GVA-native, so q/k keep their Hg heads (no repeat_interleave).
     o_ref, ht_ref = official_ref(q, k, v, g, beta, scale, h0=h0)
 
-    # Check fallback_mask if CP active
+    # This legacy warmup diagnostic is not the production full-history fallback mask.
     fb_sum = -1
     if use_cp:
         nw, fb = flashqla_cute.get_warmup_chunks(
@@ -432,18 +435,19 @@ def run_e2e(
     ht_cos, ht_rel, ht_finite = tensor_metrics(ht_c_t, ht_r_t)
     ht_primary = True
 
-    # Numpy debug reference: not the primary gate, but printed when useful for
-    # diagnosing whether a failure is FLA/CuTe mismatch or algorithm-local.
-    k_np = k[0].float().cpu().numpy(); beta_np = beta[0].cpu().numpy()
-    A_ref = ref_kkt(k_np, beta_np, seq_len, H, Hg)
-    h0_np = h0[0].cpu().numpy() if use_h0 else None
-    o_np, ht_np = ref_fused_fwd(
-        q[0].float().cpu().numpy(), k_np, v[0].float().cpu().numpy(),
-        A_ref, beta_np, g_cum[0].cpu().numpy(), seq_len, H, Hg, scale, h0_np)
-    o_np_t = torch.from_numpy(o_np).reshape(1, seq_len, H, DV)
-    ht_np_t = torch.from_numpy(ht_np).reshape(1, H, DK, DV)
-    dbg_o_cos, dbg_o_rel, _ = tensor_metrics(o_c_t.cpu(), o_np_t)
-    dbg_ht_cos, dbg_ht_rel, _ = tensor_metrics(ht_c_t.cpu(), ht_np_t)
+    numpy_s = ""
+    if debug_numpy:
+        k_np = k[0].float().cpu().numpy(); beta_np = beta[0].cpu().numpy()
+        A_ref = ref_kkt(k_np, beta_np, seq_len, H, Hg)
+        h0_np = h0[0].cpu().numpy() if use_h0 else None
+        o_np, ht_np = ref_fused_fwd(
+            q[0].float().cpu().numpy(), k_np, v[0].float().cpu().numpy(),
+            A_ref, beta_np, g_cum[0].cpu().numpy(), seq_len, H, Hg, scale, h0_np)
+        o_np_t = torch.from_numpy(o_np).reshape(1, seq_len, H, DV)
+        ht_np_t = torch.from_numpy(ht_np).reshape(1, H, DK, DV)
+        dbg_o_cos, dbg_o_rel, _ = tensor_metrics(o_c_t.cpu(), o_np_t)
+        dbg_ht_cos, dbg_ht_rel, _ = tensor_metrics(ht_c_t.cpu(), ht_np_t)
+        numpy_s = f"np_o_cos={dbg_o_cos:.5f} np_o_rel={dbg_o_rel:.2e} "
 
     # BF16 has a 7.8125e-3 unit roundoff near one. Keep the stricter FP16 gate,
     # but allow one BF16 quantization step plus margin for the CP reordering.
@@ -454,7 +458,9 @@ def run_e2e(
         so_cos, so_rel, so_finite, sh_cos, sh_rel, sh_finite = serial_metrics
         ok = ok and so_finite and so_cos > REF_COS_MIN and so_rel < rel_max
         ok = ok and sh_finite and sh_cos > REF_COS_MIN and sh_rel < rel_max
-    if expected_fallback == "zero":
+    if expected_fallback == "cp":
+        ok = ok and use_cp
+    elif expected_fallback == "zero":
         ok = ok and use_cp and fb_sum == 0
     elif expected_fallback == "nonzero":
         ok = ok and use_cp and fb_sum > 0
@@ -477,12 +483,13 @@ def run_e2e(
           f"dtype={dtype_s}{h0_s}{fd_s}{sd_s} | "
           f"cp_batch={cp_batch:>2} o_ref_cos={o_cos:.5f} o_ref_rel={o_rel:.2e} "
           f"ht_ref_cos={ht_cos:.5f} ht_ref_rel={ht_rel:.2e} "
-          f"{serial_s}np_o_cos={dbg_o_cos:.5f} np_o_rel={dbg_o_rel:.2e} "
-          f"fb={fb_sum} "
+          f"{serial_s}{numpy_s}"
+          f"legacy_warmup_fb={fb_sum} "
           f"{'PASS' if ok else 'FAIL'}")
     if not ok:
-        print(f"    debug numpy: o_cos={dbg_o_cos:.6f} o_rel={dbg_o_rel:.3e} "
-              f"ht_cos={dbg_ht_cos:.6f} ht_rel={dbg_ht_rel:.3e}")
+        if debug_numpy:
+            print(f"    debug numpy: o_cos={dbg_o_cos:.6f} o_rel={dbg_o_rel:.3e} "
+                  f"ht_cos={dbg_ht_cos:.6f} ht_rel={dbg_ht_rel:.3e}")
         print(
             "    finite/max: "
             f"o={torch.isfinite(o_c_t).float().mean().item():.3f}/"
@@ -650,7 +657,7 @@ if __name__ == "__main__":
         (16, 2), (12, 4), (8, 4), (8, 2), (8, 1), (6, 2), (4, 2),
     ]
     for (H, Hg) in DISPATCH_COMBOS:
-        ok = run_e2e(2048, H, Hg)
+        ok = run_e2e(2048, H, Hg, debug_numpy=args.debug_numpy)
         results.append(("dispatch", 2048, H, Hg, ok))
         all_ok &= ok
 
@@ -674,7 +681,7 @@ if __name__ == "__main__":
         (8192, 64, 8),
     ]
     for (T, H, Hg) in GVA_CASES:
-        ok = run_e2e(T, H, Hg)
+        ok = run_e2e(T, H, Hg, debug_numpy=args.debug_numpy)
         results.append(("gva", T, H, Hg, ok))
         all_ok &= ok
 
@@ -682,13 +689,13 @@ if __name__ == "__main__":
     print("\n" + "=" * 80)
     print("SECTION 3: CP/serial dispatch validation (fast-decay gates)")
     print("=" * 80)
-    CP_CASES = [
-        # H16 activates CP on both tc01 and tc02 at these lengths.
-        (8192, 16, 8, torch.float16, "zero"),
-        (16384, 16, 8, torch.float16, "zero"),
-        (32768, 16, 8, torch.float16, "zero"),
-    ]
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    cp_path = "cp" if (int(props.major), int(props.minor)) == (8, 9) else "serial"
+    CP_CASES = [
+        (8192, 16, 8, torch.float16, cp_path),
+        (16384, 16, 8, torch.float16, cp_path),
+        (32768, 16, 8, torch.float16, cp_path),
+    ]
     if (int(props.major), int(props.minor)) == (8, 9):
         CP_CASES += [
             (8192, 32, 16, torch.float16, "serial"),
@@ -704,6 +711,7 @@ if __name__ == "__main__":
             fast_decay=True,
             expected_fallback=expected_path,
             dtype=dtype,
+            debug_numpy=args.debug_numpy,
         )
         results.append(("cp", T, H, Hg, ok))
         all_ok &= ok
@@ -718,7 +726,7 @@ if __name__ == "__main__":
         (8192, 16, 8),   # with CP + h0
     ]
     for (T, H, Hg) in H0_CASES:
-        ok = run_e2e(T, H, Hg, use_h0=True)
+        ok = run_e2e(T, H, Hg, use_h0=True, debug_numpy=args.debug_numpy)
         results.append(("h0", T, H, Hg, ok))
         all_ok &= ok
 
@@ -744,7 +752,7 @@ if __name__ == "__main__":
         (17,   16, 8,  False),  # shorter than one chunk: smem never written before
     ]
     for (T, H, Hg, fd) in TAIL_CASES:
-        ok = run_e2e(T, H, Hg, fast_decay=fd)
+        ok = run_e2e(T, H, Hg, fast_decay=fd, debug_numpy=args.debug_numpy)
         results.append(("tail", T, H, Hg, ok))
         all_ok &= ok
 
