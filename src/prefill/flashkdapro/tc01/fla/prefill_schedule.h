@@ -50,7 +50,8 @@ constexpr PrefillSchedule select_prefill_schedule(int heads, int sequences, int 
     const bool packed = (heads == 4 && tokens >= 2049 && tokens <= 12287) ||
         ((heads == 12 || heads == 16) && tokens <= 8191) ||
         (heads >= 24 && tokens <= 512) || (heads == 32 && fused_front);
-    return {ShortPrefill::None, packed ? PackedPrefill::Bv32 : PackedPrefill::None,
+    const auto packed_tile = heads == 4 ? PackedPrefill::Bv16 : PackedPrefill::Bv32;
+    return {ShortPrefill::None, packed ? packed_tile : PackedPrefill::None,
             fused_front, wide_h3 || wide_h12};
   }
 

@@ -523,6 +523,26 @@ int main() {
   assert(!select_prefill_schedule(3, 1, 1345).wide_inter);
   assert(select_prefill_schedule(12, 1, 242).wide_inter);
   assert(select_prefill_schedule(4, 1, 242).fused_front);
+  for (int t : {2049, 2112, 4095, 4096, 4097, 4968, 8191, 8192, 8193, 12287}) {
+    const auto schedule = select_prefill_schedule(4, 1, t);
+    assert(schedule.short_path == ShortPrefill::None);
+    assert(schedule.packed == PackedPrefill::Bv16);
+    assert(schedule.fused_front == (t <= 8192));
+    assert(!schedule.wide_inter && !schedule.packed_tokens);
+    assert(!select_cp(Arguments{std::vector<int64_t>{0, t}}, {1, 4, t}, {true}).active());
+  }
+  for (int t : {2048, 12288, 16384, 32768})
+    assert(select_prefill_schedule(4, 1, t).packed == PackedPrefill::None);
+  assert(select_prefill_schedule(4, 1, 194).short_path == ShortPrefill::Prepared);
+  assert(select_prefill_schedule(4, 1, 195).packed == PackedPrefill::None);
+  for (int h : {12, 16}) {
+    for (int t : {2049, 4968, 8191})
+      assert(select_prefill_schedule(h, 1, t).packed == PackedPrefill::Bv32);
+  }
+  for (int h : {3, 6, 8, 24, 32, 48, 64, 96})
+    assert(select_prefill_schedule(h, 1, 4968).packed == PackedPrefill::None);
+  assert(select_prefill_schedule(4, 2, 4968).packed == PackedPrefill::Bv16);
+  assert(select_prefill_schedule(4, 3, 4968).packed == PackedPrefill::Bv32);
   assert(select_prefill_schedule(8, 3, 1024).packed == PackedPrefill::Bv16);
   assert(select_prefill_schedule(8, 3, 1025).packed == PackedPrefill::Bv32);
   assert(select_prefill_schedule(96, 9, 4096).packed_tokens);
