@@ -163,6 +163,148 @@ def test_tc01_live_initial_matches_snapshot(monkeypatch, heads, key_heads, offse
     assert torch.equal(candidate_pool.view(torch.int32), reference_pool.view(torch.int32))
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a PPU device")
+@pytest.mark.parametrize("heads,key_heads,lengths,state_dtype,indexed", [
+    (8, 1, (1094, 874, 954, 1075, 1, 1, 1, 1, 1), torch.float32, True),
+    (8, 1, (1, 1, 1, 1, 1, 1094, 874, 954, 1075), torch.float32, True),
+    (8, 1, (1, 1, 1, 1, 1, 1094, 874, 954, 1075), torch.bfloat16, True),
+    (8, 1, (1094, 874, 954, 1075, 1, 1, 1, 1, 1), torch.float32, False),
+    (8, 1, (1, 1, 1, 1, 1, 1094, 874, 954, 1075), torch.float32, False),
+    (8, 1, (0, 1, 0, 121, 799), torch.float32, True),
+    (32, 4, (1, 1, 1, 320, 160, 1344), torch.float32, True),
+    (32, 4, (1, 1, 1, 194, 160, 704), torch.float32, True),
+], ids=[
+    "pnd-p-first-fp32",
+    "pnd-d-first-fp32",
+    "pnd-d-first-bf16",
+    "pnd-p-first-legacy",
+    "pnd-d-first-legacy",
+    "mixed-with-empty-rows",
+    "h32-vd-inplace-d-first-remapped",
+    "h32-vd-inplace-short-fallback",
+])
+@torch.inference_mode()
+def test_tc01_mixed_batch_cta_order_matches_single_sequence(
+    heads, key_heads, lengths, state_dtype, indexed,
+):
+    device = torch.cuda.get_device_properties(0)
+    if (device.major, device.minor, device.multi_processor_count) != (8, 0, 64):
+        pytest.skip("tc01 CTA ordering test requires 64-CU tc01")
+    offsets = [0]
+    for length in lengths:
+        offsets.append(offsets[-1] + length)
+    raw_cu = tuple(offsets)
+    total = raw_cu[-1]
+    cu = torch.tensor(raw_cu, dtype=torch.int32, device="cuda")
+
+    torch.manual_seed(20261202)
+    qkv = torch.randn((total, (2 * key_heads + heads) * D), dtype=torch.bfloat16, device="cuda") * 0.1
+    raw_a = torch.randn((total, heads), dtype=torch.bfloat16, device="cuda") * 0.1
+    raw_b = torch.randn((total, heads), dtype=torch.bfloat16, device="cuda") * 0.1
+    a_log = torch.zeros(heads, dtype=torch.float32, device="cuda")
+    dt_bias = torch.zeros(heads, dtype=torch.float32, device="cuda")
+
+    num_seqs = len(lengths)
+    pool_size = num_seqs + 3
+    slots = [pool_size - 1 - i for i in range(num_seqs)]
+    indices = torch.tensor(slots, dtype=torch.int32, device="cuda") if indexed else None
+    base_pool = torch.randn((pool_size, heads, D, D), dtype=state_dtype, device="cuda") * 0.02
+    packed_pool = base_pool.clone() if indexed else base_pool[:num_seqs].clone()
+
+    _, _, packed_out, _, packed_ht = gdn_prefill_packed_qkv_fwd(
+        qkv, raw_a, raw_b, a_log, dt_bias, cu,
+        num_qk_heads=key_heads, num_v_heads=heads,
+        initial_state=packed_pool, initial_state_indices=indices,
+        output_final_state=not indexed, raw_cu_seqlens=raw_cu, auto_cp=False,
+    )
+
+    for i, length in enumerate(lengths):
+        start, end = raw_cu[i], raw_cu[i + 1]
+        if length == 0:
+            if indexed:
+                assert torch.equal(packed_pool[slots[i]], base_pool[slots[i]])
+            continue
+        single_cu = torch.tensor([0, length], dtype=torch.int32, device="cuda")
+        single_pool = (
+            base_pool[slots[i]:slots[i] + 1].clone()
+            if indexed
+            else base_pool[i:i + 1].clone()
+        )
+        single_idx = torch.zeros(1, dtype=torch.int32, device="cuda") if indexed else None
+        _, _, single_out, _, single_ht = gdn_prefill_packed_qkv_fwd(
+            qkv[start:end].contiguous(),
+            raw_a[start:end].contiguous(),
+            raw_b[start:end].contiguous(),
+            a_log, dt_bias, single_cu,
+            num_qk_heads=key_heads, num_v_heads=heads,
+            initial_state=single_pool, initial_state_indices=single_idx,
+            output_final_state=not indexed, raw_cu_seqlens=(0, length), auto_cp=False,
+        )
+        assert torch.equal(packed_out[:, start:end], single_out)
+        if indexed:
+            assert torch.equal(packed_pool[slots[i]], single_pool[0])
+        else:
+            assert torch.equal(packed_ht[i], single_ht[0])
+
+    if indexed:
+        untouched = [s for s in range(pool_size) if s not in slots]
+        assert torch.equal(packed_pool[untouched], base_pool[untouched])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a PPU device")
+@pytest.mark.parametrize("offsets", [
+    (0, 600, 750, 751, 752),
+    (0, 1, 2, 152, 752),
+], ids=["p-first", "d-first"])
+@torch.inference_mode()
+def test_tc01_mixed_batch_cta_order_graph_replay(offsets):
+    heads, key_heads = 8, 1
+    total = offsets[-1]
+    cu = torch.tensor(offsets, dtype=torch.int32, device="cuda")
+    slots = torch.tensor([4, 2, 1, 0], dtype=torch.int32, device="cuda")
+
+    torch.manual_seed(20261203)
+    qkv = torch.randn((total, (2 * key_heads + heads) * D), dtype=torch.bfloat16, device="cuda") * 0.1
+    raw_a = torch.randn((total, heads), dtype=torch.bfloat16, device="cuda") * 0.1
+    raw_b = torch.randn((total, heads), dtype=torch.bfloat16, device="cuda") * 0.1
+    a_log = torch.zeros(heads, dtype=torch.float32, device="cuda")
+    dt_bias = torch.zeros(heads, dtype=torch.float32, device="cuda")
+    base_pool = torch.randn((6, heads, D, D), dtype=torch.float32, device="cuda") * 0.02
+    graph_pool = base_pool.clone()
+
+    def forward(pool):
+        return gdn_prefill_packed_qkv_fwd(
+            qkv, raw_a, raw_b, a_log, dt_bias, cu,
+            num_qk_heads=key_heads, num_v_heads=heads,
+            initial_state=pool, initial_state_indices=slots,
+            output_final_state=False, raw_cu_seqlens=offsets, auto_cp=False,
+        )[2]
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        forward(graph_pool)
+    stream.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured_out = forward(graph_pool)
+    torch.cuda.current_stream().wait_stream(stream)
+
+    for seed in (20261204, 20261205):
+        torch.manual_seed(seed)
+        qkv.copy_(torch.randn_like(qkv) * 0.1)
+        raw_a.copy_(torch.randn_like(raw_a) * 0.1)
+        raw_b.copy_(torch.randn_like(raw_b) * 0.1)
+        base_pool.copy_(torch.randn_like(base_pool) * 0.02)
+        graph_pool.copy_(base_pool)
+        graph.replay()
+        eager_pool = base_pool.clone()
+        eager_out = forward(eager_pool)
+        assert torch.equal(captured_out, eager_out)
+        assert torch.equal(graph_pool, eager_pool)
+
+
 def _metrics(actual, expected):
     actual = actual.float().flatten()
     expected = expected.float().flatten()

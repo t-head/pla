@@ -89,6 +89,7 @@
 #else
   int seq_idx = blockIdx.x;
   int head_idx = blockIdx.y;
+  bool mapped = false;
   if constexpr (H == 16 && Hg == 2 && NGRP == 2) {
     if (cp_seq_map == nullptr && (batch_size == 2 || batch_size == 3) &&
         cu_seqlens[batch_size] >= 16384 && cu_seqlens[batch_size] <= 32768) {
@@ -107,6 +108,32 @@
           rank += lengths[j] > lengths[i] || (lengths[j] == lengths[i] && j < i);
         if (rank == ordinal) seq_idx = i;
       }
+      mapped = true;
+    }
+  }
+  if (!mapped && batch_size > 1) {
+    // On tc01 (20 TFU-equipped CUs, 2 resident CTAs/CU), interleaving short
+    // decode/tail CTAs with long prefill CTAs leaves a CU's second slot idle
+    // after the short CTA exits until the long CTA finishes. Map CTAs
+    // head-major in O(1) when endpoints show length asymmetry (long end
+    // >= 1.5x the short end and > 256 tokens for H <= 16, or > 1280 tokens
+    // for H > 16 to keep short high-head batches in sequence-major order),
+    // excluding H=6/B=7 (42 CTAs = 40+2) whose 2-CTA wave-2 spillover
+    // regresses under head-major grouping. Reverse sequence order when the
+    // batch starts shorter than it ends so long sequences dispatch first
+    // without regressing balanced prefill batches.
+    const int first_len = cu_seqlens[1] - cu_seqlens[0];
+    const int last_len = cu_seqlens[batch_size] - cu_seqlens[batch_size - 1];
+    const bool rev = first_len < last_len;
+    const int lo = rev ? first_len : last_len;
+    const int hi = rev ? last_len : first_len;
+    constexpr int min_long_len = (H <= 16) ? 256 : 1280;
+    if (!(H == 6 && batch_size == 7) &&
+        hi > min_long_len && 2 * hi >= 3 * max(lo, 1)) {
+      const int task = int(blockIdx.y) * int(gridDim.x) + int(blockIdx.x);
+      const int ordinal = task / H;
+      head_idx = task % H;
+      seq_idx = rev ? (batch_size - 1 - ordinal) : ordinal;
     }
   }
 #endif
