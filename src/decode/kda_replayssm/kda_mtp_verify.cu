@@ -179,7 +179,7 @@ using pla::kda_mtp::OnormArgs;
 // The trailing pack carries only the active mode argument. SGLang plain
 // takes no extra argument, SGLang norm modes take OnormArgs, and native
 // replay takes NativeVerify with plain output.
-enum class Out { kPlain, kNorm, kStage, kStageWindow16, kNormPrefetch4, kNormWide256, kNormWide256Prefetch4, kNormSinglePass4, kPlainSinglePass4, kPlainPacked6, kPlainTile6, kPlainTc02S4, kNormTc02S4, kNormTc02S2, kNormTc02S8Eager };
+enum class Out { kPlain, kNorm, kStage, kStageWindow16, kNormPrefetch4, kNormWide256, kNormWide256Prefetch4, kNormSinglePass4, kPlainSinglePass4, kPlainPacked6, kPlainTile6, kPlainTc02S4, kNormTc02S4, kNormTc02S2, kNormTc02S8Eager, kPlainTc02S3, kStageTc02S8 };
 
 template <typename T, bool ENABLED, typename... Args>
 __device__ __forceinline__ T verify_arg(const Args&... args) {
@@ -788,9 +788,11 @@ __global__ __launch_bounds__((MODE == Out::kNormWide256 || MODE == Out::kNormWid
   static_assert(!NATIVE || MODE == Out::kPlain, "native replay emits plain output");
   constexpr bool tc02_s4 = MODE == Out::kPlainTc02S4 || MODE == Out::kNormTc02S4;
   constexpr bool tc02_s2 = MODE == Out::kNormTc02S2;
+  constexpr bool tc02_s3 = MODE == Out::kPlainTc02S3;
   constexpr bool tc02_s8 = MODE == Out::kNormTc02S8Eager;
-  constexpr bool tc02_packed = tc02_s2 || tc02_s8;
-  constexpr bool tc02_fast = tc02_s4 || tc02_s2 || tc02_s8;
+  constexpr bool tc02_s8_stage = MODE == Out::kStageTc02S8;
+  constexpr bool tc02_packed = tc02_s2 || tc02_s3 || tc02_s8 || tc02_s8_stage;
+  constexpr bool tc02_fast = tc02_s4 || tc02_packed;
   constexpr bool tc02_fast_norm = MODE == Out::kNormTc02S4 || tc02_s2 || tc02_s8;
   if constexpr (MODE == Out::kPlainPacked6 || tc02_packed) {
     const long channels = static_cast<long>(H) * DIM;
@@ -806,16 +808,22 @@ __global__ __launch_bounds__((MODE == Out::kNormWide256 || MODE == Out::kNormWid
     strides.replay.beta.row = 16L * H;
     L = 16;
   }
-  constexpr bool plain = MODE == Out::kPlain || MODE == Out::kPlainSinglePass4 || MODE == Out::kPlainPacked6 || MODE == Out::kPlainTile6 || MODE == Out::kPlainTc02S4;
+  constexpr bool plain = MODE == Out::kPlain || MODE == Out::kPlainSinglePass4 || MODE == Out::kPlainPacked6 || MODE == Out::kPlainTile6 || MODE == Out::kPlainTc02S4 || tc02_s3;
   static_assert(!tc02_s4 ||
                 (STEPS == 4 && VS == 1 && !EAGER && !NATIVE && sizeof(StateT) == sizeof(float)),
                 "tc02 four-step lazy float projection");
   static_assert(!tc02_s2 ||
                 (STEPS == 2 && VS == 1 && !EAGER && !NATIVE && sizeof(StateT) == sizeof(float)),
                 "tc02 two-step lazy float norm projection");
+  static_assert(!tc02_s3 ||
+                (STEPS == 3 && VS == 2 && !EAGER && !NATIVE && sizeof(StateT) == sizeof(float)),
+                "tc02 three-step split-2 packed plain float projection");
   static_assert(!tc02_s8 ||
                 (STEPS == 8 && VS == 1 && EAGER && !NATIVE && sizeof(StateT) == sizeof(float)),
                 "tc02 eight-step eager float norm projection");
+  static_assert(!tc02_s8_stage ||
+                (STEPS == 8 && VS == 8 && !EAGER && !NATIVE && sizeof(StateT) == sizeof(float)),
+                "tc02 eight-step split-8 staged float projection");
   static_assert(sizeof...(Args) == (NATIVE || !plain ? 1 : 0),
                 "verify takes only the argument for its active layout or epilogue");
   const auto native = verify_arg<NativeVerify, NATIVE>(args...);
@@ -935,7 +943,7 @@ __global__ __launch_bounds__((MODE == Out::kNormWide256 || MODE == Out::kNormWid
         native.precision_flags[((long)n * H + h) * 4 + tid] = 0;
     }
     for (int i = tid; i < (NATIVE ? n_tok : STEPS) * ROWS; i += PROJECTION_THREADS) {
-      if constexpr (MODE == Out::kStage)
+      if constexpr (MODE == Out::kStage || MODE == Out::kStageTc02S8)
         onorm.staging[(long)(bos + i / ROWS) * H * DIM + h * DIM + row0 + i % ROWS] =
             0.f;
       else
@@ -1104,6 +1112,8 @@ __global__ __launch_bounds__((MODE == Out::kNormWide256 || MODE == Out::kNormWid
       int row = 0;
       if constexpr (STEPS == 2) {
         row = (i >= 1);
+      } else if constexpr (STEPS == 3) {
+        row = (i >= 1) + (i >= 3);
       } else if constexpr (STEPS == 4) {
         row = (i >= 1) + (i >= 3) + (i >= 6);
       } else if constexpr (STEPS == 8) {
@@ -1386,7 +1396,7 @@ __global__ __launch_bounds__((MODE == Out::kNormWide256 || MODE == Out::kNormWid
   for (int i = tid; i < STEPS * ROWS; i += 128) {
     const int step = i / ROWS, r = i % ROWS;
     if (step < n_tok) {
-      if constexpr (MODE == Out::kStage)
+      if constexpr (MODE == Out::kStage || MODE == Out::kStageTc02S8)
         onorm.staging[(long)(bos + step) * H * DIM + h * DIM + row0 + r] =
             stage[step][r];
       else
@@ -1925,7 +1935,17 @@ void launch_verify_typed(
           }
         }
         PLA_VERIFY_STEPS_LAUNCH(2); break;
-      case 3: PLA_VERIFY_STEPS_LAUNCH(3); break;
+      case 3:
+        if constexpr (std::is_same_v<StateT, float>) {
+          if (tc02_39cu && !norm && split == 2 && float_aligned_l16 &&
+              verify_split_override() == 0 && verify_eager_override() == 0 &&
+              steps_packed(H, 3, strides)) {
+            verify_steps_kernel<3, 2, false, Out::kPlainTc02S3, false, StateT>
+                <<<dim3(H, N, 2), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);
+            break;
+          }
+        }
+        PLA_VERIFY_STEPS_LAUNCH(3); break;
       case 4:
         if constexpr (sizeof(StateT) == sizeof(float)) {
           const int64_t ctas = static_cast<int64_t>(H) * N;
@@ -1995,6 +2015,13 @@ void launch_verify_typed(
       case 8:
         if constexpr (sizeof(StateT) == sizeof(float)) {
           const int64_t ctas = static_cast<int64_t>(H) * N;
+          if (tc02_39cu && norm && split == 8 && float_aligned_l16 &&
+              verify_split_override() == 0 && verify_eager_override() == 0 &&
+              steps_packed(H, 8, strides)) {
+            verify_steps_kernel<8, 8, false, Out::kStageTc02S8, false, StateT, OnormArgs>
+                <<<dim3(H, N, 8), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
+            break;
+          }
           if (tc02_39cu && norm && split == 1 && float_aligned_l16 &&
               steps_packed(H, 8, strides) && onorm.gate_stride == static_cast<long>(H) * DIM &&
               verify_steps_eager_tc02<8>(ctas, norm, device, tc02_39cu, float_aligned_l16)) {
