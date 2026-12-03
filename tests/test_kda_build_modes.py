@@ -210,6 +210,61 @@ class ReplaySSMBenchmarkTests(unittest.TestCase):
         self.assertEqual(payload["extension"], "isolated/_C.so")
         self.assertEqual(payload["eager"], payload["graph"])
 
+    def test_verify_layout_symbol_probe_handles_missing_kineto_cuda(self):
+        import re
+
+        path = ROOT / "scripts/decode/kda_mtp_sglang/test_verify_layouts.py"
+        tree = ast.parse(path.read_text())
+        wanted = {"kineto_cuda_available", "assert_dispatched_kernel"}
+        functions = [node for node in tree.body
+                     if isinstance(node, ast.FunctionDef) and node.name in wanted]
+
+        def load(supported, events=None, kineto=True):
+            calls = []
+
+            class Profile:
+                def __init__(self, activities):
+                    calls.append(("profile", activities))
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def events(self):
+                    return [SimpleNamespace(name=name) for name in (events or [])]
+
+            activities = SimpleNamespace(CPU="cpu", CUDA="cuda")
+            torch = SimpleNamespace(
+                autograd=SimpleNamespace(kineto_available=lambda: kineto),
+                cuda=SimpleNamespace(synchronize=lambda: calls.append(("sync",))),
+                profiler=SimpleNamespace(
+                    ProfilerActivity=activities,
+                    supported_activities=lambda: set(supported),
+                    profile=Profile,
+                ),
+            )
+            ns = {"torch": torch, "re": re}
+            exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), ns)
+            return ns, calls
+
+        ns, calls = load({"cpu"})
+        self.assertFalse(ns["kineto_cuda_available"]())
+        self.assertFalse(ns["assert_dispatched_kernel"](
+            lambda: calls.append(("invoke",)), r"verify_steps_kernel"))
+        self.assertEqual(calls, [])
+
+        ns, calls = load({"cpu", "cuda"}, events=["verify_steps_kernel<2, 1, false, Out::kNormTc02S2, false, float>"])
+        self.assertTrue(ns["kineto_cuda_available"]())
+        self.assertTrue(ns["assert_dispatched_kernel"](
+            lambda: calls.append(("invoke",)), r"verify_steps_kernel<2,\s*1,"))
+        self.assertEqual(calls, [("profile", ["cuda"]), ("invoke",), ("sync",)])
+
+        ns, _ = load({"cpu", "cuda"}, events=["other_kernel"])
+        with self.assertRaises(AssertionError):
+            ns["assert_dispatched_kernel"](lambda: None, r"verify_steps_kernel<2,\s*1,")
+
 
 if __name__ == "__main__":
     unittest.main()

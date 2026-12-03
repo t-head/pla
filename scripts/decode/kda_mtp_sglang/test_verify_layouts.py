@@ -57,6 +57,30 @@ def clone_inputs(inputs):
             for key, value in inputs.items()}
 
 
+def kineto_cuda_available():
+    if not hasattr(torch, "profiler"):
+        return False
+    supported = getattr(torch.profiler, "supported_activities", None)
+    if supported is None:
+        return False
+    kineto = getattr(torch.autograd, "kineto_available", None)
+    if kineto is not None and not kineto():
+        return False
+    return torch.profiler.ProfilerActivity.CUDA in supported()
+
+
+def assert_dispatched_kernel(invoke, pattern):
+    if not kineto_cuda_available():
+        return False
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+        invoke()
+        torch.cuda.synchronize()
+    kernels = [event.name for event in prof.events()
+               if "verify_steps_kernel" in event.name or "verify_kernel" in event.name]
+    assert len(kernels) == 1 and re.search(pattern, kernels[0]), (pattern, kernels)
+    return True
+
+
 def run_case(batch, heads, steps):
     cfg = Cfg(bs=batch, heads=heads, num_spec=steps - 1, onorm=False)
     direct = build_verify_inputs(cfg)
@@ -325,13 +349,8 @@ def run_split_case(batch, heads, dtype=torch.float32, steps=4, ring_len=16,
         reset()
         invoke()
         if not mapped and (expected_split is not None or expected_symbol is not None):
-            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
-                invoke()
-                torch.cuda.synchronize()
-            kernels = [event.name for event in prof.events()
-                       if "verify_steps_kernel" in event.name or "verify_kernel" in event.name]
             pattern = expected_symbol or rf"verify_steps_kernel<{steps}, {expected_split},"
-            assert len(kernels) == 1 and re.search(pattern, kernels[0]), (pattern, kernels)
+            assert_dispatched_kernel(invoke, pattern)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             invoke()
