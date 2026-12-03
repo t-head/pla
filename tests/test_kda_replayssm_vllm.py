@@ -8,6 +8,7 @@ The explicit --phase=functional includes ordinary contracts and finite-gate
 overflow checks. The default --phase=all also retains strict precision stress.
 """
 import argparse
+from dataclasses import fields, replace
 import importlib.util
 import math
 import os
@@ -146,7 +147,8 @@ def folded(state, records, row, count):
 
 
 def oracle_commit(layer, records, offsets, slots, counts, mapping=None,
-                  block_table=None, computed=None, block_size=None, null_block_id=0):
+                  block_table=None, computed=None, block_size=None, null_block_id=0,
+                  fold_state=folded):
     conv, state = ds(layer), layer.kv_cache[1]
     old = state.clone()
     expected_state, expected_conv = old.clone(), conv.clone()
@@ -167,9 +169,9 @@ def oracle_commit(layer, records, offsets, slots, counts, mapping=None,
                 boundary = block_table[row][next_boundary // block_size - 1]
         if n:
             if bc:
-                expected_state[boundary] = folded(old[slot], records, b, bc)
+                expected_state[boundary] = fold_state(old[slot], records, b, bc)
                 expected_conv[boundary, :, :3] = records.conv[b, bc - 1]
-            expected_state[final] = folded(old[slot], records, b, n)
+            expected_state[final] = fold_state(old[slot], records, b, n)
             expected_conv[final, :, :3] = records.conv[b, n - 1]
         plan[0].append(n)
         plan[1].append(final if n else 0)
@@ -634,7 +636,7 @@ def case_graph(device, phase, q=5, heads=1, rows=2, align=True):
             run()
     for turn in range(3):
         layer.raw.copy_(initial)
-        offsets, slots = ([0, 2, 2], [2, 0]) if turn == 1 else ([0, 1, 1 + q], [2, 7])
+        offsets, slots = ([0, min(2, q), min(2, q)], [2, 0]) if turn == 1 else ([0, 1, 1 + q], [2, 7])
         cu.copy_(vector(padded(offsets, offsets[-1]), device))
         si.copy_(vector(padded(slots, 0), device))
         accepted = [0, q] if turn == 1 else [2, q] if turn == 2 and not align else [1, 3]
@@ -921,6 +923,58 @@ def case_context_cache_overlap(device, layout):
             assert "overlapping writable caches" in str(error), error
         else:
             raise AssertionError("overlapping layer cache accepted")
+
+
+def case_context_record_overlap(device):
+    layers = [pages(8, 1, 3, "SD", device) for _ in range(2)]
+    for layer in layers:
+        allocate(layer, 1)
+    first, second = layers
+    records = first.replay_records
+    original = second.raw.clone()
+    for field in fields(records):
+        tensor = getattr(records, field.name)
+        arena = second.kv_cache[1][0].view(tensor.dtype).reshape(-1)
+        alias = arena[:tensor.numel()].view_as(tensor)
+        first.replay_records = replace(records, **{field.name: alias})
+        for ordered in (layers, layers[::-1]):
+            try:
+                context(ordered, 1)
+            except ValueError as error:
+                assert "overlapping records/cache" in str(error), error
+            else:
+                raise AssertionError("cross-layer record/cache alias accepted")
+        assert torch.equal(second.raw, original)
+    first.replay_records = records
+    second.replay_records = replace(second.replay_records, rawk=records.rawk)
+    try:
+        context(layers, 1)
+    except ValueError as error:
+        assert "overlapping records/cache" in str(error), error
+    else:
+        raise AssertionError("cross-layer record alias accepted")
+
+
+def case_singleton_record_stride(device):
+    for stride in (0, 1, 384, 4096):
+        for overlap in (False, True):
+            layers = [pages(8, 1, 3, "SD", device) for _ in range(2)]
+            for layer in layers:
+                allocate(layer, 1)
+            template = layers[0].replay_records.rawk
+            arena = torch.empty(2 * template.numel(), dtype=template.dtype, device=device)
+            offset = 16 // template.element_size() if overlap else template.numel()
+            for layer, start in zip(layers, (0, offset)):
+                view = arena.as_strided(template.shape, (stride, *template.stride()[1:]), start)
+                assert view.is_contiguous() and view.data_ptr() % 16 == 0
+                layer.replay_records = replace(layer.replay_records, rawk=view)
+            try:
+                context(layers, 1)
+            except (RuntimeError, ValueError) as error:
+                expected = "strides must be positive" if stride == 0 else "overlapping records/cache"
+                assert (stride == 0 or overlap) and expected in str(error), error
+            else:
+                assert stride != 0 and not overlap, "overlapping singleton records accepted"
 
 
 def case_all_invalid(device):
@@ -1558,6 +1612,8 @@ def main():
     if args.phase in ("all", "graph", "precision"):
         cases.append(("precision_graph_metadata", lambda: case_precision_graph(device)))
     if args.phase in ("all", "functional", "commit"):
+        cases.append(("context_record_overlap", lambda: case_context_record_overlap(device)))
+        cases.append(("singleton_record_stride", lambda: case_singleton_record_stride(device)))
         for batch in (31, 32, 33, 129):
             cases.append((f"parallel_conflicts_B{batch}", lambda b=batch:
                           case_parallel_conflicts(device, b)))
@@ -1587,6 +1643,10 @@ def main():
             cases.append(("graph_" + phase, lambda p=phase: case_graph(device, p)))
             cases.append(("graph_Q4_native_" + phase, lambda p=phase:
                           case_graph(device, p, q=4, heads=12, rows=128)))
+            for q, heads in ((1, 24), (2, 24), (3, 24), (5, 24), (8, 24), (3, 1)):
+                cases.append((f"graph_native_Q{q}_H{heads}_{phase}",
+                              lambda p=phase, q=q, h=heads:
+                              case_graph(device, p, q=q, heads=h, rows=64)))
             if phase != "verify":
                 cases.append(("graph_Q4_noalign_" + phase, lambda p=phase:
                               case_graph(device, p, q=4, heads=12, rows=128, align=False)))

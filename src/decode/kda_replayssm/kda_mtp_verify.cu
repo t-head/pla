@@ -55,6 +55,8 @@
 #include <hggc_runtime.h>
 
 #include <cstdint>
+#include <algorithm>
+#include <type_traits>
 #include <cmath>
 #include <utility>
 
@@ -257,7 +259,7 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
   constexpr bool PROTECT = NATIVE && pla::kda_mtp::kNativeNumericalProtection;
   const int i_hv = blockIdx.x;
   const int i_n = blockIdx.y;
-  const int i_vs = blockIdx.z;              // v-split index (0..VS-1)
+  const int i_vs = VS == 1 ? 0 : int(blockIdx.z);  // v-split index (0..VS-1)
   const bool ring_writer = (i_vs == 0);     // only split 0 writes shared rings
   constexpr int PASSES_PB = VPASSES / VS;   // value-row passes per block
   static_assert(VPASSES % VS == 0, "VS must divide VPASSES");
@@ -1486,13 +1488,24 @@ void launch_verify_native(
     float scale, float lower_bound, VerifyStrides strides,
     NativeVerify native, hggcStream_t stream) {
   if (N == 0) return;
-  const bool ppu15 = current_device_is_ppu15();
-  if (Q == 4 && static_cast<int64_t>(H) * N >= 768 &&
+  int device = -1, units = 0;
+  const bool ppu15 = current_device_is_ppu15(&device);
+  if (ppu15)
+    hggcDeviceGetAttribute(&units, hggcDevAttrMultiProcessorCount, device);
+  // A resident grid amortizes channel-parallel preparation. Smaller grids
+  // retain the original serial recurrence, with the same raw-record ABI.
+  // Each live request needs at least one token; padded rows add no work.
+  const bool parallel = kNativeNumericalProtection
+      ? Q == 4 && static_cast<int64_t>(H) * N >= 768
+      : units > 0 && static_cast<int64_t>(H) * std::min(N, native.tokens) >= units;
+  if (parallel &&
       use_verify_fast(H, N, Q) && ppu15 &&
       reinterpret_cast<uintptr_t>(w_q) % 16 == 0 &&
       reinterpret_cast<uintptr_t>(w_k) % 16 == 0 &&
       reinterpret_cast<uintptr_t>(w_v) % 16 == 0) {
-    verify_steps_kernel<4, 1, false, Out::kPlain, true><<<dim3(H, N, 1), 128, 0, stream>>>(
+    auto issue = [&](auto steps) {
+      verify_steps_kernel<decltype(steps)::value, 1, false, Out::kPlain, true>
+          <<<dim3(H, N, 1), 128, 0, stream>>>(
         static_cast<const BF16*>(x_q), static_cast<const BF16*>(x_k),
         static_cast<const BF16*>(x_v), static_cast<const BF16*>(g_in),
         static_cast<const BF16*>(beta_in), w_q, w_k, w_v,
@@ -1502,6 +1515,19 @@ void launch_verify_native(
         static_cast<BF16*>(ic_k), static_cast<BF16*>(ic_v),
         static_cast<BF16*>(rawv), static_cast<BF16*>(rawk), gate, beta,
         slots, slots, cu, H, Q, scale, lower_bound, strides, h0, native);
+    };
+    if constexpr (kNativeNumericalProtection) {
+      issue(std::integral_constant<int, 4>{});
+    } else {
+#define PLA_NATIVE_VERIFY_STEPS(S) case S: issue(std::integral_constant<int, S>{}); break
+      switch (Q) {
+        PLA_NATIVE_VERIFY_STEPS(1); PLA_NATIVE_VERIFY_STEPS(2);
+        PLA_NATIVE_VERIFY_STEPS(3); PLA_NATIVE_VERIFY_STEPS(4);
+        PLA_NATIVE_VERIFY_STEPS(5); PLA_NATIVE_VERIFY_STEPS(6);
+        PLA_NATIVE_VERIFY_STEPS(7); PLA_NATIVE_VERIFY_STEPS(8);
+      }
+#undef PLA_NATIVE_VERIFY_STEPS
+    }
   } else {
     verify_kernel<1, Out::kPlain, true><<<dim3(H, N, 1), THREADS, sizeof(Smem), stream>>>(
       static_cast<const BF16*>(x_q), static_cast<const BF16*>(x_k),

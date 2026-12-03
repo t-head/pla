@@ -95,6 +95,12 @@ single-sequence 8K CP kernels for 6 and 12 value heads. Folded prefill uses
 FP32 coefficient preparation and CP transitions for long weak-decay
 recurrences. CP retains the full prefix history across segments.
 
+### KDA prefill state precision
+
+TC02 KDA prefill retains an FP32 master state. BF16 inputs and BF16 MMA operands
+remain supported, and external initial/final state may use BF16 or FP32 storage.
+External state dtype does not select internal residency.
+
 ### vLLM KDA ReplaySSM
 
 `kda_replay_verify` reads paged checkpoints, returns BF16 attention output,

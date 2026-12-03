@@ -38,6 +38,7 @@
  * public extension surface.
  */
 #pragma once
+#include "conditioned_api.h"
 
 #include <hggc_runtime.h>
 
@@ -59,6 +60,21 @@ void launch_flashkda_prepare(
     bool fp16_kd_qd, flashkda::KrWorkspaceLayout kr_layout,
     hggcStream_t stream, const void* value_input = nullptr, bool short_k1_lb8 = false,
     bool collect_condition = false);
+
+namespace flashkda {
+// Preserve the established fused-classification scan budget.
+inline constexpr int KDA_SERIAL_SCAN_ROWS = 128;
+inline constexpr int64_t KDA_MAX_AUX_BYTES = int64_t(1) << 30;
+
+} // namespace flashkda
+
+// Padded TC02 raw preparation and its existing exact structural classifier.
+const int32_t* launch_flashkda_bf16_prepare(
+    const void *q, const void *k, const void *g, const void *beta,
+    const float *a_log, const float *bias, float scale, float gate_scale,
+    int tokens, int heads, int sequences, int tiles, int beta_stride,
+    int64_t q_stride, int64_t k_stride, const int32_t *cu, void *ws, void *keys,
+    hggcStream_t stream, bool preswizzle = false, int32_t *aggregate_flags = nullptr, bool defer_classification = false, int32_t* tile_flags = nullptr, const flashkda::ConditionedArguments* serial_repair = nullptr);
 
 void launch_flashkda_zero_padded_output_tail(
     void* out, int T_total, int H, int N,
@@ -87,6 +103,21 @@ void launch_flashkda_recurrence_nows(
     int T_total, int H, int N, int total_tiles, const int32_t* cu_seqlens,
     bool is_varlen, bool has_state_in, bool has_state_out,
     flashkda::KrWorkspaceLayout kr_layout, hggcStream_t stream, int preferred_dv = 0);
+
+// Read-only small requests keep FP32 resident math and finish precision
+// selection inside the serial recurrence, using the completed prepare flags.
+void launch_flashkda_fp32_serial(
+    void* out, const void* v, int64_t v_stride, const void* ws,
+    const void* initial, void* final, const int32_t* input_indices,
+    const int32_t* output_indices, bool state_fp32,
+    int tokens, int heads, int sequences, int tiles, const int32_t* cu,
+    const int32_t* prefix, const flashkda::ConditionedArguments& repair, hggcStream_t stream);
+
+void launch_flashkda_tracked_serial(const flashkda::ConditionedArguments& repair,
+    const void* ws, int tiles, const int32_t* prefix,
+    flashkda::TrackState track, hggcStream_t stream, const int32_t* repair_flags = nullptr,
+    int rows = 32,
+    flashkda::MmaRepairPartitions partitions = {});
 
 // tc01-only four-stage BT64 path. The public operator ABI is unchanged; these
 // buffers are private, same-stream intermediates owned by the host call.
