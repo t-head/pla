@@ -51,14 +51,14 @@ class FakeBuildExt:
 
 class FakeExtension:
     def __init__(self, name, sources, include_dirs=None, extra_compile_args=None,
-                 extra_link_args=None):
+                 extra_link_args=None, depends=None):
         self.name = name
         self.sources = sources
         self.include_dirs = include_dirs or []
         self.extra_compile_args = extra_compile_args or {}
         self.extra_link_args = extra_link_args or []
         self.define_macros = []
-        self.depends = []
+        self.depends = depends or []
         self.extra_objects = []
 
 

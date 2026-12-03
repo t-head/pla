@@ -120,10 +120,12 @@ def compile_objects(command, ext):
     launcher_header = root / 'launchers.h'
     short_header = root / 'short_direct.cuh'
     local_headers = {schedule_header, launcher_header, short_header}
+    src_root = root.parents[3]  # src/prefill/flashkdapro/tc01/fla -> src
     dependencies = ([str(p) for pattern in ('*.h', '*.cuh')
                      for p in sorted(root.glob(pattern)) if p not in local_headers]
                     + [str(root / 'recurrence.cu'), str(root / 'cp_recurrence_output.cu'),
-                       str(root / 'build_flags.json')])
+                       str(root / 'build_flags.json'),
+                       str(src_root / 'pla_sdk_builtins.h')])
     records, objects = [], []
     flags = json.loads((root / 'build_flags.json').read_text())
     for group in object_groups(flags, heads):
