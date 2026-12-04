@@ -31,6 +31,7 @@
  */
 
 #pragma once
+#include "pla_sdk_builtins.h"
 #include <hggc_bf16.h>
 #include <cstdint>
 
@@ -43,7 +44,7 @@ static __device__ __forceinline__ float fla_sigmoid_f32(float x) {
 }
 
 static __device__ __forceinline__ float fla_sigmoid_bf16(__ppu_bfloat16 value) {
-  return fla_sigmoid_f32(__bfloat162float(value));
+  return fla_sigmoid_f32(PLA_BF162FLOAT(value));
 }
 
 static __device__ __forceinline__ float fla_sigmoid_bf16(uint16_t bits) {

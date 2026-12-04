@@ -49,6 +49,7 @@
  */
 
 #pragma once
+#include "pla_sdk_builtins.h"
 
 // flashqla_arch.cuh is the single point of truth for __HGGC_ARCH__ dispatch. It
 // selects the matching actlize ppu0010 / ppu0015 arch/atom/copy headers
@@ -217,8 +218,8 @@ template <>
 struct ElementTraits<__ppu_bfloat16> {
   using CuteType = cute::bfloat16_t;
   using MmaAtom = cute::MMA_Atom<flashqla::PpuBf16MMA>;
-  CUTE_DEVICE static float to_float(__ppu_bfloat16 x) { return __bfloat162float(x); }
-  CUTE_DEVICE static __ppu_bfloat16 from_float(float x) { return __float2bfloat16(x); }
+  CUTE_DEVICE static float to_float(__ppu_bfloat16 x) { return PLA_BF162FLOAT(x); }
+  CUTE_DEVICE static __ppu_bfloat16 from_float(float x) { return PLA_FLOAT2BF16(x); }
   CUTE_DEVICE static void mma(
       float& d0, float& d1, float& d2, float& d3,
       float& d4, float& d5, float& d6, float& d7,
@@ -277,10 +278,10 @@ template <bool BF16>
 using StatePool = typename StatePoolElement<BF16>::type;
 
 CUTE_DEVICE float state_to_f32(float x) { return x; }
-CUTE_DEVICE float state_to_f32(__ppu_bfloat16 x) { return __bfloat162float(x); }
+CUTE_DEVICE float state_to_f32(__ppu_bfloat16 x) { return PLA_BF162FLOAT(x); }
 CUTE_DEVICE void state_from_f32(float& dst, float x) { dst = x; }
 CUTE_DEVICE void state_from_f32(__ppu_bfloat16& dst, float x) {
-  dst = __float2bfloat16(x);
+  dst = PLA_FLOAT2BF16(x);
 }
 
 // Scalar accessors for the CP correction kernel, which runs once per CP call
@@ -288,13 +289,13 @@ CUTE_DEVICE void state_from_f32(__ppu_bfloat16& dst, float x) {
 // dtype flag is cheaper than doubling its instantiations.
 CUTE_DEVICE float load_state_f32(const void* p, int64_t off, bool is_bf16) {
   return is_bf16
-      ? __bfloat162float(reinterpret_cast<const __ppu_bfloat16*>(p)[off])
+      ? PLA_BF162FLOAT(reinterpret_cast<const __ppu_bfloat16*>(p)[off])
       : reinterpret_cast<const float*>(p)[off];
 }
 
 CUTE_DEVICE void store_state_f32(void* p, int64_t off, float x, bool is_bf16) {
   if (is_bf16) {
-    reinterpret_cast<__ppu_bfloat16*>(p)[off] = __float2bfloat16(x);
+    reinterpret_cast<__ppu_bfloat16*>(p)[off] = PLA_FLOAT2BF16(x);
   } else {
     reinterpret_cast<float*>(p)[off] = x;
   }

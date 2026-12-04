@@ -52,6 +52,7 @@
  * Algorithm authority: csrc_ppu15/correct_h0_ppu15.cu.
  * Grid: raw_batch * (H * DV/(NGRP*DV_TILE)),  Block: 128*NGRP
  */
+#include "pla_sdk_builtins.h"
 #include <hggc_runtime.h>
 #include <hggc_fp16.h>
 #include <hggc_bf16.h>
@@ -282,8 +283,8 @@ correct_h0_cute_kernel(
             const int64_t off = ch0_off(out_idx, head_idx, row, dv_tile, col, H);
             if (cp_h0_is_bf16) {
                 alignas(8) __ppu_bfloat16 b[4] = {
-                    __float2bfloat16(v.x), __float2bfloat16(v.y),
-                    __float2bfloat16(v.z), __float2bfloat16(v.w)};
+                    PLA_FLOAT2BF16(v.x), PLA_FLOAT2BF16(v.y),
+                    PLA_FLOAT2BF16(v.z), PLA_FLOAT2BF16(v.w)};
                 *reinterpret_cast<uint2*>(
                     reinterpret_cast<__ppu_bfloat16*>(cp_h0) + off) =
                     *reinterpret_cast<const uint2*>(b);
@@ -320,7 +321,7 @@ correct_h0_cute_kernel(
                     reinterpret_cast<const __ppu_bfloat16*>(raw_h0) + off);
                 const auto* b = reinterpret_cast<const __ppu_bfloat16*>(&u);
                 CUTE_UNROLL
-                for (int e = 0; e < 4; ++e) v[e] = __bfloat162float(b[e]);
+                for (int e = 0; e < 4; ++e) v[e] = PLA_BF162FLOAT(b[e]);
             } else {
                 const float4 f = *reinterpret_cast<const float4*>(
                     reinterpret_cast<const float*>(raw_h0) + off);

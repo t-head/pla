@@ -31,6 +31,7 @@
  */
 
 #pragma once
+#include "pla_sdk_builtins.h"
 
 #include <hggc_runtime.h>
 #include <hggc_fp16.h>
@@ -426,20 +427,20 @@ __global__ void fused_sigmoid_gating_delta_kernel_packed(
             __ppu_bfloat162 p1 = *reinterpret_cast<__ppu_bfloat162*>(&raw.y);
             __ppu_bfloat162 p2 = *reinterpret_cast<__ppu_bfloat162*>(&raw.z);
             __ppu_bfloat162 p3 = *reinterpret_cast<__ppu_bfloat162*>(&raw.w);
-            float2 f01 = __bfloat1622float2(p0);
-            float2 f23 = __bfloat1622float2(p1);
-            float2 f45 = __bfloat1622float2(p2);
-            float2 f67 = __bfloat1622float2(p3);
+            float2 f01 = PLA_BF1622FLOAT2(p0);
+            float2 f23 = PLA_BF1622FLOAT2(p1);
+            float2 f45 = PLA_BF1622FLOAT2(p2);
+            float2 f67 = PLA_BF1622FLOAT2(p3);
             h_lo = make_float4(f01.x, f01.y, f23.x, f23.y);
             h_hi = make_float4(f45.x, f45.y, f67.x, f67.y);
         };
 
         // Store all 8 BF16 elements as one aligned 16B transaction.
         auto store_bf16 = [&](float4 h_lo, float4 h_hi, int hv_step, int cur_v_i) {
-            __ppu_bfloat162 p0 = __float22bfloat162_rn(make_float2(h_lo.x, h_lo.y));
-            __ppu_bfloat162 p1 = __float22bfloat162_rn(make_float2(h_lo.z, h_lo.w));
-            __ppu_bfloat162 p2 = __float22bfloat162_rn(make_float2(h_hi.x, h_hi.y));
-            __ppu_bfloat162 p3 = __float22bfloat162_rn(make_float2(h_hi.z, h_hi.w));
+            __ppu_bfloat162 p0 = PLA_FLOAT22BF162_RN(make_float2(h_lo.x, h_lo.y));
+            __ppu_bfloat162 p1 = PLA_FLOAT22BF162_RN(make_float2(h_lo.z, h_lo.w));
+            __ppu_bfloat162 p2 = PLA_FLOAT22BF162_RN(make_float2(h_hi.x, h_hi.y));
+            __ppu_bfloat162 p3 = PLA_FLOAT22BF162_RN(make_float2(h_hi.z, h_hi.w));
             uint4 packed = make_uint4(
                 *reinterpret_cast<uint32_t*>(&p0), *reinterpret_cast<uint32_t*>(&p1),
                 *reinterpret_cast<uint32_t*>(&p2), *reinterpret_cast<uint32_t*>(&p3));
