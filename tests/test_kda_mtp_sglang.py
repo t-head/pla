@@ -91,7 +91,7 @@ import torch  # noqa: E402
 from case_report import CaseReporter  # noqa: E402
 from utils import read_cmds_from_file  # noqa: E402
 
-from _common import Cfg, build_commit_inputs, build_verify_inputs  # noqa: E402
+from _common import Cfg, SpecState, build_commit_inputs, build_verify_inputs, index_view, layout_copy  # noqa: E402
 from _reference import fmt, fold_reference, score, verify_reference  # noqa: E402
 
 # run_cuda / run_commit / conv_scatter_reference / tolerances all come from the manual script, see the file header
@@ -113,6 +113,8 @@ ONORM_CASES = (
     (2, 12, 5),
     (4, 12, 9), (32, 12, 9),
     (2, 96, 7),
+    # 810E two-step projection and the two four-step resident-wave boundaries.
+    (2, 12, 1), (7, 6, 1), (261, 6, 3), (25, 96, 3),
 )
 
 
@@ -163,7 +165,8 @@ def _judge_equal(rep, got, want, name, failures):
 # ---------------------------------------------------------------------------
 def case_verify(rep, bs, heads, num_spec=NUM_SPEC, index_dtype=torch.int32,
                 onorm_eps=None):
-    cfg = Cfg(bs=bs, num_spec=num_spec, heads=heads, onorm=onorm_eps is not None)
+    cfg = Cfg(bs=bs, num_spec=num_spec, heads=heads, onorm=onorm_eps is not None,
+              ring_len=max(16, num_spec + 1))
     vi = build_verify_inputs(cfg)
     if onorm_eps is not None:
         vi["onorm_eps"] = onorm_eps
@@ -218,7 +221,8 @@ def case_verify(rep, bs, heads, num_spec=NUM_SPEC, index_dtype=torch.int32,
 def case_verify_padding(rep, heads, num_spec=NUM_SPEC, index_dtype=torch.int32,
                         onorm_eps=None):
     """Padding requests with slot=-1: their rows must be all zero and must not read/write wild addresses."""
-    cfg = Cfg(bs=4, num_spec=num_spec, heads=heads, onorm=onorm_eps is not None)
+    cfg = Cfg(bs=4, num_spec=num_spec, heads=heads, onorm=onorm_eps is not None,
+              ring_len=max(16, num_spec + 1))
     vi = build_verify_inputs(cfg)
     if onorm_eps is not None:
         vi["onorm_eps"] = onorm_eps
@@ -280,6 +284,206 @@ def case_fold_track(rep, heads):
     return failures
 
 
+def case_layout(rep, stage, *args):
+    if stage == "verify":
+        from test_verify_layouts import run_state_case
+        run_state_case(*args)
+    elif stage == "m890_lazy_s2":
+        from test_verify_layouts import run_split_case
+        symbol = (r"verify_steps_kernel<2,\s*1,\s*false,\s*[^,]*(?:\)(?:1|13)|::kNorm(?:Tc02S2)?),\s*false,\s*float,"
+                  r"|verify_steps_kernelILi2ELi1ELb0ELNS_3OutE(?:1|13)ELb0Ef")
+        run_split_case(23, 24, steps=2, layout="packed_qkv", onorm=True, expected_symbol=symbol)
+    elif stage == "m890_prepared_s16":
+        from test_verify_layouts import run_m890_prepared_s16
+        run_m890_prepared_s16()
+    elif stage == "packed_six_verify":
+        from test_verify_layouts import run_split_case
+        run_split_case(*args, steps=6, layout="packed_qkv", high_words=True)
+    else:
+        from test_commit_layouts import (run_mapped_case, run_ring_case, run_conv_case,
+                                         run_no_tracking_case, run_joint_rollback_case)
+        {"fold": run_mapped_case, "ring": run_ring_case, "conv": run_conv_case,
+         "no_tracking": run_no_tracking_case, "joint_rollback": run_joint_rollback_case}[stage](*args)
+    return []
+
+
+def case_compatibility(rep):
+    from pla.decode import kda_mtp_sglang as old, kda_replayssm_sglang as new
+    assert old._C is new._C
+    assert old.fused_kda_decode_mtp_dspark is new.fused_kda_decode_mtp_dspark
+    cfg = Cfg(bs=2, heads=2, num_spec=3, onorm=False)
+    vi = build_verify_inputs(cfg)
+    expected = old.fused_kda_decode_mtp_dspark(**vi)
+    actual = new.fused_kda_decode_mtp_dspark(**vi, replayssm_ring_indices=None)
+    assert torch.equal(actual, expected), "explicit None verify compatibility"
+    raw_out = torch.empty_like(actual)
+    args = [vi[k] for k in ("x_q", "x_k", "x_v", "g", "beta", "w_q", "w_k",
+                           "w_v", "cs_q", "cs_k", "cs_v", "A_log", "dt_bias",
+                           "recurrent_state")]
+    args += [raw_out] + [vi[k] for k in (
+        "intermediate_conv_q", "intermediate_conv_k", "intermediate_conv_v",
+        "replayssm_rawv", "replayssm_rawk", "replayssm_g", "replayssm_beta",
+        "ssm_state_indices", "intermediate_state_indices", "cu_seqlens")]
+    old._C.verify_dspark(*args, vi["scale"], vi["lower_bound"])
+    assert torch.equal(raw_out, expected), "old positional verify binding"
+    ci = build_commit_inputs(cfg)
+    initial = ci["temporal"].clone()
+    old_state = ref.run_commit(ci, initial.clone())
+    direct = SpecState.from_commit_inputs(dict(ci, temporal=initial.clone(),
+                                              conv=[ci["conv"][0].clone()]))
+    result = new.commit_kda_replayssm_after_verify(
+        spec_state=direct, state_batch_indices=ci["state_batch_indices"],
+        accept_lens=ci["accept_lens"],
+        last_correct_step_indices=ci["last_correct_step_indices"],
+        ring_indices=None, src_indices_raw=None)
+    assert result is None and torch.equal(direct.temporal, old_state.temporal)
+    assert torch.equal(direct.conv[0], old_state.conv[0])
+    raw_state = initial.clone()
+    old._C.fold_all_layers(raw_state, ci["rawv"], ci["rawk"], ci["gk"], ci["beta"],
+                           ci["state_batch_indices"], ci["accept_lens"],
+                           None, None, cfg.heads, -1)
+    assert torch.equal(raw_state, old_state.temporal), "old positional fold binding"
+    raw_conv = ci["conv"][0].clone()
+    old._C.conv_window_scatter(raw_conv, ci["intermediate_conv_window"][0],
+                              ci["state_batch_indices"], ci["last_correct_step_indices"])
+    assert torch.equal(raw_conv, old_state.conv[0]), "old positional scatter binding"
+    oracle = verify_reference(vi, cfg)
+    minimal = {k: v for k, v in vi.items()
+               if not k.startswith(("replayssm_", "intermediate_conv_"))}
+    minimal_oracle = verify_reference(minimal, cfg)
+    assert torch.equal(minimal_oracle["out"], oracle["out"]), "legacy oracle inputs"
+    for name in ("ring_rawv", "ring_rawk", "ring_g", "ring_beta", "ic_q", "ic_k", "ic_v"):
+        assert torch.equal(minimal_oracle[name][:cfg.bs], oracle[name][:cfg.bs]), name
+    return []
+
+
+def case_lifecycle(rep, dtype, ring_layout="independent"):
+    from pla.decode.kda_replayssm_sglang import commit_kda_replayssm_after_verify
+    cfg = Cfg(bs=2, pool=8, ring_pool=4, scratch_pool=7, heads=2, layers=2,
+              num_spec=3, ring_len=8, checkpoint_dtype=dtype, onorm=False)
+    ci = build_commit_inputs(cfg)
+    ci["conv"] = [ci["conv"][0].clone() for _ in "qkv"]
+    ci["intermediate_conv_window"] = [ci["intermediate_conv_window"][0].clone()
+                                        for _ in "qkv"]
+    ci["temporal"], state_storage, state_mask = layout_copy(ci["temporal"], "envelope", True)
+    state_storage_before = state_storage.clone()
+    if ring_layout == "independent":
+        slots = index_view([4, 1])
+        rings = index_view([2, 0])
+    else:
+        storage = torch.tensor([2, -1, 1, 0], device="cuda", dtype=torch.int64)
+        slots = storage[::2]
+        rings = slots if ring_layout == "identical" else storage[::3]
+        assert slots.data_ptr() == rings.data_ptr()
+        assert (slots is rings) == (slots.stride() == rings.stride())
+    ci["state_batch_indices"] = slots
+    ci["ring_indices"] = rings
+    ci["src_indices_raw"] = index_view([5, 3])
+    ci["accept_lens"] = index_view([4, 2])
+    ci["last_correct_step_indices"] = index_view([3, 1])
+    tracks, track_steps = index_view([6, 7]), index_view([1, 0])
+    state = SpecState.from_commit_inputs(ci)
+    state.conv = [t.transpose(-1, -2) for t in state.conv]
+    state.intermediate_conv_window = [t.transpose(-1, -2) for t in state.intermediate_conv_window]
+    inputs = []
+    for layer in range(cfg.layers):
+        vi = build_verify_inputs(cfg)
+        vi["recurrent_state"] = ci["temporal"][layer]
+        for name, key in (("rawv", "rawv"), ("rawk", "rawk"), ("g", "gk"), ("beta", "beta")):
+            vi[f"replayssm_{name}"] = ci[key][layer]
+        for group, name in enumerate("qkv"):
+            vi[f"cs_{name}"] = ci["conv"][group][layer]
+            vi[f"intermediate_conv_{name}"] = ci["intermediate_conv_window"][group][layer]
+        vi["ssm_state_indices"] = ci["state_batch_indices"]
+        vi["replayssm_ring_indices"] = ci["ring_indices"]
+        vi["intermediate_state_indices"] = ci["src_indices_raw"]
+        inputs.append(vi)
+    outputs = [torch.empty_like(vi["x_v"]) for vi in inputs]
+    kwargs = dict(spec_state=state, state_batch_indices=ci["state_batch_indices"],
+                  ring_indices=ci["ring_indices"], src_indices_raw=ci["src_indices_raw"],
+                  accept_lens=ci["accept_lens"],
+                  last_correct_step_indices=ci["last_correct_step_indices"],
+                  mamba_track_indices=tracks, mamba_steps_to_track=track_steps)
+    failures = []
+    before = ci["temporal"].clone()
+    for vi, out in zip(inputs, outputs):
+        if ring_layout != "independent":
+            expected_ring = verify_reference(vi, cfg)["ring_rawv"]
+        ref.run_cuda(vi, cfg, out)
+        if ring_layout != "independent":
+            _judge(rep, vi["replayssm_rawv"], expected_ring, "verify ring writes",
+                   ref.TOL_BF16, failures)
+    _judge_equal(rep, ci["temporal"], before, "verify checkpoint read-only", failures)
+    want = fold_reference(ci, cfg, track_idx=tracks, track_step=track_steps)
+    conv_wants = [ref.conv_scatter_reference(dict(ci, conv=[dst],
+                       intermediate_conv_window=[src]), tracks, track_steps)
+                  for dst, src in zip(ci["conv"], ci["intermediate_conv_window"])]
+    commit_kda_replayssm_after_verify(**kwargs)
+    selected = slots.tolist() + tracks.tolist()
+    spare = sorted(set(range(cfg.slots)) - set(selected))
+    _judge_equal(rep, ci["temporal"][:, spare], before[:, spare], "lifecycle spare state", failures)
+    _judge(rep, ci["temporal"][:, selected], want[:, selected], "lifecycle checkpoint",
+           ref.TOL_BF16 if dtype == torch.bfloat16 else ref.TOL_FP32, failures)
+    for group, expected in enumerate(conv_wants):
+        _judge_equal(rep, ci["conv"][group], expected, "lifecycle conv rollback", failures)
+    for vi, out in zip(inputs, outputs):
+        oracle = verify_reference(vi, cfg)
+        ref.run_cuda(vi, cfg, out)
+        _judge(rep, out, oracle["out"], "next verify", ref.TOL_BF16, failures)
+    tensors = [ci["temporal"], ci["rawv"], ci["rawk"], ci["gk"], ci["beta"],
+               *ci["conv"], *ci["intermediate_conv_window"]]
+    saved = [t.clone() for t in tensors]
+
+    def cycle():
+        for vi, out in zip(inputs, outputs):
+            ref.run_cuda(vi, cfg, out)
+        commit_kda_replayssm_after_verify(**kwargs)
+        for vi, out in zip(inputs, outputs):
+            ref.run_cuda(vi, cfg, out)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        cycle()
+    slot_values = [1, 4] if ring_layout == "independent" else [1, 3]
+    ring_values = [0, 2] if ring_layout == "independent" else [1, 2]
+    slots.copy_(slots.new_tensor(slot_values))
+    if rings is not slots:
+        rings.copy_(rings.new_tensor(ring_values))
+    for tensor, values in ((ci["src_indices_raw"], [3, 5]),
+                           (ci["accept_lens"], [1, 3]), (ci["last_correct_step_indices"], [0, 2]),
+                           (tracks, [7, 6]), (track_steps, [0, 1])):
+        tensor.copy_(torch.tensor(values, device="cuda"))
+    for t, initial in zip(tensors, saved):
+        t.copy_(initial)
+    cycle()
+    eager = [t.clone() for t in (*tensors, *outputs)]
+    for t, initial in zip(tensors, saved):
+        t.copy_(initial)
+    graph.replay()
+    torch.cuda.synchronize()
+    for t, expected in zip((*tensors, *outputs), eager):
+        _judge_equal(rep, t, expected, "dynamic lifecycle Graph", failures)
+    if ring_layout != "independent":
+        # The state pool has eight rows and the ring has four. Check the
+        # captured mapping after a change to a valid state but invalid ring,
+        # then distinguish a padding slot from an invalid explicit ring row.
+        for invalid in (cfg.ring_rows, (1 << 32) + 1, 1 - (1 << 32)):
+            rings[1] = invalid
+            for out in outputs:
+                out.fill_(7)
+            checkpoint = ci["temporal"][:, [3, 4, 6]].clone()
+            graph.replay()
+            for out in outputs:
+                tail = out[:, cfg.draft_token_num:]
+                value = 0 if rings is slots and invalid != cfg.ring_rows else 7
+                _judge_equal(rep, tail, torch.full_like(tail, value), "guarded verify row", failures)
+            _judge_equal(rep, ci["temporal"][:, [3, 4, 6]], checkpoint,
+                         "guarded fold and tracking rows", failures)
+    _judge_equal(rep, state_storage[~state_mask], state_storage_before[~state_mask],
+                 "lifecycle state holes", failures)
+    return failures
+
+
 # ---------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -332,11 +536,26 @@ def main():
         for bs, h, num_spec in ONORM_CASES:
             plan.append(("verify", f"verify_onorm_H{h}_B{bs}_S{num_spec + 1}",
                          case_verify, (bs, h, num_spec, torch.int32, ONORM_EPS)))
+        device = torch.cuda.get_device_properties(torch.cuda.current_device())
+        if (device.major, device.minor, device.multi_processor_count) == (8, 9, 39):
+            plan.append(("verify", "M890_prepared_S16_H12_B31_and_fallbacks", case_layout,
+                         ("m890_prepared_s16",)))
+            plan.append(("verify", "M890_lazy_S2_H24_B23", case_layout, ("m890_lazy_s2",)))
+        for bs, h in ((167, 4), (85, 16)):
+            plan.append(("verify", f"verify_packed_S6_H{h}_B{bs}", case_layout,
+                         ("packed_six_verify", bs, h)))
         for num_spec in (NUM_SPEC, 9):
             plan.append(("verify", f"verify_onorm_padding_S{num_spec + 1}",
                          case_verify_padding,
                          (K3_TYPICAL_HEADS, num_spec, torch.int32, ONORM_EPS)))
     if args.phase in ("all", "fold"):
+        for heads in (6, 48, 96):
+            plan.append(("fold", f"joint_rollback_masks_H{heads}", case_layout,
+                         ("joint_rollback", heads)))
+        plan.append(("fold", "joint_rollback_masks_B18_H8", case_layout,
+                     ("joint_rollback", 8, 15)))
+        plan.append(("fold", "joint_rollback_masks_B129_H8", case_layout,
+                     ("joint_rollback", 8, 126)))
         for h in heads_list:
             for bs in bs_list:
                 for L in layers_list:
@@ -344,6 +563,43 @@ def main():
                                  case_fold, (bs, h, L)))
         plan.append(("fold", f"fold_track_H{heads_list[-1]}",
                      case_fold_track, (heads_list[-1],)))
+
+    if args.phase in ("all", "verify"):
+        plan.append(("verify", "legacy_bindings_and_None", case_compatibility, ()))
+        for dtype in (torch.float32, torch.bfloat16):
+            for steps in (*range(1, 9), 9, 16, 32):
+                for norm in (False, True):
+                    plan.append(("verify", f"typed_verify_{dtype}_S{steps}_norm{norm}",
+                                 case_layout, ("verify", dtype, steps, norm)))
+            plan.append(("verify", f"inner_ring_verify_{dtype}", case_layout,
+                         ("verify", dtype, 4, False, True, 10, torch.int32)))
+    if args.phase in ("all", "fold"):
+        for layout in ("identical", "different_stride"):
+            plan.append(("fold", f"ReplaySSM_lifecycle_ring_{layout}", case_lifecycle,
+                         (torch.float32, layout)))
+        for dtype in (torch.float32, torch.bfloat16):
+            plan.append(("fold", f"ReplaySSM_lifecycle_{dtype}", case_lifecycle, (dtype,)))
+            for layout in ("pitched", "envelope", "unaligned"):
+                plan.append(("fold", f"typed_fold_{dtype}_{layout}", case_layout,
+                             ("fold", dtype, layout)))
+            plan.append(("fold", f"inner_grouped_fold_{dtype}", case_layout,
+                         ("fold", dtype, "pitched", 8, True, 10, True, 2, torch.int32, True)))
+            plan.append(("fold", f"typed_fold_69_layers_{dtype}", case_layout,
+                         ("fold", dtype, "envelope", 1, False, 4, False, 69)))
+            for width in range(1, 5):
+                for index_dtype in (torch.int32, torch.int64):
+                    plan.append(("fold", f"conv_{dtype}_W{width}_{index_dtype}",
+                                 case_layout, ("conv", dtype, width, index_dtype)))
+        for index_dtype in (torch.int32, torch.int64):
+            for stride in (1, 3):
+                plan.append(("fold", f"no_tracking_69_layers_{index_dtype}_stride{stride}",
+                             case_layout, ("no_tracking", index_dtype, stride)))
+                plan.append(("fold", f"no_tracking_69_layers_L32_{index_dtype}_stride{stride}",
+                             case_layout, ("no_tracking", index_dtype, stride, 32)))
+        for steps in range(1, 33):
+            for index_dtype in (torch.int32, torch.int64):
+                plan.append(("fold", f"ring_boundary_S{steps}_{index_dtype}",
+                             case_layout, ("ring", steps, index_dtype)))
 
     rep = CaseReporter("kda_mtp_sglang", caselist_path, total=len(plan))
     rep.header()

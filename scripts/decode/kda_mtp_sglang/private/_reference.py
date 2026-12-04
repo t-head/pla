@@ -89,7 +89,7 @@ def _causal_conv_silu(x_seq, cs, w):
     return out, win
 
 
-def verify_reference(vi: dict, cfg) -> dict:
+def verify_reference(vi: dict, cfg, dtype=torch.float64) -> dict:
     """Recompute fused_kda_decode_mtp_dspark in fp64.
 
     Returns the output plus the four ring records and the conv-window snapshots,
@@ -98,32 +98,41 @@ def verify_reference(vi: dict, cfg) -> dict:
     dev = vi["x_q"].device
     H, T = cfg.heads, cfg.T
     dtn, L = cfg.draft_token_num, cfg.ring_len
-    f64 = dict(dtype=torch.float64, device=dev)
+    f64 = dict(dtype=dtype, device=dev)
 
-    x_q = vi["x_q"][0].to(torch.float64)          # [T, H, D]
-    x_k = vi["x_k"][0].to(torch.float64)
-    x_v = vi["x_v"][0].to(torch.float64)
-    g_raw = vi["g"][0].to(torch.float64)          # [T, H, D]
-    b_raw = vi["beta"][0].to(torch.float64)       # [T, H]
-    A_log = vi["A_log"].to(torch.float64)         # [H]
-    dt_bias = vi["dt_bias"].to(torch.float64)     # [H*D]
+    x_q = vi["x_q"][0].to(dtype)          # [T, H, D]
+    x_k = vi["x_k"][0].to(dtype)
+    x_v = vi["x_v"][0].to(dtype)
+    g_raw = vi["g"][0].to(dtype)          # [T, H, D]
+    b_raw = vi["beta"][0].to(dtype)       # [T, H]
+    A_log = vi["A_log"].to(dtype)         # [H]
+    dt_bias = vi["dt_bias"].to(dtype)     # [H*D]
     scale = float(vi["scale"])
     lower_bound = float(vi["lower_bound"])
     cu = vi["cu_seqlens"].tolist()
     slots = vi["ssm_state_indices"].tolist()
     scratch = vi["intermediate_state_indices"].tolist()
 
+    ring_indices = vi.get("replayssm_ring_indices")
+    rows = slots if ring_indices is None else ring_indices.tolist()
     out = torch.zeros(1, T, H, HEAD_DIM, **f64)
-    ring_rawv = torch.zeros(cfg.slots, H, L, HEAD_DIM, **f64)
-    ring_rawk = torch.zeros(cfg.slots, H, L, HEAD_DIM, **f64)
-    ring_gk = torch.zeros(cfg.slots, H, L, HEAD_DIM, **f64)
-    ring_beta = torch.zeros(cfg.slots, H, L, **f64)
-    ic_q = torch.zeros(cfg.slots, dtn, H * HEAD_DIM, CONV_WIN, **f64)
-    ic_k = torch.zeros_like(ic_q)
-    ic_v = torch.zeros_like(ic_q)
+
+    def snapshot(name, shape):
+        value = vi.get(name)
+        return value.to(dtype).clone() if value is not None else torch.zeros(shape, **f64)
+
+    ring_shape = (cfg.slots, H, L, HEAD_DIM)
+    window_shape = (cfg.slots, dtn, H * HEAD_DIM, CONV_WIN)
+    ring_rawv = snapshot("replayssm_rawv", ring_shape)
+    ring_rawk = snapshot("replayssm_rawk", ring_shape)
+    ring_gk = snapshot("replayssm_g", ring_shape)
+    ring_beta = snapshot("replayssm_beta", (cfg.slots, H, L))
+    ic_q = snapshot("intermediate_conv_q", window_shape)
+    ic_k = snapshot("intermediate_conv_k", window_shape)
+    ic_v = snapshot("intermediate_conv_v", window_shape)
 
     for n in range(cfg.bs):
-        slot, srow = slots[n], scratch[n]
+        slot, srow, ring = slots[n], scratch[n], rows[n]
         if slot < 0:
             continue
         bos, eos = cu[n], cu[n + 1]
@@ -131,12 +140,12 @@ def verify_reference(vi: dict, cfg) -> dict:
         for h in range(H):
             off = h * HEAD_DIM
             sl = slice(off, off + HEAD_DIM)
-            wq = vi["w_q"][sl].to(torch.float64)
-            wk = vi["w_k"][sl].to(torch.float64)
-            wv = vi["w_v"][sl].to(torch.float64)
-            csq = vi["cs_q"][slot, sl].to(torch.float64)
-            csk = vi["cs_k"][slot, sl].to(torch.float64)
-            csv = vi["cs_v"][slot, sl].to(torch.float64)
+            wq = vi["w_q"][sl].to(dtype)
+            wk = vi["w_k"][sl].to(dtype)
+            wv = vi["w_v"][sl].to(dtype)
+            csq = vi["cs_q"][slot, sl].to(dtype)
+            csk = vi["cs_k"][slot, sl].to(dtype)
+            csv = vi["cs_v"][slot, sl].to(dtype)
 
             q_c, q_w = _causal_conv_silu(x_q[bos:eos, h], csq, wq)
             k_c, k_w = _causal_conv_silu(x_k[bos:eos, h], csk, wk)
@@ -145,22 +154,22 @@ def verify_reference(vi: dict, cfg) -> dict:
             ic_q[srow, :n_tok, sl] = q_w
             ic_k[srow, :n_tok, sl] = k_w
             ic_v[srow, :n_tok, sl] = v_w
-            ring_rawk[slot, h, :n_tok] = k_c      # post-conv, PRE-L2norm
-            ring_rawv[slot, h, :n_tok] = v_c
+            ring_rawk[ring, h, :n_tok] = k_c      # post-conv, PRE-L2norm
+            ring_rawv[ring, h, :n_tok] = v_c
 
             # q/k L2 norm; q additionally folds in `scale`
             q_n = q_c / torch.sqrt((q_c * q_c).sum(-1, keepdim=True) + L2_EPS) * scale
             k_n = k_c / torch.sqrt((k_c * k_c).sum(-1, keepdim=True) + L2_EPS)
 
             beta = torch.sigmoid(b_raw[bos:eos, h])
-            ring_beta[slot, h, :n_tok] = beta
+            ring_beta[ring, h, :n_tok] = beta
 
             exp_A = torch.exp(A_log[h])
             gk = lower_bound * torch.sigmoid(exp_A * (g_raw[bos:eos, h] + dt_bias[sl]))
-            ring_gk[slot, h, :n_tok] = gk
+            ring_gk[ring, h, :n_tok] = gk
             decay = torch.exp(gk)                                # [T, D]
 
-            hs = vi["recurrent_state"][slot, h].to(torch.float64)  # [V, K]
+            hs = vi["recurrent_state"][slot, h].to(dtype)  # [V, K]
             for t in range(n_tok):
                 hs = hs * decay[t][None, :]
                 shk = (hs * k_n[t][None, :]).sum(-1)             # [V]
@@ -168,9 +177,9 @@ def verify_reference(vi: dict, cfg) -> dict:
                 hs = hs + vn[:, None] * k_n[t][None, :]
                 out[0, bos + t, h] = (hs * q_n[t][None, :]).sum(-1)
 
-    if "onorm_gate" in vi:
-        gate = torch.sigmoid(vi["onorm_gate"][0].to(torch.float64))
-        w = vi["onorm_weight"].to(torch.float64)
+    if vi.get("onorm_gate") is not None:
+        gate = torch.sigmoid(vi["onorm_gate"][0].to(dtype))
+        w = vi["onorm_weight"].to(dtype)
         eps = float(vi["onorm_eps"])
         rms = torch.rsqrt((out[0] * out[0]).mean(-1, keepdim=True) + eps)
         out = (out[0] * rms * w[None, None, :] * gate).unsqueeze(0)
@@ -180,38 +189,51 @@ def verify_reference(vi: dict, cfg) -> dict:
                 ic_q=ic_q, ic_k=ic_k, ic_v=ic_v)
 
 
-def fold_reference(ci: dict, cfg) -> torch.Tensor:
+def fold_reference(ci: dict, cfg, dtype=torch.float64, track_idx=None,
+                   track_step=None, null_block_id=-1) -> torch.Tensor:
     """Recompute the exact-fold (commit) in fp64. Returns the folded `temporal`.
 
     Mirrors kda_replayssm_exact_fold_kernel: division-form L2 norm with eps
     inside the sqrt, per-K gate decay, then decay -> delta -> rank-1.
     """
-    temporal = ci["temporal"].to(torch.float64).clone()
-    rawv, rawk = ci["rawv"].to(torch.float64), ci["rawk"].to(torch.float64)
-    gkc, betac = ci["gk"].to(torch.float64), ci["beta"].to(torch.float64)
+    initial = ci["temporal"].to(dtype).clone()
+    temporal = initial.clone()
+    rawv, rawk = ci["rawv"].to(dtype), ci["rawk"].to(dtype)
+    gkc, betac = ci["gk"].to(dtype), ci["beta"].to(dtype)
     idx = ci["state_batch_indices"].tolist()
+    rings = ci.get("ring_indices")
+    rows = idx if rings is None else rings.tolist()
     acc = ci["accept_lens"].tolist()
+    tracks = track_idx.tolist() if track_idx is not None else []
+    steps = track_step.tolist() if track_step is not None else []
     nl, _, HV = temporal.shape[0], temporal.shape[1], temporal.shape[2]
     H = rawk.shape[2]
     grp = HV // H                                  # v-heads per k-head
 
     for l in range(nl):
         for n, slot in enumerate(idx):
-            if slot < 0 or acc[n] <= 0:
+            ring = rows[n]
+            if slot <= null_block_id or acc[n] <= 0 or ring < 0:
+                continue
+            if not (0 <= slot < temporal.shape[1] and ring < rawv.shape[1] and
+                    acc[n] <= rawv.shape[3]):
                 continue
             for hv in range(HV):
                 h = hv // grp
-                hs = temporal[l, slot, hv]         # [V, K]
+                hs = initial[l, slot, hv]         # [V, K]
                 for t in range(acc[n]):
-                    kk = rawk[l, slot, h, t]
-                    vv = rawv[l, slot, hv, t].clone()
-                    gg = gkc[l, slot, hv, t]
-                    bb = betac[l, slot, hv, t]
+                    kk = rawk[l, ring, h, t]
+                    vv = rawv[l, ring, hv, t].clone()
+                    gg = gkc[l, ring, hv, t]
+                    bb = betac[l, ring, hv, t]
                     kk = kk / torch.sqrt((kk * kk).sum() + L2_EPS)
                     hs = hs * torch.exp(gg)[None, :]
                     vv = vv - (hs * kk[None, :]).sum(-1)
                     vv = vv * bb
                     hs = hs + vv[:, None] * kk[None, :]
+                    if (tracks and steps[n] == t and tracks[n] > null_block_id and
+                            0 <= tracks[n] < temporal.shape[1]):
+                        temporal[l, tracks[n], hv] = hs
                 temporal[l, slot, hv] = hs
     return temporal
 
