@@ -35,17 +35,17 @@ against the upstream Python signatures so a backend can swap by importing this
 namespace instead:
 
 ``fused_kda_decode_mtp_dspark``
-    Verify path — matches ``sglang.kernels.ops.kimi_k3.kda_decode_mtp
-    .fused_kda_decode_mtp_dspark``. CACHE_RING mode only (all four
+    Verify path — matches ``sglang.kernels.ops.attention.kda_decode_mtp
+    .fused_kda_decode_mtp_dspark`` at e35546662c07e2e3f6ce32f1d44a3884bedd8777. CACHE_RING mode only (all four
     ``replayssm_*`` rings are required, ``intermediate_ssm`` snapshots are
     skipped); the gated output RMSNorm can be fused through ``onorm_*``. The
     persistent recurrent / conv states are read-only; per-step raw inputs go to
     the four ring caches (consumed by the commit-time exact fold).
 
 ``commit_kda_replayssm_after_verify``
-    Commit path — matches ``sglang.kernels.ops.attention.fla
+    Commit path — matches ``sglang.kernels.ops.attention.linear
     .kda_replayssm_spec_decode.commit_kda_replayssm_after_verify``. Replays each
-    request's accepted prefix into the fp32 checkpoint (in place, one launch for
+    request's accepted prefix into the fp32/bf16 checkpoint (in place, one launch for
     all layers) and rolls back the conv state to the last accepted step.
 
 The host bindings live in ``src/decode/kda_replayssm_sglang/`` and use the
@@ -104,6 +104,7 @@ def fused_kda_decode_mtp_dspark(
     onorm_weight: Optional[torch.Tensor] = None,
     onorm_eps: Optional[float] = None,
     out: Optional[torch.Tensor] = None,
+    replayssm_ring_indices: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Run Kimi-K3 KDA verify (DSpARK rollback), CACHE_RING mode.
 
@@ -120,8 +121,11 @@ def fused_kda_decode_mtp_dspark(
     Q/K/V and gate inputs may have a token stride (for split mixed-QKV views),
     with contiguous head/channel dimensions. Conv states ``[slot, H*128, 3]``
     and windows ``[scratch, step, H*128, 3]`` accept strided views, including
-    sglang's split/transposed conv pool and dense scratch. State, rings and
-    output keep their contiguous layouts.
+    sglang's split/transposed conv pool and dense scratch. FP32/BF16 state
+    accepts aligned slot pitches with contiguous inner dimensions; rings accept
+    positive nonoverlapping strides. Output remains contiguous. Persistent
+    state uses ssm_state_indices, rings use replayssm_ring_indices (None uses
+    state slots), and windows use intermediate_state_indices.
     """
     rings = (replayssm_rawv, replayssm_rawk, replayssm_g, replayssm_beta)
     if any(r is None for r in rings):
@@ -155,6 +159,7 @@ def fused_kda_decode_mtp_dspark(
         cu_seqlens, float(scale), float(lower_bound),
         onorm_gate, onorm_weight,
         float(onorm_eps) if apply_onorm else None,
+        replayssm_ring_indices,
     )
     return out
 
@@ -168,7 +173,9 @@ def commit_kda_replayssm_after_verify(
     mamba_track_indices: Optional[torch.Tensor] = None,
     mamba_steps_to_track: Optional[torch.Tensor] = None,
     null_block_id: int = -1,
-    conv_state_layout: str = "dim_width",
+    conv_state_layout: str = "auto",
+    ring_indices: Optional[torch.Tensor] = None,
+    src_indices_raw: Optional[torch.Tensor] = None,
 ) -> None:
     """Fold each layer's accepted window into ``spec_state.temporal`` and roll
     back conv.
@@ -178,11 +185,44 @@ def commit_kda_replayssm_after_verify(
     ``replayssm_rawv/rawk/g/beta``, ``conv``, and ``intermediate_conv_window``.
     ``conv_state_layout="width_dim"`` consumes SGLang's conv pools
     ``[layers, slots, width, dim]`` and scratch directly through transpose views.
-    The default preserves the original PLA ``[..., dim, width]`` contract.
+    The default auto-detects either layout, preferring dim_width if ambiguous.
+    FP32/BF16 checkpoints may have independent layer/slot pitches. Accepted
+    steps stay in FP32; only final/tracking stores convert to checkpoint dtype.
+    ring_indices maps requests to ring rows (None uses state slots);
+    src_indices_raw maps both conv scatters to scratch rows (None uses request
+    rows). Conv source windows may overlap because they are read-only.
     """
-    assert conv_state_layout in ("dim_width", "width_dim")
-    assert len(spec_state.conv) == len(spec_state.intermediate_conv_window)
+    if conv_state_layout not in ("auto", "dim_width", "width_dim"):
+        raise ValueError("conv_state_layout must be auto, dim_width, or width_dim")
+    if (mamba_track_indices is None) != (mamba_steps_to_track is None):
+        raise ValueError("tracking indices and steps must be supplied together")
+    if len(spec_state.conv) != len(spec_state.intermediate_conv_window):
+        raise ValueError("conv pool and scratch group counts must match")
+    conv_pairs = []
+    for destination, source in zip(spec_state.conv, spec_state.intermediate_conv_window):
+        if destination.ndim != 4 or source.ndim != 5:
+            raise ValueError("conv ranks must be destination=4 and source=5")
+        dim_width = (destination.shape[-2:] == source.shape[-2:] and
+                     1 <= destination.shape[-1] <= 4)
+        width_dim = (destination.shape[-2:] == source.shape[-2:] and
+                     1 <= destination.shape[-2] <= 4)
+        transpose = conv_state_layout == "width_dim" or (
+            conv_state_layout == "auto" and not dim_width and width_dim)
+        if not (width_dim if transpose else dim_width):
+            raise ValueError("conv pool/scratch shapes do not define a window of width 1..4")
+        if transpose:
+            destination = destination.transpose(-1, -2)
+            source = source.transpose(-1, -2)
+        conv_pairs.append((destination, source))
     num_k_heads = spec_state.replayssm_rawk.shape[2]
+    joint = getattr(_C, "try_fold_rollback", None)
+    if joint is not None and len(conv_pairs) == 1 and mamba_track_indices is None:
+        destination, source = conv_pairs[0]
+        if joint(spec_state.temporal, spec_state.replayssm_rawv, spec_state.replayssm_rawk,
+                 spec_state.replayssm_g, spec_state.replayssm_beta, state_batch_indices,
+                 accept_lens, num_k_heads, null_block_id, ring_indices, destination,
+                 source, last_correct_step_indices, src_indices_raw):
+            return
     _C.fold_all_layers(
         spec_state.temporal,
         spec_state.replayssm_rawv,
@@ -195,17 +235,13 @@ def commit_kda_replayssm_after_verify(
         mamba_steps_to_track,
         num_k_heads,
         null_block_id,
+        ring_indices,
     )
-    for conv_states, interm_conv in zip(
-        spec_state.conv, spec_state.intermediate_conv_window
-    ):
-        if conv_state_layout == "width_dim":
-            conv_states = conv_states.transpose(-1, -2)
-            interm_conv = interm_conv.transpose(-1, -2)
+    for conv_states, interm_conv in conv_pairs:
         _C.conv_window_scatter(
             conv_states, interm_conv, state_batch_indices,
-            last_correct_step_indices)
+            last_correct_step_indices, src_indices_raw)
         if mamba_track_indices is not None and mamba_steps_to_track is not None:
             _C.conv_window_scatter(
                 conv_states, interm_conv, mamba_track_indices,
-                mamba_steps_to_track)
+                mamba_steps_to_track, src_indices_raw)

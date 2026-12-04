@@ -61,7 +61,8 @@ void kda_verify_dspark(torch::Tensor x_q, torch::Tensor x_k, torch::Tensor x_v,
                        double lower_bound,
                        std::optional<torch::Tensor> onorm_gate,
                        std::optional<torch::Tensor> onorm_weight,
-                       std::optional<double> onorm_eps) {
+                       std::optional<double> onorm_eps,
+                       std::optional<torch::Tensor> ring_idx) {
   const bool apply_onorm = onorm_gate.has_value();
   TORCH_CHECK(onorm_weight.has_value() == apply_onorm &&
                   onorm_eps.has_value() == apply_onorm,
@@ -87,7 +88,7 @@ void kda_verify_dspark(torch::Tensor x_q, torch::Tensor x_k, torch::Tensor x_v,
         {"ring_rawv", &ring_rawv}, {"ring_rawk", &ring_rawk},
         {"ring_g", &ring_g}, {"ring_beta", &ring_beta},
         {"slot_idx", &slot_idx}, {"scratch_idx", &scratch_idx},
-        {"cu_seqlens", &cu_seqlens},
+        {"cu_seqlens", &cu_seqlens}, {"ring_idx", ring_idx ? &*ring_idx : nullptr},
         {"onorm_gate", apply_onorm ? &*onorm_gate : nullptr},
         {"onorm_weight", apply_onorm ? &*onorm_weight : nullptr}},
         "scale=" + std::to_string(scale) +
@@ -99,7 +100,7 @@ void kda_verify_dspark(torch::Tensor x_q, torch::Tensor x_k, torch::Tensor x_v,
                               ic_q, ic_k, ic_v, ring_rawv, ring_rawk, ring_g,
                               ring_beta, slot_idx, scratch_idx, cu_seqlens,
                               scale, lower_bound, onorm_gate, onorm_weight,
-                              onorm_eps);
+                              onorm_eps, ring_idx);
   // Layout constants shared with the device TU.
   constexpr int DIM = 128;
   constexpr int CONV_W = 4;
@@ -114,9 +115,12 @@ void kda_verify_dspark(torch::Tensor x_q, torch::Tensor x_k, torch::Tensor x_v,
               "dense 1 + num_spec tokens per request");
   const int T_LOOP = T / N;
   TORCH_CHECK(ring_rawv.dim() == 4, "rawv ring must be [slot, H, L, 128]");
-  const int L = ring_rawv.size(2), slots = ring_rawv.size(0);
+  const int L = ring_rawv.size(2), ring_rows = ring_rawv.size(0);
+  TORCH_CHECK(h0.dim() == 4, "state must have four dimensions");
+  const int slots = h0.size(0);
   TORCH_CHECK(L >= T_LOOP, "ring shorter than the draft window");
-  TORCH_CHECK(h0.scalar_type() == torch::kFloat32, "recurrent state must be fp32");
+  TORCH_CHECK(h0.scalar_type() == torch::kFloat32 || h0.scalar_type() == torch::kBFloat16,
+              "recurrent state must be fp32/bf16");
   TORCH_CHECK(x_q.scalar_type() == torch::kBFloat16, "inputs must be bf16");
   TORCH_CHECK(h0.sizes() == torch::IntArrayRef({slots, H, DIM, DIM}),
               "state must be [slot, H, 128, 128]");
@@ -126,9 +130,9 @@ void kda_verify_dspark(torch::Tensor x_q, torch::Tensor x_k, torch::Tensor x_v,
                         slot_idx, scratch_idx, cu_seqlens})
     TORCH_CHECK(t.device() == x_q.device(), "verify tensors must share one device");
   for (const auto& t : {ring_rawv, ring_rawk, ring_g})
-    TORCH_CHECK(t.sizes() == torch::IntArrayRef({slots, H, L, DIM}),
+    TORCH_CHECK(t.sizes() == torch::IntArrayRef({ring_rows, H, L, DIM}),
                 "invalid verify ring shape");
-  TORCH_CHECK(ring_beta.sizes() == torch::IntArrayRef({slots, H, L}) &&
+  TORCH_CHECK(ring_beta.sizes() == torch::IntArrayRef({ring_rows, H, L}) &&
               ring_rawv.scalar_type() == torch::kBFloat16 &&
               ring_rawk.scalar_type() == torch::kBFloat16 &&
               ring_g.scalar_type() == torch::kFloat32 &&
@@ -141,14 +145,26 @@ void kda_verify_dspark(torch::Tensor x_q, torch::Tensor x_k, torch::Tensor x_v,
               A_log.is_contiguous() && dt_bias.is_contiguous() &&
               A_log.scalar_type() == torch::kFloat32 &&
               dt_bias.scalar_type() == torch::kFloat32, "invalid gate weights");
-  TORCH_CHECK(h0.storage_offset() % 4 == 0,
-              "recurrent state must be 16-byte aligned for float4 loads");
-  for (const auto& t : {slot_idx, scratch_idx, cu_seqlens})
-    TORCH_CHECK(t.dim() == 1 &&
+  TORCH_CHECK(h0.stride(3) == 1 && h0.stride(2) == DIM &&
+              h0.stride(1) == DIM * DIM,
+              "recurrent state inner dimensions must be contiguous");
+  kda_positive_layout(h0, "h0");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(h0.data_ptr()) % 16 == 0 &&
+              h0.stride(0) % (16 / h0.element_size()) == 0,
+              "verify state base and slot pitch must be 16-byte aligned");
+  for (const auto& t : {ring_rawv, ring_rawk, ring_g, ring_beta})
+    kda_positive_layout(t, "verify ring");
+  auto check_index = [&](const torch::Tensor& t, int64_t count) {
+    TORCH_CHECK(t.device() == x_q.device() && t.dim() == 1 && t.numel() >= count &&
                 (t.scalar_type() == torch::kInt32 || t.scalar_type() == torch::kInt64),
-                "verify indices must be int32/int64 vectors");
-  TORCH_CHECK(slot_idx.numel() == N && scratch_idx.numel() >= N,
-              "verify index count mismatch");
+                "verify indices must be int32/int64 vectors of sufficient length");
+    kda_positive_layout(t, "verify index");
+  };
+  check_index(slot_idx, N);
+  TORCH_CHECK(slot_idx.numel() == N, "verify state index count mismatch");
+  check_index(scratch_idx, N);
+  check_index(cu_seqlens, N + 1);
+  if (ring_idx) check_index(*ring_idx, N);
 
   // Layout strides (in elements). The kernel addresses q/k/v, conv states and
   // scratch windows purely through these, so native sglang split/transpose
@@ -183,15 +199,19 @@ void kda_verify_dspark(torch::Tensor x_q, torch::Tensor x_k, torch::Tensor x_v,
               beta_in.stride(2) == 1 && beta_in.stride(1) >= H,
               "beta must be bf16 [1, T, H] with contiguous heads");
   TORCH_CHECK(out.sizes() == x_q.sizes() && out.is_contiguous() &&
-              out.scalar_type() == torch::kBFloat16 && h0.is_contiguous() &&
-              ring_rawv.is_contiguous() && ring_rawk.is_contiguous() &&
-              ring_g.is_contiguous() && ring_beta.is_contiguous(),
-              "output, recurrent state and rings must be contiguous");
+              out.scalar_type() == torch::kBFloat16,
+              "output must be contiguous bf16");
+  for (const auto& t : {cs_q, cs_k, cs_v, ic_q, ic_k, ic_v})
+    kda_positive_layout(t, "conv state/window");
+  TORCH_CHECK(ic_q.size(0) == ic_k.size(0) && ic_q.size(0) == ic_v.size(0),
+              "verify scratch capacities must match");
   const pla::kda_mtp::VerifyStrides strides{
       input_stride(x_q), input_stride(x_k), input_stride(x_v),
       input_stride(g_in), beta_in.stride(1),
       conv_strides(cs_q), conv_strides(cs_k), conv_strides(cs_v),
-      window_strides(ic_q), window_strides(ic_k), window_strides(ic_v)};
+      window_strides(ic_q), window_strides(ic_k), window_strides(ic_v),
+      kda_replay_io(h0, ring_rawv, ring_rawk, ring_g, ring_beta, false,
+                    slot_idx, ring_idx, ic_q.size(0), T)};
 
   pla::kda_mtp::OnormArgs onorm{nullptr, nullptr, nullptr, 0, 0.f};
   torch::Tensor onorm_staging;
@@ -219,26 +239,19 @@ void kda_verify_dspark(torch::Tensor x_q, torch::Tensor x_k, torch::Tensor x_v,
 
   sanity_verify_dspark_values(x_q, x_k, x_v, w_q, w_k, w_v, cs_q, cs_k, cs_v,
                               h0, ic_q, ic_k, ic_v, slot_idx, scratch_idx,
-                              cu_seqlens, N, T, T_LOOP, slots, onorm_weight);
+                              cu_seqlens, N, T, T_LOOP, slots, onorm_weight, ring_idx, ring_rows);
 
-  // int32 and int64 indices go to the kernel as they are (no cast kernel).
-  auto si = slot_idx.contiguous();
-  auto sc = scratch_idx.contiguous();
-  auto cu = cu_seqlens.contiguous();
-  auto index = [](const torch::Tensor& t) {
-    return pla::kda_mtp::IndexArg{t.data_ptr(), t.scalar_type() == torch::kInt64};
-  };
 
   pla::kda_mtp::launch_verify(
       x_q.data_ptr(), x_k.data_ptr(), x_v.data_ptr(),
       g_in.data_ptr(), beta_in.data_ptr(),
       w_q.data_ptr<float>(), w_k.data_ptr<float>(), w_v.data_ptr<float>(),
       cs_q.data_ptr(), cs_k.data_ptr(), cs_v.data_ptr(),
-      A_log.data_ptr<float>(), dt_bias.data_ptr<float>(), h0.data_ptr<float>(),
+      A_log.data_ptr<float>(), dt_bias.data_ptr<float>(), h0.data_ptr(),
       out.data_ptr(), ic_q.data_ptr(), ic_k.data_ptr(), ic_v.data_ptr(),
       ring_rawv.data_ptr(), ring_rawk.data_ptr(),
       ring_g.data_ptr<float>(), ring_beta.data_ptr<float>(),
-      index(si), index(sc), index(cu),
+      kda_index(slot_idx), kda_index(scratch_idx), kda_index(cu_seqlens),
       H, N, T_LOOP, L, (float)scale, (float)lower_bound, strides, onorm,
       pla::current_stream());
   C10_CUDA_KERNEL_LAUNCH_CHECK();

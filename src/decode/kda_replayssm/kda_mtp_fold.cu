@@ -47,6 +47,7 @@
 #include <hggc_runtime.h>
 
 #include <cstdint>
+#include <type_traits>
 
 #include "kda_mtp_abi.h"
 
@@ -54,6 +55,10 @@ namespace {
 
 using BF16 = __ppu_bfloat16;
 using pla::kda_mtp::IndexArg;
+using pla::kda_mtp::RingStrides;
+using pla::kda_mtp::ReplayIO;
+using pla::kda_mtp::state_load4;
+using pla::kda_mtp::state_store4;
 
 // Branch-free: an int64 index's low word (== static_cast<int>, little endian)
 // is int32 element 2*i. A wide/narrow branch made the compiler drain every
@@ -194,11 +199,12 @@ __device__ __forceinline__ void stage_window(
     float* __restrict__ s_kk, float* __restrict__ s_dc, int warp, int lane,
     int nwarps, int n_commit, const BF16* __restrict__ rawk_p,
     const float* __restrict__ gk_p, float* s_v, float* s_beta,
-    const BF16* rawv_p, const float* beta_p, int v_base, int V) {
+    const BF16* rawv_p, const float* beta_p, int v_base, int V,
+    RingStrides ks, RingStrides gs, RingStrides vs, RingStrides bs) {
   constexpr int BV = STAGE_VALUES ? STAGE_BV : KDA_FOLD_BV;
   for (int t = warp; t < n_commit; t += nwarps) {
-    const BF16* rk = rawk_p + (long)t * KDIM;
-    const float* gk = gk_p + (long)t * KDIM;
+    const BF16* rk = rawk_p + (long)t * ks.step;
+    const float* gk = gk_p + (long)t * gs.step;
     float* kk_t = s_kk + (long)t * KDIM;
     float* dc_t = s_dc + (long)t * KDIM;
     if constexpr (STAGE_VALUES) {
@@ -231,7 +237,7 @@ __device__ __forceinline__ void stage_window(
       float sq = 0.f;
 #pragma unroll
       for (int m = 0; m < K_PER_LANE; ++m) {
-        kv[m] = PLA_BF162FLOAT(rk[lane + m * 32]);
+        kv[m] = PLA_BF162FLOAT(rk[(lane + m * 32) * ks.channel]);
         sq += kv[m] * kv[m];
       }
       sq = warp_bfly_add(sq, 32);
@@ -240,7 +246,7 @@ __device__ __forceinline__ void stage_window(
       for (int m = 0; m < K_PER_LANE; ++m) {
         const int k = lane + m * 32;
         kk_t[k] = kv[m] * kinv;
-        dc_t[k] = __expf(gk[k]);
+        dc_t[k] = __expf(gk[k * gs.channel]);
       }
     }
   }
@@ -252,11 +258,59 @@ __device__ __forceinline__ void stage_window(
 // rawk   [layers, slots, H,  L, K] bf16
 // gk     [layers, slots, HV, L, K] fp32
 // beta   [layers, slots, HV, L]    fp32
+struct TiledRollback : pla::kda_mtp::PackedRollback {};
+struct InlineRollback : pla::kda_mtp::PackedRollback {};
+
+template <typename Copy>
+__device__ __forceinline__ bool is_rollback_block(int heads, const Copy&) {
+  if constexpr (std::is_same_v<Copy, TiledRollback>)
+    return blockIdx.y >= static_cast<unsigned>(heads);
+  return blockIdx.y == static_cast<unsigned>(heads);
+}
+
+template <typename Copy>
+__device__ __forceinline__ void rollback_row(Copy conv, IndexArg slots, int row, int heads) {
+  const int dst = pla::kda_mtp::checked_index(slots, row);
+  const int step = pla::kda_mtp::checked_index(conv.step, row);
+  const int src = conv.source.data ? pla::kda_mtp::checked_index(conv.source, row) : row;
+  if (dst < 0 || dst >= conv.dst_rows || step < 0 || step >= conv.steps ||
+      src < 0 || src >= conv.src_rows) return;
+  const auto* from = static_cast<const uint4*>(conv.src) + src * conv.src_pitch +
+                     step * conv.step_pitch;
+  auto* to = static_cast<uint4*>(conv.dst) + dst * conv.dst_pitch;
+  unsigned block = blockIdx.x, blocks = gridDim.x;
+  if constexpr (std::is_same_v<Copy, TiledRollback>) {
+    block += (blockIdx.y - static_cast<unsigned>(heads)) * gridDim.x;
+    blocks *= gridDim.y - static_cast<unsigned>(heads);
+  }
+  for (int64_t i = block * blockDim.x + threadIdx.x; i < conv.vectors;
+       i += blocks * blockDim.x) to[i] = from[i];
+}
+
+template <typename Copy>
+__device__ __forceinline__ void inline_rollback_row(Copy conv, int dst, int row) {
+  const int start = (static_cast<int>(blockIdx.y) * static_cast<int>(gridDim.x) +
+                     static_cast<int>(blockIdx.x)) * static_cast<int>(blockDim.x);
+  const int vectors = static_cast<int>(conv.vectors);
+  if (start >= vectors) return;
+  const int step = pla::kda_mtp::checked_index(conv.step, row);
+  const int src = conv.source.data ? pla::kda_mtp::checked_index(conv.source, row) : row;
+  if (dst < 0 || dst >= conv.dst_rows || step < 0 || step >= conv.steps ||
+      src < 0 || src >= conv.src_rows) return;
+  const auto* from = static_cast<const uint4*>(conv.src) + src * conv.src_pitch +
+                     step * conv.step_pitch;
+  auto* to = static_cast<uint4*>(conv.dst) + dst * conv.dst_pitch;
+  const int stride = static_cast<int>(gridDim.x) * static_cast<int>(gridDim.y) *
+                     static_cast<int>(blockDim.x);
+  for (int i = start + static_cast<int>(threadIdx.x); i < vectors; i += stride)
+    to[i] = from[i];
+}
+
 template <bool STAGE_VALUES, int ROWS, bool NATIVE = false, bool GLOBAL_STORE = false,
-          bool INPLACE = false>
+          bool INPLACE = false, typename StateT = float, bool REVERSE = false, typename... Rollback>
 __global__ __launch_bounds__(STAGE_VALUES ? STAGE_LANES / ROWS : THREADS)
 void fold_kernel(
-    float* __restrict__ h0, const BF16* __restrict__ rawv,
+    StateT* __restrict__ h0, const BF16* __restrict__ rawv,
     const BF16* __restrict__ rawk, const float* __restrict__ gkc,
     const float* __restrict__ betac, IndexArg slot_idx, IndexArg accept_lens,
     IndexArg track_idx, IndexArg track_step, long stride_h_layer,
@@ -264,11 +318,27 @@ void fold_kernel(
     long stride_rawk_layer, long stride_rawk_slot, long stride_gk_layer,
     long stride_gk_slot, long stride_beta_layer, long stride_beta_slot, int H,
     int HV, int V, int L, int null_block_id, bool has_track,
-    pla::kda_mtp::NativeFold native = {}) {
+    pla::kda_mtp::NativeFold native = {}, ReplayIO replay = {}, Rollback... rollback) {
+  static_assert(!REVERSE || (STAGE_VALUES && !NATIVE && sizeof...(Rollback) == 1));
+  constexpr bool INLINE_ROLLBACK = (std::is_same_v<Rollback, InlineRollback> || ...);
+  const int request_row = REVERSE ? gridDim.z - 1 - blockIdx.z : blockIdx.z;
+  if constexpr (sizeof...(Rollback) == 1 && !INLINE_ROLLBACK) {
+    static_assert(STAGE_VALUES && !NATIVE);  // The host excludes tracking for joint rollback.
+    if (is_rollback_block(HV, rollback...)) {
+      rollback_row(rollback..., slot_idx, request_row, HV);
+      return;
+    }
+  }
   constexpr bool PROTECT = NATIVE && GLOBAL_STORE && pla::kda_mtp::kNativeNumericalProtection;
   static_assert(STAGE_VALUES || ROWS == 1, "only the staged path blocks rows");
   constexpr int THREADS = STAGE_VALUES ? STAGE_LANES / ROWS : KDA_FOLD_THREADS;
-  if constexpr (INPLACE) has_track = false;
+  // The tc02 joint launch admits only requests without checkpoint tracking.
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+  constexpr bool UNTRACKED = INPLACE || sizeof...(Rollback) == 1;
+#else
+  constexpr bool UNTRACKED = INPLACE || INLINE_ROLLBACK;
+#endif
+  if constexpr (UNTRACKED) has_track = false;
   constexpr int BV = STAGE_VALUES ? STAGE_BV : KDA_FOLD_BV;
   constexpr int KGRPS = THREADS * ROWS / BV;
   constexpr int ROW_STEP = BV / ROWS;  // a thread's rows are ROW_STEP apart
@@ -277,7 +347,7 @@ void fold_kernel(
   // All index loads issue before any branch on them so their cold misses
   // overlap; the head/layer split is 32-bit (a long divide here was a
   // ~100-instruction software sequence ahead of the loads).
-  const int i_n = STAGE_VALUES ? blockIdx.z : blockIdx.y;
+  const int i_n = STAGE_VALUES ? request_row : blockIdx.y;
   int* precision_flag = nullptr;
   if constexpr (PROTECT) {
     precision_flag = native.precision_flags +
@@ -290,20 +360,34 @@ void fold_kernel(
     n_commit = __ldg(static_cast<const int*>(accept_lens.data) + i_n);
     if (n_commit <= 0) return;
   }
-  const int slot = index_at(slot_idx, i_n);
+  const auto read_index = [](IndexArg arg, int row) {
+    if constexpr (NATIVE) return index_at(arg, row);
+    else return pla::kda_mtp::checked_index(arg, row);
+  };
+  const int slot = read_index(slot_idx, i_n);
   if constexpr (!(NATIVE && GLOBAL_STORE))
-    n_commit = index_at(accept_lens, i_n);
+    n_commit = read_index(accept_lens, i_n);
+  if constexpr (INLINE_ROLLBACK) {
+    static_assert(STAGE_VALUES && !NATIVE && sizeof...(Rollback) == 1);
+    inline_rollback_row((rollback, ...), slot, i_n);
+  }
   // Without tracking the host aliases track_* to slot_idx/accept_lens, so the
   // unconditional loads stay in bounds and need no branch.
-  const int t_track_raw = INPLACE ? 0 : index_at(track_step, i_n);
-  const int slot_track_raw = INPLACE ? null_block_id : index_at(track_idx, i_n);
+  const int t_track_raw = UNTRACKED ? 0 : read_index(track_step, i_n);
+  const int slot_track_raw = UNTRACKED ? null_block_id : read_index(track_idx, i_n);
   const int t_track = has_track ? t_track_raw - (NATIVE ? 1 : 0) : -1;
   const int slot_track = has_track ? slot_track_raw : null_block_id;
   const int i_vtile = blockIdx.x;
   const int i_hvl = STAGE_VALUES ? blockIdx.y : blockIdx.z;
-  const long i_layer = i_hvl / HV;
-  const int i_hv = i_hvl % HV;
-  const int i_h = i_hv / (HV / H);
+  // Joint rollback has one layer. Its copy CTAs have already returned.
+  constexpr bool one_layer = (INPLACE && sizeof...(Rollback) == 1) || INLINE_ROLLBACK;
+  const long i_layer = one_layer ? 0 : i_hvl / HV;
+  const int i_hv = one_layer ? static_cast<int>(blockIdx.y) : i_hvl % HV;
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+  const int i_h = (one_layer && H == HV) ? i_hv : i_hv / (HV / H);
+#else
+  const int i_h = (INLINE_ROLLBACK && H == HV) ? i_hv : i_hv / (HV / H);
+#endif
   if (slot <= null_block_id || n_commit <= 0) return;
   if constexpr (NATIVE) {
     const int64_t* table = native.layers + i_layer * pla::kda_mtp::kReplayColumns;
@@ -324,7 +408,17 @@ void fold_kernel(
     stride_gk_slot = (long)HV * L * KDIM;
     stride_beta_slot = (long)HV * L;
   }
-  const int record_row = NATIVE ? i_n : slot;
+  const int record_row = NATIVE ? i_n : replay.rings.data ? read_index(replay.rings, i_n) : slot;
+  if constexpr (!NATIVE) {
+    if (slot < 0 || slot >= replay.state_slots || record_row < 0 ||
+        record_row >= replay.ring_rows || n_commit > L) return;
+    if (slot_track < 0 || slot_track >= replay.state_slots) has_track = false;
+  }
+  // Staged dispatch validates dense inner strides; layer/row pitches remain independent.
+  const RingStrides ks = NATIVE || STAGE_VALUES ? RingStrides{0, 0, (long)L * KDIM, KDIM, 1} : replay.rawk;
+  const RingStrides gs = NATIVE || STAGE_VALUES ? RingStrides{0, 0, (long)L * KDIM, KDIM, 1} : replay.gate;
+  const RingStrides vs = NATIVE || STAGE_VALUES ? RingStrides{0, 0, (long)L * V, V, 1} : replay.rawv;
+  const RingStrides bs = NATIVE || STAGE_VALUES ? RingStrides{0, 0, L, 1, 0} : replay.beta;
 
   const int tid = threadIdx.x;
   const int v_local = tid / KGRPS;
@@ -332,21 +426,21 @@ void fold_kernel(
   const int v = i_vtile * BV + v_local;
   const bool v_ok = (NATIVE && GLOBAL_STORE) || v < V;
 
-  float* h_base = h0 + i_layer * stride_h_layer + slot * stride_h_slot +
+  StateT* h_base = h0 + i_layer * stride_h_layer + slot * stride_h_slot +
                       (long)i_hv * V * KDIM;
   // element (v, k) lives at v*K + k -- the Triton tile is [K, V] transposed
-  float* p_h_row = h_base + (long)v * KDIM;
+  StateT* p_h_row = h_base + (long)v * KDIM;
 
   const BF16* rawk_p =
       rawk + i_layer * stride_rawk_layer + record_row * stride_rawk_slot +
-      (long)i_h * L * KDIM;
+      (long)i_h * ks.head;
   const BF16* rawv_p =
       rawv + i_layer * stride_rawv_layer + record_row * stride_rawv_slot +
-      (long)i_hv * L * V;
+      (long)i_hv * vs.head;
   const float* gk_p = gkc + i_layer * stride_gk_layer + record_row * stride_gk_slot +
-                      (long)i_hv * L * KDIM;
+                      (long)i_hv * gs.head;
   const float* beta_p = betac + i_layer * stride_beta_layer +
-                        record_row * stride_beta_slot + (long)i_hv * L;
+                        record_row * stride_beta_slot + (long)i_hv * bs.head;
 
   bool check_condition = false;
   if constexpr (PROTECT) {
@@ -374,23 +468,24 @@ void fold_kernel(
   float* const s_kk = reinterpret_cast<float*>(smem_raw);
   float* const s_dc = s_kk + (long)L * KDIM;
 
-  const float4* p_h4 = reinterpret_cast<const float4*>(p_h_row);
+  const bool aligned_state = NATIVE || replay.state_aligned;
   float4 st[ROWS][F4_PER_THREAD];
   if constexpr (!STAGE_VALUES) {
 #pragma unroll
     for (int i = 0; i < F4_PER_THREAD; ++i)
-      st[0][i] = v_ok ? p_h4[f4_index<KGRPS>(k_grp, i)] : make_float4(0.f, 0.f, 0.f, 0.f);
+      st[0][i] = v_ok ? state_load4(p_h_row + 4 * f4_index<KGRPS>(k_grp, i), aligned_state) : make_float4(0.f, 0.f, 0.f, 0.f);
   }
   float* const s_v = s_dc + (long)L * KDIM;
   float* const s_beta = s_v + (STAGE_VALUES ? L * BV : 0);
   stage_window<STAGE_VALUES>(s_kk, s_dc, tid >> 5, tid & 31, THREADS / 32,
-      n_commit, rawk_p, gk_p, s_v, s_beta, rawv_p, beta_p, i_vtile * BV, V);
+      n_commit, rawk_p, gk_p, s_v, s_beta, rawv_p, beta_p, i_vtile * BV, V, ks, gs, vs, bs);
   if constexpr (STAGE_VALUES) {
 #pragma unroll
     for (int r = 0; r < ROWS; ++r)
 #pragma unroll
       for (int i = 0; i < F4_PER_THREAD; ++i)
-        st[r][i] = p_h4[r * ROW_STEP * KDIM / 4 + f4_index<KGRPS>(k_grp, i)];
+        st[r][i] = state_load4(p_h_row + r * ROW_STEP * KDIM +
+                              4 * f4_index<KGRPS>(k_grp, i), aligned_state);
     __syncthreads();
   }
 
@@ -434,8 +529,8 @@ void fold_kernel(
     for (int r = 0; r < ROWS; ++r) {
       const float sum = warp_bfly_add(shk[r], KGRPS);
       const float vv = STAGE_VALUES ? s_v[t * BV + v_local + r * ROW_STEP] :
-          (v_ok ? PLA_BF162FLOAT(rawv_p[(long)t * V + v]) : 0.f);
-      const float vn = (vv - sum) * (STAGE_VALUES ? s_beta[t] : beta_p[t]);
+          (v_ok ? PLA_BF162FLOAT(rawv_p[(long)t * vs.step + v * vs.channel]) : 0.f);
+      const float vn = (vv - sum) * (STAGE_VALUES ? s_beta[t] : beta_p[t * bs.step]);
       float state_scale = 0.f, residual_scale = 0.f;
 #pragma unroll
       for (int i = 0; i < F4_PER_THREAD; ++i) {
@@ -468,18 +563,17 @@ void fold_kernel(
 
     const bool defer_boundary = PROTECT && check_condition && slot_track == slot;
     if (has_track && t == t_track && slot_track > null_block_id && v_ok && !defer_boundary) {
-      float4* p_tr = reinterpret_cast<float4*>(
-          h0 + i_layer * stride_h_layer + (long)slot_track * stride_h_slot +
-          (long)i_hv * V * KDIM + (long)v * KDIM);
+      StateT* p_tr = h0 + i_layer * stride_h_layer + (long)slot_track * stride_h_slot +
+          (long)i_hv * V * KDIM + (long)v * KDIM;
 #pragma unroll
       for (int r = 0; r < ROWS; ++r)
 #pragma unroll
         for (int i = 0; i < F4_PER_THREAD; ++i) {
           const int offset = r * ROW_STEP * KDIM / 4 + f4_index<KGRPS>(k_grp, i);
           if constexpr (NATIVE && GLOBAL_STORE)
-            store_native_state_vector(p_tr + offset, st[r][i]);
+            store_native_state_vector(reinterpret_cast<float4*>(p_tr) + offset, st[r][i]);
           else
-            p_tr[offset] = st[r][i];
+            state_store4(p_tr + 4 * offset, st[r][i], aligned_state);
         }
     }
   }
@@ -511,20 +605,19 @@ void fold_kernel(
   }
 
   if (v_ok) {
-    float* destination = p_h_row;
+    StateT* destination = p_h_row;
     if constexpr (NATIVE && !INPLACE)
       destination = h0 + (long)index_at(native.final_indices, i_n) * stride_h_slot +
                     (long)i_hv * V * KDIM + (long)v * KDIM;
-    float4* o4 = reinterpret_cast<float4*>(destination);
 #pragma unroll
     for (int r = 0; r < ROWS; ++r)
 #pragma unroll
       for (int i = 0; i < F4_PER_THREAD; ++i) {
         const int offset = r * ROW_STEP * KDIM / 4 + f4_index<KGRPS>(k_grp, i);
         if constexpr (NATIVE && GLOBAL_STORE)
-          store_native_state_vector(o4 + offset, st[r][i]);
+          store_native_state_vector(reinterpret_cast<float4*>(destination) + offset, st[r][i]);
         else
-          o4[offset] = st[r][i];
+          state_store4(destination + 4 * offset, st[r][i], aligned_state);
       }
   }
 }
@@ -595,21 +688,22 @@ __global__ __launch_bounds__(128) void fold_precise_native(
 template <typename T, int KM1, int D_PER_THREAD, bool PACKED>
 __global__ void conv_scatter_kernel(
     const T* __restrict__ src, T* __restrict__ dst,
-    IndexArg dst_idx, IndexArg step_idx,
+    IndexArg dst_idx, IndexArg step_idx, IndexArg src_idx,
     int dim, long s_layer, long s_req, long s_step, long s_dim, long s_win,
     long d_layer, long d_req, long d_dim, long d_win,
     int src_req_size, int src_step_size,
     int dst_req_size) {
   const int i_req = blockIdx.x;
   const long i_layer = blockIdx.y;
-  const int step = index_at(step_idx, i_req);
-  const int d_i = index_at(dst_idx, i_req);  // issued with step, not after
+  const int step = pla::kda_mtp::checked_index(step_idx, i_req);
+  const int d_i = pla::kda_mtp::checked_index(dst_idx, i_req);  // issued with step, not after
+  const int s_i = src_idx.data ? pla::kda_mtp::checked_index(src_idx, i_req) : i_req;
   if (step < 0) return;
-  if (!(d_i >= 0 && d_i < dst_req_size && i_req < src_req_size &&
+  if (!(d_i >= 0 && d_i < dst_req_size && s_i >= 0 && s_i < src_req_size &&
         step < src_step_size))
     return;
 
-  const long src_base = i_layer * s_layer + (long)i_req * s_req +
+  const long src_base = i_layer * s_layer + (long)s_i * s_req +
                         (long)step * s_step;
   const long dst_base = i_layer * d_layer + (long)d_i * d_req;
   if constexpr (PACKED) {
@@ -640,8 +734,36 @@ __global__ void conv_scatter_kernel(
 namespace pla {
 namespace kda_mtp {
 
-void launch_fold(
-    float* h0, const void* rawv, const void* rawk,
+enum class FoldDevice { kOther, kTc01_64cu, kTc02 };
+
+static FoldDevice fold_device() {
+  thread_local int cached_device = -1;
+  thread_local FoldDevice kind = FoldDevice::kOther;
+  int device = -1;
+  if (hggcGetDevice(&device) != hggcSuccess) return FoldDevice::kOther;
+  if (device != cached_device) {
+    int major = 0, minor = 0;
+    if (hggcDeviceGetAttribute(&major, hggcDevAttrComputeCapabilityMajor, device) != hggcSuccess ||
+        hggcDeviceGetAttribute(&minor, hggcDevAttrComputeCapabilityMinor, device) != hggcSuccess)
+      return FoldDevice::kOther;
+    FoldDevice next = FoldDevice::kOther;
+    if (major == 8 && minor == 9) {
+      next = FoldDevice::kTc02;
+    } else if (major == 8 && minor == 0) {
+      int cus = 0;
+      if (hggcDeviceGetAttribute(&cus, hggcDevAttrMultiProcessorCount, device) != hggcSuccess)
+        return FoldDevice::kOther;
+      if (cus == 64) next = FoldDevice::kTc01_64cu;
+    }
+    kind = next;
+    cached_device = device;
+  }
+  return kind;
+}
+
+template <typename StateT>
+bool launch_fold_typed(
+    void* h0, const void* rawv, const void* rawk,
     const float* gk, const float* beta,
     IndexArg slot_idx, IndexArg accept_lens,
     IndexArg track_idx, IndexArg track_step,
@@ -651,12 +773,15 @@ void launch_fold(
     int64_t gk_s0, int64_t gk_s1,
     int64_t beta_s0, int64_t beta_s1,
     int layers, int B, int num_k_heads, int HV, int V, int L,
-    int null_block_id, bool has_track, hggcStream_t stream) {
+    int null_block_id, bool has_track, ReplayIO replay, hggcStream_t stream,
+    const PackedRollback* rollback) {
   // The staged layout is sized by the runtime L (host enforces 1..32, which
   // stays under 37 KiB of shared memory), so no ring-length condition applies;
   // mamba tracking is the same per-step state store on either path.
   const int64_t stage_gate = fold_stage_gate();
-  const bool stage_values = stage_gate >= 0 &&
+  const bool stage_values = replay.dense_rings && stage_gate >= 0 &&
+      rawk_s0 % 4 == 0 && rawk_s1 % 4 == 0 &&
+      gk_s0 % 4 == 0 && gk_s1 % 4 == 0 &&
       static_cast<int64_t>(B) * HV * layers >= stage_gate &&
       V == 128 &&
       reinterpret_cast<uintptr_t>(rawk) % 8 == 0 &&
@@ -669,23 +794,184 @@ void launch_fold(
             stage_values ? head_layers : B, stage_values ? B : head_layers);
   const int smem = static_cast<int>(sizeof(float)) * L *
       (2 * KDIM + (stage_values ? tile + 1 : 0));
-#define PLA_FOLD_LAUNCH(STAGE, ROWS)                                           \
+  if (rollback) {
+    if (!std::is_same_v<StateT, float> || !stage_values || rows != 2 ||
+        layers != 1 || grid.y >= 65535 || has_track || !replay.state_aligned) return false;
+    if constexpr (std::is_same_v<StateT, float>) {
+      if (fold_device() == FoldDevice::kTc02) {
+        // On 39-CU tc02 (14 blocks/CU = 546 CTAs/wave):
+        // - HV <= 4 (+25% CTAs) and HV == 32 (4608 vecs on 1 copy row) always win inline.
+        // - For HV <= 16: S4/S6/S16 benefit from parallel 96-sreg copy CTAs unless +1 row
+        //   spills a wave; S2/S3/S8 and wave-spilling cases win inline.
+        // - For HV == 24: use 2-row tiled rollback when it fits in the same wave count as 1 row,
+        //   halving copy work per thread; otherwise 1-row packed rollback.
+        // - For HV >= 48: parallel one_layer=true tiled copy CTAs (4 vecs/thread/row).
+        constexpr int64_t kWave = 14 * 39;
+        const int64_t fold_ctas = static_cast<int64_t>(grid.x) * HV * B;
+        const int64_t packed_ctas = static_cast<int64_t>(grid.x) * (HV + 1) * B;
+        const bool saves_wave =
+            ((fold_ctas + kWave - 1) / kWave) < ((packed_ctas + kWave - 1) / kWave);
+        const bool packed_steps =
+            rollback->steps == 4 || rollback->steps == 6 || rollback->steps == 16;
+        if (HV <= 4 || HV == 32 || (HV <= 16 && (!packed_steps || saves_wave))) {
+          fold_kernel<true, 2, false, false, false, StateT, false, InlineRollback>
+              <<<grid, threads, smem, stream>>>(
+                static_cast<StateT*>(h0), static_cast<const BF16*>(rawv),
+                static_cast<const BF16*>(rawk), gk, beta, slot_idx, accept_lens,
+                track_idx, track_step, h0_s0, h0_s1, rawv_s0, rawv_s1, rawk_s0,
+                rawk_s1, gk_s0, gk_s1, beta_s0, beta_s1, num_k_heads, HV, V,
+                L, null_block_id, false, {}, replay, InlineRollback{*rollback});
+          return true;
+        }
+        const int64_t vectors_per_row = static_cast<int64_t>(grid.x) * threads * 4;
+        const int64_t copy_rows = (rollback->vectors + vectors_per_row - 1) / vectors_per_row;
+        const bool tile_hv24 = HV == 24 && copy_rows == 2 &&
+            ((static_cast<int64_t>(grid.x) * (HV + 2) * B + kWave - 1) / kWave) ==
+            ((packed_ctas + kWave - 1) / kWave);
+        if (HV == 48 || HV >= 64 || tile_hv24) {
+          if (copy_rows > 65535 - grid.y) return false;
+          const dim3 joint_grid(grid.x, grid.y + static_cast<unsigned>(copy_rows), grid.z);
+          fold_kernel<true, 2, false, false, true, StateT, false, TiledRollback>
+              <<<joint_grid, threads, smem, stream>>>(
+                static_cast<StateT*>(h0), static_cast<const BF16*>(rawv),
+                static_cast<const BF16*>(rawk), gk, beta, slot_idx, accept_lens,
+                track_idx, track_step, h0_s0, h0_s1, rawv_s0, rawv_s1, rawk_s0,
+                rawk_s1, gk_s0, gk_s1, beta_s0, beta_s1, num_k_heads, HV, V,
+                L, null_block_id, false, {}, replay, TiledRollback{*rollback});
+          return true;
+        }
+        const dim3 joint_grid(grid.x, grid.y + 1, grid.z);
+        fold_kernel<true, 2, false, false, true, StateT, false, pla::kda_mtp::PackedRollback>
+            <<<joint_grid, threads, smem, stream>>>(
+              static_cast<StateT*>(h0), static_cast<const BF16*>(rawv),
+              static_cast<const BF16*>(rawk), gk, beta, slot_idx, accept_lens,
+              track_idx, track_step, h0_s0, h0_s1, rawv_s0, rawv_s1, rawk_s0,
+              rawk_s1, gk_s0, gk_s1, beta_s0, beta_s1, num_k_heads, HV, V,
+              L, null_block_id, false, {}, replay, *rollback);
+        return true;
+      }
+    }
+    // With few heads, the copy row moves short four-token folds into another wave.
+    const int64_t head_rows = static_cast<int64_t>(B) * HV;
+    if (HV <= 4 && rollback->steps == 4 && head_rows > 160 && head_rows <= 192 &&
+        fold_device() == FoldDevice::kTc01_64cu) return false;
+    const auto launch_mode = [&](const auto& copy, unsigned copy_rows, auto order, auto inplace) {
+      constexpr bool reverse = decltype(order)::value;
+      const dim3 joint_grid(grid.x, grid.y + copy_rows, grid.z);
+      fold_kernel<true, 2, false, false, decltype(inplace)::value, StateT, reverse>
+          <<<joint_grid, threads, smem, stream>>>(
+            static_cast<StateT*>(h0), static_cast<const BF16*>(rawv),
+            static_cast<const BF16*>(rawk), gk, beta, slot_idx, accept_lens,
+            track_idx, track_step, h0_s0, h0_s1, rawv_s0, rawv_s1, rawk_s0,
+            rawk_s1, gk_s0, gk_s1, beta_s0, beta_s1, num_k_heads, HV, V,
+              L, null_block_id, false, {}, replay, copy);
+    };
+    // At 128 x 128 FP32 elements per head, 1024 heads occupy 64 MiB.
+    // Start with the request tiles touched most recently by verify.
+    const bool reverse_requests = head_rows > 1024 &&
+        fold_device() == FoldDevice::kTc01_64cu;
+    const bool short_untracked = L == 16 &&
+        ((rollback->steps == 6 && head_rows > 640 && head_rows <= 768) ||
+         (rollback->steps == 4 && head_rows > 128 && head_rows <= 160)) &&
+        fold_device() == FoldDevice::kTc01_64cu;
+    const auto launch_joint = [&](const auto& copy, unsigned copy_rows) {
+      if (reverse_requests)
+        launch_mode(copy, copy_rows, std::true_type{}, std::false_type{});
+      else if (short_untracked)
+        launch_mode(copy, copy_rows, std::false_type{}, std::true_type{});
+      else
+        launch_mode(copy, copy_rows, std::false_type{}, std::false_type{});
+    };
+    if (HV == 48 || HV >= 64) {
+      const int64_t vectors_per_row = static_cast<int64_t>(grid.x) * threads * 4;
+      const int64_t rows = (rollback->vectors + vectors_per_row - 1) / vectors_per_row;
+      if (rows > 65535 - grid.y) return false;
+      launch_joint(TiledRollback{*rollback}, static_cast<unsigned>(rows));
+    } else {
+      launch_joint(*rollback, 1);
+    }
+    return true;
+  }
+#define PLA_FOLD_LAUNCH(STAGE, ROWS, INPLACE)                                  \
   do {                                                                        \
     if (smem > 48 * 1024)                                                      \
-      hggcFuncSetAttribute(fold_kernel<STAGE, ROWS>,                            \
+      hggcFuncSetAttribute(                                                    \
+          fold_kernel<STAGE, ROWS, false, false, INPLACE, StateT>,              \
           hggcFuncAttributeMaxDynamicSharedMemorySize, smem);                   \
-    fold_kernel<STAGE, ROWS><<<grid, threads, smem, stream>>>(                  \
-        h0, static_cast<const BF16*>(rawv), static_cast<const BF16*>(rawk),      \
+    fold_kernel<STAGE, ROWS, false, false, INPLACE, StateT>                     \
+        <<<grid, threads, smem, stream>>>(                                     \
+        static_cast<StateT*>(h0), static_cast<const BF16*>(rawv), static_cast<const BF16*>(rawk), \
         gk, beta, slot_idx, accept_lens, track_idx, track_step,                 \
         h0_s0, h0_s1, rawv_s0, rawv_s1, rawk_s0, rawk_s1,                      \
         gk_s0, gk_s1, beta_s0, beta_s1,                                        \
-        num_k_heads, HV, V, L, null_block_id, has_track);                       \
+        num_k_heads, HV, V, L, null_block_id, has_track, {}, replay);           \
   } while (false)
-  if (!stage_values) PLA_FOLD_LAUNCH(false, 1);
-  else if (rows == 1) PLA_FOLD_LAUNCH(true, 1);
-  else if (rows == 4) PLA_FOLD_LAUNCH(true, 4);
-  else PLA_FOLD_LAUNCH(true, 2);
+  if constexpr (std::is_same_v<StateT, float>) {
+    // Only this 32-step ring shape range qualified for short and long accepts.
+    // The gate uses capture-stable metadata; accept_lens can change on replay.
+    if (stage_values && rows == 2 && !has_track && replay.state_aligned &&
+        L == 32 && layers == 69 && num_k_heads == 12 && HV == 12 && B >= 1 && B <= 8) {
+      const int64_t beta_slot = static_cast<int64_t>(HV) * L;
+      const int64_t ring_slot = beta_slot * KDIM;
+      const int64_t state_slot = static_cast<int64_t>(HV) * V * KDIM;
+      const auto packed = [](int64_t s0, int64_t s1, int64_t slot, int count) {
+        return s1 == slot && s0 == slot * count;
+      };
+      if (packed(h0_s0, h0_s1, state_slot, replay.state_slots) &&
+          packed(rawv_s0, rawv_s1, ring_slot, replay.ring_rows) &&
+          packed(rawk_s0, rawk_s1, ring_slot, replay.ring_rows) &&
+          packed(gk_s0, gk_s1, ring_slot, replay.ring_rows) &&
+          packed(beta_s0, beta_s1, beta_slot, replay.ring_rows) &&
+          fold_device() == FoldDevice::kTc02) {
+        PLA_FOLD_LAUNCH(true, 2, true);
+        return true;
+      }
+    }
+  }
+  if (!stage_values) PLA_FOLD_LAUNCH(false, 1, false);
+  else if (rows == 1) PLA_FOLD_LAUNCH(true, 1, false);
+  else if (rows == 4) PLA_FOLD_LAUNCH(true, 4, false);
+  else PLA_FOLD_LAUNCH(true, 2, false);
 #undef PLA_FOLD_LAUNCH
+  return true;
+}
+
+bool try_launch_fold(
+    void* h0, const void* rawv, const void* rawk,
+    const float* gk, const float* beta,
+    IndexArg slot_idx, IndexArg accept_lens,
+    IndexArg track_idx, IndexArg track_step,
+    int64_t h0_s0, int64_t h0_s1,
+    int64_t rawv_s0, int64_t rawv_s1,
+    int64_t rawk_s0, int64_t rawk_s1,
+    int64_t gk_s0, int64_t gk_s1,
+    int64_t beta_s0, int64_t beta_s1,
+    int layers, int B, int num_k_heads, int HV, int V, int L,
+    int null_block_id, bool has_track, ReplayIO replay, hggcStream_t stream,
+    const PackedRollback* rollback) {
+#define PLA_TYPED_FOLD_ARGS h0, rawv, rawk, gk, beta, slot_idx, accept_lens, \
+    track_idx, track_step, h0_s0, h0_s1, rawv_s0, rawv_s1, rawk_s0, rawk_s1, \
+    gk_s0, gk_s1, beta_s0, beta_s1, layers, B, num_k_heads, HV, V, L, \
+    null_block_id, has_track, replay, stream, rollback
+  if (replay.dtype == StateDType::kBFloat16)
+    return launch_fold_typed<BF16>(PLA_TYPED_FOLD_ARGS);
+  else
+    return launch_fold_typed<float>(PLA_TYPED_FOLD_ARGS);
+#undef PLA_TYPED_FOLD_ARGS
+}
+
+void launch_fold(
+    void* h0, const void* rawv, const void* rawk, const float* gk, const float* beta,
+    IndexArg slot_idx, IndexArg accept_lens, IndexArg track_idx, IndexArg track_step,
+    int64_t h0_s0, int64_t h0_s1, int64_t rawv_s0, int64_t rawv_s1,
+    int64_t rawk_s0, int64_t rawk_s1, int64_t gk_s0, int64_t gk_s1,
+    int64_t beta_s0, int64_t beta_s1, int layers, int B, int num_k_heads,
+    int HV, int V, int L, int null_block_id, bool has_track,
+    ReplayIO replay, hggcStream_t stream) {
+  try_launch_fold(h0, rawv, rawk, gk, beta, slot_idx, accept_lens,
+                  track_idx, track_step, h0_s0, h0_s1, rawv_s0, rawv_s1,
+                  rawk_s0, rawk_s1, gk_s0, gk_s1, beta_s0, beta_s1, layers,
+                  B, num_k_heads, HV, V, L, null_block_id, has_track, replay, stream, nullptr);
 }
 
 namespace {
@@ -695,7 +981,7 @@ constexpr int kConvDPerThread = 4;
 template <typename T, int KM1>
 void launch_conv_scatter_typed(
     const void* src, void* dst,
-    IndexArg dst_idx, IndexArg step_idx,
+    IndexArg dst_idx, IndexArg step_idx, IndexArg src_idx,
     int layers, int dim, int reqs,
     int64_t src_s0, int64_t src_s1, int64_t src_s2,
     int64_t src_s3, int64_t src_s4,
@@ -716,7 +1002,7 @@ void launch_conv_scatter_typed(
       reinterpret_cast<uintptr_t>(src) % 16 == 0 &&
       reinterpret_cast<uintptr_t>(dst) % 16 == 0;
 #define PLA_CONV_SCATTER_ARGS                                                \
-    static_cast<const T*>(src), static_cast<T*>(dst), dst_idx, step_idx,       \
+    static_cast<const T*>(src), static_cast<T*>(dst), dst_idx, step_idx, src_idx,       \
     dim, src_s0, src_s1, src_s2, src_s3, src_s4, dst_s0, dst_s1,               \
     dst_s2, dst_s3, src_reqs, src_steps, dst_reqs
   if (packed)
@@ -731,7 +1017,7 @@ void launch_conv_scatter_typed(
 template <typename T>
 void dispatch_conv_window(
     int km1, const void* src, void* dst,
-    IndexArg dst_idx, IndexArg step_idx,
+    IndexArg dst_idx, IndexArg step_idx, IndexArg src_idx,
     int layers, int dim, int reqs,
     int64_t src_s0, int64_t src_s1, int64_t src_s2,
     int64_t src_s3, int64_t src_s4,
@@ -740,7 +1026,7 @@ void dispatch_conv_window(
     hggcStream_t stream) {
 #define PLA_CONV_LAUNCH(KM1)                                                   \
   launch_conv_scatter_typed<T, KM1>(                                          \
-      src, dst, dst_idx, step_idx, layers, dim, reqs,                         \
+      src, dst, dst_idx, step_idx, src_idx, layers, dim, reqs,                         \
       src_s0, src_s1, src_s2, src_s3, src_s4, dst_s0, dst_s1,                 \
       dst_s2, dst_s3, src_reqs, src_steps, dst_reqs, stream)
   switch (km1) {
@@ -756,7 +1042,7 @@ void dispatch_conv_window(
 void launch_conv_scatter(
     ConvDType dtype, int km1,
     const void* src, void* dst,
-    IndexArg dst_idx, IndexArg step_idx,
+    IndexArg dst_idx, IndexArg step_idx, IndexArg src_idx,
     int layers, int dim, int reqs,
     int64_t src_s0, int64_t src_s1, int64_t src_s2,
     int64_t src_s3, int64_t src_s4,
@@ -764,7 +1050,7 @@ void launch_conv_scatter(
     int src_reqs, int src_steps, int dst_reqs,
     hggcStream_t stream) {
 #define PLA_CONV_ARGS                                                          \
-  km1, src, dst, dst_idx, step_idx, layers, dim, reqs,                        \
+  km1, src, dst, dst_idx, step_idx, src_idx, layers, dim, reqs,                        \
       src_s0, src_s1, src_s2, src_s3, src_s4, dst_s0, dst_s1,                 \
       dst_s2, dst_s3, src_reqs, src_steps, dst_reqs, stream
   if (dtype == ConvDType::kBFloat16) {
@@ -787,9 +1073,9 @@ void launch_fold_native(const int64_t* layers, IndexArg source,
 #define PLA_NATIVE_FOLD_LAUNCH(GLOBAL_STORE, INPLACE)                          \
   do {                                                                        \
     if (smem > 48 * 1024)                                                      \
-      hggcFuncSetAttribute(fold_kernel<true, rows, true, GLOBAL_STORE, INPLACE>, \
+      hggcFuncSetAttribute(fold_kernel<true, rows, true, GLOBAL_STORE, INPLACE, float>, \
                           hggcFuncAttributeMaxDynamicSharedMemorySize, smem);  \
-    fold_kernel<true, rows, true, GLOBAL_STORE, INPLACE>                        \
+    fold_kernel<true, rows, true, GLOBAL_STORE, INPLACE, float>                        \
         <<<dim3(128 / STAGE_BV, heads * nlayers, batch),                        \
            STAGE_LANES / rows, smem, stream>>>(                               \
         nullptr, nullptr, nullptr, nullptr, nullptr, source, lengths,          \

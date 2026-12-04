@@ -299,8 +299,7 @@ for kda_namespace in ("pla.decode.kda_replayssm_sglang", "pla.decode.kda_replays
         kda_sources += [os.path.join(native_dir, name) for name in
                         ("kda_replayssm_vllm.cpp", "commit_plan.cu")]
 
-    ext_modules.append(
-        Extension(
+    extension = Extension(
             name=kda_namespace + '._C',
             sources=kda_sources,
             depends=[os.path.join(here, "src", "pla_sdk_builtins.h")],
@@ -335,7 +334,8 @@ for kda_namespace in ("pla.decode.kda_replayssm_sglang", "pla.decode.kda_replays
             include_dirs=[os.path.join(here, "src")],
             extra_link_args=[],
         )
-    )
+    extension.ppu_cuda_compat_headers = True
+    ext_modules.append(extension)
 
 
 # ---------------------------------------------------------------------------

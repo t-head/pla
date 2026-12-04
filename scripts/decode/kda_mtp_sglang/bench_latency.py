@@ -61,13 +61,27 @@ from pla.decode.kda_mtp_sglang import (
 )
 
 
-def bench_verify(shapes, reps, inner):
+def timed_call(fn, mode):
+    if mode == "eager":
+        return fn
+    if mode != "graph":
+        raise ValueError("mode must be eager or graph")
+    fn()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        fn()
+    return graph.replay
+
+
+def bench_verify(shapes, reps, inner, mode="eager", mapped=False):
     timer = Timer(reps=reps, inner=inner)
     out = {}
     for (bs, heads, num_spec) in shapes:
         cfg = Cfg(bs=bs, num_spec=num_spec, heads=heads, onorm=False)
         vi = build_verify_inputs(cfg)
         ob = torch.empty_like(vi["x_v"])
+        extra = {"replayssm_ring_indices": vi["ssm_state_indices"].clone()} if mapped else {}
 
         def fn():
             fused_kda_decode_mtp_dspark(
@@ -86,11 +100,11 @@ def bench_verify(shapes, reps, inner):
                 scale=float(vi["scale"]),
                 replayssm_rawv=vi["replayssm_rawv"], replayssm_rawk=vi["replayssm_rawk"],
                 replayssm_g=vi["replayssm_g"], replayssm_beta=vi["replayssm_beta"],
-                out=ob,
+                out=ob, **extra,
             )
 
         fn(); torch.cuda.synchronize()
-        r = timer.run(fn)
+        r = timer.run(timed_call(fn, mode))
         key = f"verify_bs{bs}_h{heads}_ns{num_spec}"
         out[key] = r["median_ms"] * 1e3
         print(f"  {key:<28s} = {r['median_ms']*1e3:8.2f}us  "
@@ -99,20 +113,26 @@ def bench_verify(shapes, reps, inner):
     return out
 
 
-def bench_fold(shapes, reps, inner):
+def bench_fold(shapes, reps, inner, mode="eager", mapped=False, accept_count=None, ring_len=16):
     timer = Timer(reps=reps, inner=inner)
     out = {}
     for (bs, heads, layers) in shapes:
-        cfg = Cfg(bs=bs, num_spec=7, heads=heads, layers=layers)
+        cfg = Cfg(bs=bs, num_spec=7, heads=heads, layers=layers, ring_len=ring_len)
         ci = build_commit_inputs(cfg)
+        if accept_count is not None:
+            ci["accept_lens"].fill_(accept_count)
+            ci["last_correct_step_indices"].fill_(accept_count - 1)
         st = SpecState.from_commit_inputs(ci)
         st.temporal = ci["temporal"].clone()
         kw = dict(spec_state=st, state_batch_indices=ci["state_batch_indices"],
                   accept_lens=ci["accept_lens"],
                   last_correct_step_indices=ci["last_correct_step_indices"],
                   null_block_id=-1)
+        if mapped:
+            kw.update(ring_indices=ci["state_batch_indices"].clone(),
+                      src_indices_raw=torch.arange(bs, dtype=torch.int64, device="cuda"))
         commit_kda_replayssm_after_verify(**kw); torch.cuda.synchronize()
-        r = timer.run(lambda: commit_kda_replayssm_after_verify(**kw))
+        r = timer.run(timed_call(lambda: commit_kda_replayssm_after_verify(**kw), mode))
         key = f"fold_bs{bs}_h{heads}_L{layers}"
         out[key] = r["median_ms"] * 1e3
         print(f"  {key:<28s} = {r['median_ms']*1e3:8.2f}us  "
@@ -133,26 +153,65 @@ FOLD_SHAPES = [
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--tag", required=True, help="results/<tag>.json")
+    ap.add_argument("--tag", help="results/<tag>.json (required unless --stdout-only)")
     ap.add_argument("--reps", type=int, default=25)
     ap.add_argument("--inner", type=int, default=20)
     ap.add_argument("--kind", choices=["verify", "fold", "both"], default="both")
+    ap.add_argument("--mode", choices=["eager", "graph", "both"], default="eager")
+    ap.add_argument("--mapped", action="store_true", help="explicit ring/source index tensors")
+    ap.add_argument("--accept-count", type=int, choices=range(9), help="uniform fold acceptance (0..8)")
+    ap.add_argument("--fold-ring-len", type=int, choices=range(8, 33), default=16)
+    ap.add_argument("--representative", action="store_true", help="only batch sizes 1 and 16")
+    ap.add_argument("--batches", help="comma-separated batch sizes; overrides --representative")
+    ap.add_argument("--stdout-only", action="store_true", help="print JSON without creating files")
     a = ap.parse_args()
+    if not a.stdout_only and not a.tag:
+        ap.error("--tag is required unless --stdout-only")
+    if a.reps < 1 or a.inner < 1:
+        ap.error("--reps and --inner must be positive")
     torch.cuda.synchronize()
     p = torch.cuda.get_device_properties(0)
+    from pla.decode import kda_mtp_sglang as backend
     print(f"device: {p.name} sm_{p.major}{p.minor} SMs={p.multi_processor_count}")
-    results = dict(tag=a.tag)
-    if a.kind in ("verify", "both"):
-        print("\n-- verify --")
-        results["verify"] = bench_verify(VERIFY_SHAPES, a.reps, a.inner)
-    if a.kind in ("fold", "both"):
-        print("\n-- fold --")
-        results["fold"] = bench_fold(FOLD_SHAPES, a.reps, a.inner)
-    outp = f"results/{a.tag}.json"
-    os.makedirs("results", exist_ok=True)
-    with open(outp, "w") as fh:
-        json.dump(results, fh, indent=2)
-    print(f"\nsaved -> {outp}")
+    print(f"extension: {backend._C.__file__}")
+    results = dict(tag=a.tag, mode=a.mode, mapped=a.mapped,
+                   extension=backend._C.__file__, device=p.name,
+                   reps=a.reps, inner=a.inner, accept_count=a.accept_count,
+                   fold_ring_len=a.fold_ring_len)
+    batches = None
+    if a.batches:
+        try:
+            batches = {int(value) for value in a.batches.split(",")}
+        except ValueError:
+            ap.error("--batches must contain integers")
+        if not batches or not batches <= {s[0] for s in VERIFY_SHAPES}:
+            ap.error("--batches must select from 1,4,8,16,32,64")
+    elif a.representative:
+        batches = {1, 16}
+    verify_shapes = [s for s in VERIFY_SHAPES if batches is None or s[0] in batches]
+    fold_shapes = [s for s in FOLD_SHAPES if batches is None or s[0] in batches]
+    modes = ("eager", "graph") if a.mode == "both" else (a.mode,)
+    for mode in modes:
+        measurements = {}
+        if a.kind in ("verify", "both"):
+            print(f"\n-- verify {mode} --")
+            measurements["verify"] = bench_verify(verify_shapes, a.reps, a.inner, mode, a.mapped)
+        if a.kind in ("fold", "both"):
+            print(f"\n-- fold {mode} --")
+            measurements["fold"] = bench_fold(fold_shapes, a.reps, a.inner, mode, a.mapped,
+                                              accept_count=a.accept_count, ring_len=a.fold_ring_len)
+        if a.mode == "both":
+            results[mode] = measurements
+        else:
+            results.update(measurements)
+    if a.stdout_only:
+        print(json.dumps(results, indent=2))
+    else:
+        outp = f"results/{a.tag}.json"
+        os.makedirs("results", exist_ok=True)
+        with open(outp, "w") as fh:
+            json.dump(results, fh, indent=2)
+        print(f"\nsaved -> {outp}")
 
 
 if __name__ == "__main__":
