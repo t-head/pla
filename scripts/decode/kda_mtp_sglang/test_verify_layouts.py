@@ -38,13 +38,16 @@ bit-for-bit. This complements test_correctness.py's independent fp64 oracle.
 """
 
 import os
+import re
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "private"))
 
 import torch
 
-from _common import Cfg, build_verify_inputs, gpu_banner
+from _common import Cfg, build_verify_inputs, gpu_banner, index_view, layout_copy
+from _reference import score, verify_reference
 from pla.decode.kda_mtp_sglang import fused_kda_decode_mtp_dspark
 
 
@@ -52,6 +55,30 @@ def clone_inputs(inputs):
     return {key: value.clone(memory_format=torch.contiguous_format)
             if isinstance(value, torch.Tensor) else value
             for key, value in inputs.items()}
+
+
+def kineto_cuda_available():
+    if not hasattr(torch, "profiler"):
+        return False
+    supported = getattr(torch.profiler, "supported_activities", None)
+    if supported is None:
+        return False
+    kineto = getattr(torch.autograd, "kineto_available", None)
+    if kineto is not None and not kineto():
+        return False
+    return torch.profiler.ProfilerActivity.CUDA in supported()
+
+
+def assert_dispatched_kernel(invoke, pattern):
+    if not kineto_cuda_available():
+        return False
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+        invoke()
+        torch.cuda.synchronize()
+    kernels = [event.name for event in prof.events()
+               if "verify_steps_kernel" in event.name or "verify_kernel" in event.name]
+    assert len(kernels) == 1 and re.search(pattern, kernels[0]), (pattern, kernels)
+    return True
 
 
 def run_case(batch, heads, steps):
@@ -146,8 +173,276 @@ def run_case(batch, heads, steps):
           "read-only inputs/state, padding/spare scratch, graph replay, alignment fallback")
 
 
+def run_state_case(dtype, steps, onorm=False, inner=False, ring_rows=4,
+                   index_dtype=torch.int64):
+    cfg = Cfg(bs=3, pool=8, ring_pool=ring_rows, scratch_pool=7, heads=2,
+              num_spec=steps - 1, ring_len=max(steps, 16), onorm=onorm,
+              checkpoint_dtype=dtype)
+    direct = build_verify_inputs(cfg)
+    direct["ssm_state_indices"] = index_view([4, 1, -1], index_dtype)
+    direct["replayssm_ring_indices"] = index_view([2, 0, -1], index_dtype)
+    direct["intermediate_state_indices"] = index_view([5, 3, -1, 6], index_dtype)
+    direct["cu_seqlens"] = index_view([0, steps, 2 * steps, 3 * steps], index_dtype)
+    guarded = []
+    for key in ("recurrent_state", "replayssm_rawv", "replayssm_rawk",
+                "replayssm_g", "replayssm_beta", "intermediate_conv_q",
+                "intermediate_conv_k", "intermediate_conv_v"):
+        layout = "inner" if inner and key.startswith("replayssm_") else "pitched"
+        direct[key], storage, mask = layout_copy(direct[key], layout)
+        guarded.append((storage, mask, storage.clone()))
+    initial = clone_inputs(direct)
+    oracle = verify_reference(initial, cfg)
+    dense = clone_inputs(direct)
+    expected = fused_kda_decode_mtp_dspark(**dense)
+    got = fused_kda_decode_mtp_dspark(**direct)
+    torch.cuda.synchronize()
+    error = score(got, oracle["out"], "typed verify")
+    assert error["finite"] and error["max_rel"] <= 6e-3, error
+    if not inner:
+        assert torch.equal(got, expected), "pitched state changed output"
+    for name, reference in (("rawv", "ring_rawv"), ("rawk", "ring_rawk"),
+                            ("g", "ring_g"), ("beta", "ring_beta")):
+        key = f"replayssm_{name}"
+        value = direct[key][[2, 0], :, :steps]
+        error = score(value, oracle[reference][[2, 0], :, :steps], key)
+        assert error["finite"] and error["max_rel"] <= (6e-3 if name in ("rawv", "rawk") else 5e-6), error
+        if not inner:
+            assert torch.equal(direct[key], dense[key]), key
+        spare_rows = [row for row in range(ring_rows) if row not in (2, 0)]
+        assert torch.equal(direct[key][spare_rows], initial[key][spare_rows]), "spare ring row"
+        assert torch.equal(direct[key][:, :, steps:], initial[key][:, :, steps:]), "spare ring step"
+    for name in "qkv":
+        key = f"intermediate_conv_{name}"
+        assert torch.equal(direct[key], dense[key]), key
+    for key in ("recurrent_state", "cs_q", "cs_k", "cs_v"):
+        assert torch.equal(direct[key], initial[key]), f"{key} mutated"
+    if dtype == torch.bfloat16:
+        expanded = clone_inputs(initial)
+        expanded["recurrent_state"] = initial["recurrent_state"].float()
+        if inner:
+            for name in ("rawv", "rawk", "g", "beta"):
+                key = f"replayssm_{name}"
+                expanded[key] = layout_copy(expanded[key], "inner")[0]
+        fp32_out = fused_kda_decode_mtp_dspark(**expanded)
+        torch.cuda.synchronize()
+        assert torch.equal(got, fp32_out), "BF16 verify did not use exact FP32 expansion"
+        for name in ("rawv", "rawk", "g", "beta"):
+            assert torch.equal(direct[f"replayssm_{name}"], expanded[f"replayssm_{name}"]), name
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        fused_kda_decode_mtp_dspark(**direct, out=got)
+    direct["ssm_state_indices"].copy_(torch.tensor([1, -1, 4], device="cuda"))
+    direct["replayssm_ring_indices"].copy_(torch.tensor([0, -1, 2], device="cuda"))
+    direct["intermediate_state_indices"][:3].copy_(torch.tensor([3, -1, 5], device="cuda"))
+    written = [f"replayssm_{n}" for n in ("rawv", "rawk", "g", "beta")]
+    written += [f"intermediate_conv_{n}" for n in "qkv"]
+    for key in written:
+        direct[key].copy_(initial[key])
+    eager = fused_kda_decode_mtp_dspark(**direct).clone()
+    eager_writes = {key: direct[key].clone() for key in written}
+    for key in written:
+        direct[key].copy_(initial[key])
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(got, eager), "graph stale state/ring/scratch indices"
+    for key in written:
+        assert torch.equal(direct[key], eager_writes[key]), f"graph {key}"
+    for storage, mask, before in guarded:
+        assert torch.equal(storage[~mask], before[~mask]), "wrote a layout hole"
+    print(f"PASS verify dtype={dtype} steps={steps} norm={onorm} inner={inner} rows={ring_rows}")
+
+
+def run_split_case(batch, heads, dtype=torch.float32, steps=4, ring_len=16,
+                   layout="packed", index_dtype=torch.int64, onorm=False,
+                   high_words=False, guard=None, expected_split=None, expected_symbol=None):
+    """Exercise exact split crossover shapes and their device-dynamic fallbacks."""
+    cfg = Cfg(bs=batch, heads=heads, num_spec=steps - 1, ring_len=ring_len,
+              pool=batch + 4, ring_pool=batch + 5, scratch_pool=batch + 6,
+              checkpoint_dtype=dtype, onorm=onorm)
+    vi = build_verify_inputs(cfg)
+    for name, values in (
+        ("ssm_state_indices", list(range(batch))),
+        ("intermediate_state_indices", list(range(batch))),
+        ("cu_seqlens", list(range(0, cfg.T + 1, steps))),
+    ):
+        vi[name] = index_view(values, index_dtype)
+    rings = index_view(list(range(batch)), index_dtype)
+    written = [f"replayssm_{name}" for name in ("rawv", "rawk", "g", "beta")]
+    written += [f"intermediate_conv_{name}" for name in "qkv"]
+    guarded = []
+    if layout == "packed_qkv":
+        # Production Q/K/V share a token stride. Both convolution buffers
+        # store the window before the packed channel dimension.
+        tokens = torch.cat([vi["x_" + part] for part in "qkv"], dim=-2)
+        for part, view in zip("qkv", tokens.chunk(3, dim=-2)):
+            vi["x_" + part] = view
+        for prefix in ("cs_", "intermediate_conv_"):
+            windows = torch.cat([vi[prefix + part].transpose(-1, -2) for part in "qkv"], dim=-1)
+            for part, view in zip("qkv", windows.chunk(3, dim=-1)):
+                vi[prefix + part] = view.transpose(-1, -2)
+    elif layout != "packed":
+        for name in ["recurrent_state", *written]:
+            kind = "inner" if layout == "inner" and name.startswith("replayssm_") else "pitched"
+            # State remains legally aligned; only rings/windows use offset one.
+            offset = 1 if layout == "unaligned" and name != "recurrent_state" else 8
+            vi[name], storage, mask = layout_copy(vi[name], kind, offset=offset)
+            guarded.append((storage, mask, storage.clone()))
+    readonly = [vi[name] for name in ("recurrent_state", "cs_q", "cs_k", "cs_v")]
+    before = [value.clone() for value in readonly]
+    out = torch.empty_like(vi["x_v"])
+    metrics = [("out", None, 6e-3)]
+    metrics += [(f"ring_{name}", f"replayssm_{name}", 6e-3 if name in ("rawv", "rawk") else 5e-6)
+                for name in ("rawv", "rawk", "g", "beta")]
+    metrics += [(f"ic_{name}", f"intermediate_conv_{name}", 5e-6) for name in "qkv"]
+
+    def reset():
+        for name in written:
+            vi[name].zero_()
+        out.fill_(7)
+
+    def invoke():
+        return fused_kda_decode_mtp_dspark(**vi, out=out)
+
+    def check(want, graph):
+        bits = None
+        for graph_mode in (False, True):
+            if guard is not None:
+                guard()
+            reset()
+            graph.replay() if graph_mode else invoke()
+            torch.cuda.synchronize()
+            for reference, name, tol in metrics:
+                got = out if name is None else vi[name]
+                expected = want[reference]
+                assert torch.isfinite(got).all(), reference
+                assert torch.count_nonzero(got[expected == 0]) == 0, "padding/spare storage changed"
+                if reference == "out":
+                    no_write = expected == 7
+                    assert torch.all(got[no_write] == 7), "invalid index wrote output"
+                    error = score(got[~no_write], expected[~no_write], reference)
+                else:
+                    error = score(got, expected, reference)
+                assert error["finite"] and error["max_rel"] <= tol, error
+                if reference.startswith("ic_"):
+                    assert torch.equal(got, expected.to(got.dtype)), reference
+            current = [out, *(vi[name] for name in written)]
+            if bits is None:
+                bits = [value.clone() for value in current]
+            else:
+                assert all(torch.equal(a, b) for a, b in zip(current, bits)), "verify Graph mismatch"
+            assert all(torch.equal(a, b) for a, b in zip(readonly, before)), "verify mutated persistent state"
+            for storage, mask, old in guarded:
+                assert torch.equal(storage[~mask], old[~mask]), "verify wrote a layout hole"
+
+    def restore_indices():
+        vi["ssm_state_indices"].copy_(torch.arange(batch, device="cuda"))
+        vi["intermediate_state_indices"].copy_(torch.arange(batch, device="cuda"))
+        vi["cu_seqlens"].copy_(torch.arange(0, cfg.T + 1, steps, device="cuda"))
+        rings.copy_(torch.arange(batch, device="cuda"))
+
+    for mapped in (False, True):
+        restore_indices()
+        if mapped:
+            vi["replayssm_ring_indices"] = rings
+        else:
+            vi.pop("replayssm_ring_indices", None)
+        reset()
+        invoke()
+        if not mapped and (expected_split is not None or expected_symbol is not None):
+            pattern = expected_symbol or rf"verify_steps_kernel<{steps}, {expected_split},"
+            assert_dispatched_kernel(invoke, pattern)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            invoke()
+        for rotation in (0, 1):
+            slots = [(batch - i + rotation) % (batch + 2) for i in range(batch)]
+            slots[-1] = -1
+            vi["ssm_state_indices"].copy_(torch.tensor(slots, device="cuda"))
+            vi["intermediate_state_indices"].copy_(torch.tensor(
+                [(batch + 4 - i + rotation) % cfg.scratch_rows for i in range(batch)], device="cuda"))
+            rings.copy_(torch.tensor([(batch + 3 - i + rotation) % cfg.ring_rows
+                                     for i in range(batch)], device="cuda"))
+            reset()
+            check(verify_reference(vi, cfg), graph)
+        if high_words:
+            assert index_dtype == torch.int64 and batch >= 4 and not onorm
+            probes = ["ssm_state_indices", "intermediate_state_indices", "cu_seqlens"]
+            if mapped:
+                probes.append("replayssm_ring_indices")
+            for name in probes:
+                restore_indices()
+                reset()
+                oracle_inputs = dict(vi)
+                oracle_inputs["ssm_state_indices"] = vi["ssm_state_indices"].clone()
+                blocked = (0, 1) if name == "cu_seqlens" else (1,)
+                oracle_inputs["ssm_state_indices"][list(blocked)] = -1
+                want = verify_reference(oracle_inputs, cfg)
+                # The oracle does not truncate int64. Model padding or no-write
+                # explicitly before injecting a non-sign-extended high word.
+                if name != "ssm_state_indices":
+                    for n in blocked:
+                        want["out"][:, n * steps:(n + 1) * steps].fill_(7)
+                vi[name][1] = (1 << 32) + (steps if name == "cu_seqlens" else 1)
+                check(want, graph)
+                print(f"SPLIT_HIGH_WORD_PASS B={batch} H={heads} mapped={mapped} index={name}")
+                del want, oracle_inputs
+        del graph
+    print(f"SPLIT_BOUNDARY_PASS B={batch} H={heads} dtype={dtype} steps={steps} "
+          f"L={ring_len} layout={layout} indices={index_dtype} norm={onorm} None/mapped dynamic Graph")
+
+
+
+def run_m890_prepared_s16():
+    # On 39-CU M890P, ring_len=16 uses prepared VS2 for heads < 60 and 78 < heads <= 192,
+    # and prepared VS1 for 60 <= heads <= 78 and heads > 192. Ring length 32 keeps
+    # B31/H12 on ordinary staged VS1.
+    for batch, ring_len, split, mode, enum_name in (
+        (1, 16, 2, 3, "kStageWindow16"),
+        (5, 16, 1, 3, "kStageWindow16"),
+        (16, 16, 2, 3, "kStageWindow16"),
+        (21, 16, 1, 3, "kStageWindow16"),
+        (31, 16, 1, 3, "kStageWindow16"),
+        (31, 32, 1, 2, "kStage"),
+    ):
+        # Kineto may report the native Itanium symbol or its demangled spelling.
+        symbol = (rf"verify_kernel<{split},\s*[^,]*(?:\){mode}|::{enum_name}),\s*false,\s*float,"
+                  rf"|verify_kernelILi{split}ELNS_3OutE{mode}ELb0Ef")
+        run_split_case(batch, 12, steps=16, ring_len=ring_len, layout="packed_qkv",
+                       onorm=True, expected_symbol=symbol)
+
+def run_split_boundaries(guard=None):
+    for batch, heads in ((6, 32), (12, 16)):
+        for layout in ("packed", "pitched", "unaligned", "inner"):
+            run_split_case(batch, heads, layout=layout, high_words=layout == "packed", guard=guard)
+        run_split_case(batch, heads, dtype=torch.bfloat16, guard=guard)
+        run_split_case(batch, heads, index_dtype=torch.int32, guard=guard)
+    for batch in (3, 7):
+        run_split_case(batch, 32, guard=guard)
+    for steps in (3, 5):
+        run_split_case(6, 32, steps=steps, guard=guard)
+    run_split_case(6, 32, ring_len=32, guard=guard)
+    run_split_case(6, 32, onorm=True, guard=guard)
+    run_split_case(26, 6, steps=16, onorm=True, guard=guard)
+
+
 def main():
     print(gpu_banner())
+    device = torch.cuda.get_device_properties(0)
+    if (device.major, device.minor, device.multi_processor_count) == (8, 9, 39):
+        run_m890_prepared_s16()
+    if (device.major, device.minor, device.multi_processor_count) == (8, 0, 64):
+        # The host caches the overrides on first use. Give each scenario a fresh process.
+        for split in ("0", "2"):
+            env = dict(os.environ, PLA_KDA_VERIFY_GATE="0", PLA_KDA_VERIFY_EAGER="0",
+                       PLA_KDA_VERIFY_SPLIT=split)
+            subprocess.run([sys.executable, __file__, "--first-wave-s4"], env=env, check=True)
+    run_split_boundaries()
+    for dtype in (torch.float32, torch.bfloat16):
+        for steps in (*range(1, 9), 9, 16, 32):
+            for onorm in (False, True):
+                run_state_case(dtype, steps, onorm)
+        run_state_case(dtype, 4, inner=True, ring_rows=10,
+                       index_dtype=torch.int32)
     # Default policy exercises VSPLIT=2 and VSPLIT=1 respectively.
     run_case(4, 4, 4)
     run_case(32, 12, 5)
@@ -156,4 +451,12 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--first-wave-s4"]:
+        if os.environ.get("PLA_KDA_VERIFY_SPLIT") == "2":
+            run_split_case(16, 4, expected_split=2)
+        else:
+            for batch, heads, split in ((63, 1, 4), (16, 4, 4), (18, 4, 4), (73, 1, 2)):
+                run_split_case(batch, heads, expected_split=split)
+            run_split_case(16, 4, ring_len=32, expected_split=2)
+    else:
+        main()

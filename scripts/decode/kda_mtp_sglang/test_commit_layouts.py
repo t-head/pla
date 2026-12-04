@@ -41,7 +41,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "pri
 
 import torch
 
-from _common import Cfg, SpecState, build_commit_inputs
+from _common import Cfg, SpecState, build_commit_inputs, index_view, layout_copy
+from test_correctness import conv_scatter_reference
 from _reference import fold_reference, score
 from pla.decode.kda_mtp_sglang import _C, commit_kda_replayssm_after_verify
 
@@ -142,6 +143,130 @@ def run_large_case(batch, layers, grouped=False, heads=8):
           "slots/null, graph, tracking, alignment fallback, strided conv, conv oracle")
 
 
+def run_no_tracking_case(index_dtype, index_stride=1, ring_len=16):
+    cfg = Cfg(bs=4, pool=8, heads=12, num_spec=ring_len - 1, ring_len=ring_len, layers=69,
+              ring_pool=6, scratch_pool=7)
+    mid = ring_len // 2
+    ci = build_commit_inputs(cfg)
+
+    def indices(values):
+        storage = torch.full((len(values) * index_stride,), -99,
+                             device="cuda", dtype=index_dtype)
+        view = storage[::index_stride]
+        view.copy_(torch.tensor(values, device="cuda", dtype=index_dtype))
+        return view
+
+    ci["state_batch_indices"] = indices([0, 1, 2, 3])
+    ci["accept_lens"] = indices([0, 1, mid, ring_len])
+    ci["last_correct_step_indices"] = indices([-1, 0, mid - 1, ring_len - 1])
+    direct = SpecState.from_commit_inputs(ci)
+    initial = direct.temporal.clone()
+    initial_conv = direct.conv[0].clone()
+    kwargs = dict(state_batch_indices=ci["state_batch_indices"],
+                  accept_lens=ci["accept_lens"],
+                  last_correct_step_indices=ci["last_correct_step_indices"],
+                  null_block_id=-1)
+    rings_before = {key: ci[key].clone() for key in ("rawv", "rawk", "gk", "beta")}
+    windows_before = direct.intermediate_conv_window[0].clone()
+
+    def reset():
+        direct.temporal.copy_(initial)
+        direct.conv[0].copy_(initial_conv)
+
+    def expected():
+        reference_ci = dict(ci, temporal=initial, conv=[initial_conv])
+        return fold_reference(reference_ci, cfg), conv_scatter_reference(reference_ci)
+
+    def check(want, conv_want):
+        torch.cuda.synchronize()
+        error = score(direct.temporal, want, "no-tracking fold")
+        assert error["finite"] and error["max_rel"] <= 5e-6, error
+        assert torch.equal(direct.conv[0], conv_want), "no-tracking conv oracle"
+        assert torch.equal(direct.temporal[:, 4:], initial[:, 4:]), "spare state"
+        assert torch.equal(direct.conv[0][:, 4:], initial_conv[:, 4:]), "spare conv"
+        for key, before in rings_before.items():
+            assert torch.equal(ci[key], before), "ring input mutated"
+        assert torch.equal(direct.intermediate_conv_window[0], windows_before)
+
+    want, conv_want = expected()
+    commit_kda_replayssm_after_verify(spec_state=direct, **kwargs)
+    check(want, conv_want)
+    no_track = direct.temporal.clone()
+    no_track_conv = direct.conv[0].clone()
+    reset()
+    disabled = indices([-1] * cfg.bs)
+    commit_kda_replayssm_after_verify(
+        spec_state=direct, mamba_track_indices=disabled,
+        mamba_steps_to_track=disabled, **kwargs)
+    check(want, conv_want)
+    assert torch.equal(direct.temporal, no_track), "tracking specialization changed recurrence"
+    assert torch.equal(direct.conv[0], no_track_conv)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        commit_kda_replayssm_after_verify(spec_state=direct, **kwargs)
+    ci["state_batch_indices"].copy_(torch.tensor([3, 2, 1, 0], device="cuda"))
+    ci["accept_lens"].copy_(torch.tensor([ring_len, 0, 1, mid], device="cuda"))
+    ci["last_correct_step_indices"].copy_(torch.tensor([ring_len - 1, -1, 0, mid - 1], device="cuda"))
+    want, conv_want = expected()
+    reset()
+    commit_kda_replayssm_after_verify(spec_state=direct, **kwargs)
+    check(want, conv_want)
+    eager = direct.temporal.clone()
+    eager_conv = direct.conv[0].clone()
+    reset()
+    graph.replay()
+    check(want, conv_want)
+    assert torch.equal(direct.temporal, eager), "stale no-tracking Graph indices"
+    assert torch.equal(direct.conv[0], eager_conv)
+
+    ci["ring_indices"] = indices([5, 2, 4, 0])
+    ci["src_indices_raw"] = indices([6, 4, 1, 3])
+    kwargs.update(ring_indices=ci["ring_indices"], src_indices_raw=ci["src_indices_raw"])
+    want, conv_want = expected()
+    reset()
+    commit_kda_replayssm_after_verify(spec_state=direct, **kwargs)
+    check(want, conv_want)
+    mapped = direct.temporal.clone()
+    mapped_conv = direct.conv[0].clone()
+    reset()
+    commit_kda_replayssm_after_verify(
+        spec_state=direct, mamba_track_indices=disabled,
+        mamba_steps_to_track=disabled, **kwargs)
+    check(want, conv_want)
+    assert torch.equal(direct.temporal, mapped), "mapped tracking specialization"
+    assert torch.equal(direct.conv[0], mapped_conv)
+    mapped_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(mapped_graph):
+        commit_kda_replayssm_after_verify(spec_state=direct, **kwargs)
+    ci["ring_indices"].copy_(torch.tensor([1, 5, 0, 4], device="cuda"))
+    ci["src_indices_raw"].copy_(torch.tensor([2, 6, 4, 0], device="cuda"))
+    want, conv_want = expected()
+    reset()
+    commit_kda_replayssm_after_verify(spec_state=direct, **kwargs)
+    check(want, conv_want)
+    mapped_eager = direct.temporal.clone()
+    mapped_eager_conv = direct.conv[0].clone()
+    reset()
+    mapped_graph.replay()
+    check(want, conv_want)
+    assert torch.equal(direct.temporal, mapped_eager), "stale ring Graph mapping"
+    assert torch.equal(direct.conv[0], mapped_eager_conv), "stale scratch Graph mapping"
+
+    if index_dtype == torch.int64:
+        ci["state_batch_indices"].copy_(torch.tensor([3, (1 << 32) + 2, 1, 0], device="cuda"))
+        ci["ring_indices"].copy_(torch.tensor([1, 5, (1 << 32) + 1, 4], device="cuda"))
+        ci["accept_lens"].copy_(torch.tensor([1, 1, 1, (1 << 32) + 1], device="cuda"))
+        ci["last_correct_step_indices"].fill_(-1)
+        want, conv_want = expected()
+        reset()
+        mapped_graph.replay()
+        check(want, conv_want)
+    print(f"PASS no-tracking H=12 B=4 layers=69 ring={ring_len} indices={index_dtype} "
+          f"stride={index_stride}: FP64 oracle, zero/full accept, disabled tracking, "
+          "independent mappings, dynamic Graph, int64 high words")
+
+
 def run_ring_case(ring_len, index_dtype):
     cfg = Cfg(bs=4, pool=8, heads=4, num_spec=ring_len - 1,
               ring_len=ring_len, layers=2)
@@ -195,6 +320,64 @@ def run_ring_case(ring_len, index_dtype):
           "accept, tracking, untouched slots, graph replay")
 
 
+def run_joint_rollback_case(heads, padded_requests=0):
+    cfg = Cfg(bs=3, heads=heads, num_spec=3, pool=5, ring_pool=6, scratch_pool=4)
+    ci = build_commit_inputs(cfg)
+    channels = 3 * cfg.dim
+    gen = torch.Generator(device="cuda").manual_seed(211)
+    # The production pool stores [width, QKV channels] contiguously.
+    def window(*outer):
+        pool = torch.randn(*outer, 3, channels, device="cuda",
+                           dtype=torch.bfloat16, generator=gen)
+        return pool.transpose(-1, -2)
+
+    ci["conv"] = [window(1, cfg.slots)]
+    ci["intermediate_conv_window"] = [window(1, cfg.scratch_rows, cfg.draft_token_num)]
+    ci["ring_indices"] = torch.tensor([1, 3, 2], device="cuda")
+    ci["src_indices_raw"] = torch.tensor([2, 0, 1], device="cuda")
+    # Keep distinct live requests at both ends of the grid. Masked requests
+    # exercise large-grid traversal without allocating extra state slots.
+    def pad_requests(values, fill):
+        if not padded_requests:
+            return values
+        return torch.cat((values[:1], values.new_full((padded_requests,), fill), values[1:]))
+
+    for key in ("state_batch_indices", "ring_indices", "src_indices_raw",
+                "accept_lens", "last_correct_step_indices"):
+        ci[key] = pad_requests(ci[key], 0 if key == "accept_lens" else -1)
+    state = SpecState.from_commit_inputs(ci)
+    checkpoint = state.temporal.clone()
+    conv = state.conv[0].clone()
+
+    def commit():
+        commit_kda_replayssm_after_verify(
+            spec_state=state, state_batch_indices=ci["state_batch_indices"],
+            accept_lens=ci["accept_lens"], last_correct_step_indices=ci["last_correct_step_indices"],
+            ring_indices=ci["ring_indices"], src_indices_raw=ci["src_indices_raw"], null_block_id=0)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        commit()
+    # Row zero can roll back its convolution while the null checkpoint is masked.
+    # Ring, source, and accepted length can each disable a different update.
+    for rings, sources, accepted, steps in (
+            ([1, -1, 2], [2, 1, -1], [0, 2, 1], [2, 1, 0]),
+            ([3, 2, 1], [1, -1, 0], [0, 3, 0], [1, -1, 3])):
+        for key, values in (("ring_indices", rings), ("src_indices_raw", sources),
+                            ("accept_lens", accepted), ("last_correct_step_indices", steps)):
+            ci[key].copy_(pad_requests(ci[key].new_tensor(values), 0 if key == "accept_lens" else -1))
+        reference = dict(ci, temporal=checkpoint, conv=[conv])
+        want = fold_reference(reference, cfg, null_block_id=0)
+        want_conv = conv_scatter_reference(reference)
+        for invoke in (commit, graph.replay):
+            state.temporal.copy_(checkpoint)
+            state.conv[0].copy_(conv)
+            invoke()
+            error = score(state.temporal, want, "joint commit")
+            assert error["finite"] and error["max_rel"] <= 5e-6, error
+            assert torch.equal(state.conv[0], want_conv), "independent rollback mask"
+
+
 def run_conv_case(dtype, width, index_dtype):
     gen = torch.Generator(device="cuda").manual_seed(1234)
     src = torch.randn(2, 4, 3, 129, width, device="cuda", dtype=dtype, generator=gen)
@@ -220,7 +403,105 @@ def run_conv_case(dtype, width, index_dtype):
           "byte-exact oracle, masked requests, odd channels, graph replay")
 
 
+def run_mapped_case(dtype, layout="pitched", steps=8, inner=False,
+                    ring_rows=4, width_dim=False, layers=2,
+                    index_dtype=torch.int64, grouped=False):
+    cfg = Cfg(bs=4, pool=8, ring_pool=ring_rows, scratch_pool=7, heads=2,
+              num_spec=steps - 1, ring_len=steps, layers=layers,
+              checkpoint_dtype=dtype)
+    ci = build_commit_inputs(cfg)
+    if grouped:
+        ci["rawk"] = ci["rawk"][:, :, :1].contiguous()
+    ci["state_batch_indices"] = index_view([4, 1, -1, 2], index_dtype)
+    ci["ring_indices"] = index_view([2, 0, -1, -1], index_dtype)
+    ci["src_indices_raw"] = index_view([5, 3, -1, 1], index_dtype)
+    ci["accept_lens"] = index_view([1, steps, -1, 1], index_dtype)
+    ci["last_correct_step_indices"] = index_view([0, steps - 1, -1, 0], index_dtype)
+    tracks = index_view([6, 7, -1, -1], index_dtype)
+    track_steps = index_view([0, (steps - 1) // 2, -1, -1], index_dtype)
+    guarded = []
+    ci["temporal"], storage, mask = layout_copy(
+        ci["temporal"], "pitched" if layout == "unaligned" else layout,
+        stacked=True, offset=1 if layout == "unaligned" else 8)
+    guarded.append((storage, mask, storage.clone()))
+    for key in ("rawv", "rawk", "gk", "beta"):
+        ci[key], storage, mask = layout_copy(ci[key], "inner" if inner else "pitched", True)
+        guarded.append((storage, mask, storage.clone()))
+    ci["conv"][0], storage, mask = layout_copy(ci["conv"][0], stacked=True)
+    guarded.append((storage, mask, storage.clone()))
+    source = torch.randn(layers, cfg.scratch_rows, steps + 2, cfg.dim,
+                         dtype=torch.bfloat16, device="cuda")
+    ci["intermediate_conv_window"][0] = source.unfold(2, 3, 1)
+    source_before = source.clone()
+    initial = ci["temporal"].clone()
+    initial_conv = ci["conv"][0].clone()
+    oracle = fold_reference(ci, cfg, track_idx=tracks, track_step=track_steps)
+    expected_conv = conv_scatter_reference(ci, tracks, track_steps)
+    direct = SpecState.from_commit_inputs(ci)
+    if width_dim:
+        direct.conv = [t.transpose(-1, -2) for t in direct.conv]
+        direct.intermediate_conv_window = [t.transpose(-1, -2) for t in direct.intermediate_conv_window]
+    kwargs = dict(state_batch_indices=ci["state_batch_indices"],
+                  ring_indices=ci["ring_indices"], src_indices_raw=ci["src_indices_raw"],
+                  accept_lens=ci["accept_lens"],
+                  last_correct_step_indices=ci["last_correct_step_indices"],
+                  mamba_track_indices=tracks, mamba_steps_to_track=track_steps)
+    commit_kda_replayssm_after_verify(spec_state=direct, **kwargs)
+    torch.cuda.synchronize()
+    error = score(direct.temporal[:, [4, 1, 6, 7]], oracle[:, [4, 1, 6, 7]], "typed fold")
+    assert error["finite"] and error["max_rel"] <= (6e-3 if dtype == torch.bfloat16 else 5e-6), error
+    normalized_conv = direct.conv[0].transpose(-1, -2) if width_dim else direct.conv[0]
+    assert torch.equal(normalized_conv, expected_conv), "independent source conv rollback"
+    assert torch.equal(direct.temporal[:, [0, 2, 3, 5]], initial[:, [0, 2, 3, 5]]), "spare state"
+    expanded = copy.copy(direct)
+    expanded.temporal = initial.float().clone()
+    expanded.conv = [t.clone() for t in direct.conv]
+    commit_kda_replayssm_after_verify(spec_state=expanded, **kwargs)
+    torch.cuda.synchronize()
+    if dtype == torch.bfloat16:
+        assert torch.equal(direct.temporal, expanded.temporal.bfloat16()), "snapshot rounding polluted FP32 chain"
+    else:
+        assert torch.equal(direct.temporal, expanded.temporal), "state addressing changed recurrence"
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        commit_kda_replayssm_after_verify(spec_state=direct, **kwargs)
+    ci["state_batch_indices"].copy_(torch.tensor([1, 4, -1, 2], device="cuda"))
+    ci["ring_indices"].copy_(torch.tensor([0, 2, -1, -1], device="cuda"))
+    ci["src_indices_raw"].copy_(torch.tensor([3, 5, -1, 1], device="cuda"))
+    ci["accept_lens"].copy_(torch.tensor([steps, 1, 0, 0], device="cuda"))
+    ci["last_correct_step_indices"].copy_(torch.tensor([steps - 1, 0, -1, -1], device="cuda"))
+    tracks.copy_(torch.tensor([7, 6, -1, -1], device="cuda"))
+    track_steps.copy_(torch.tensor([(steps - 1) // 2, 0, -1, -1], device="cuda"))
+    direct.temporal.copy_(initial)
+    normalized_conv.copy_(initial_conv)
+    commit_kda_replayssm_after_verify(spec_state=direct, **kwargs)
+    eager_state, eager_conv = direct.temporal.clone(), normalized_conv.clone()
+    direct.temporal.copy_(initial)
+    normalized_conv.copy_(initial_conv)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(direct.temporal, eager_state), "graph stale fold indices"
+    assert torch.equal(normalized_conv, eager_conv), "graph stale source indices"
+    assert torch.equal(source, source_before), "overlapping source was mutated"
+    for storage, mask, before in guarded:
+        assert torch.equal(storage[~mask], before[~mask]), "wrote a layout hole"
+    print(f"PASS fold dtype={dtype} layout={layout} steps={steps} inner={inner} rows={ring_rows} layers={layers}")
+
+
 def main():
+    for heads in (6, 48, 96):
+        run_joint_rollback_case(heads)
+    run_joint_rollback_case(8, padded_requests=15)
+    run_joint_rollback_case(8, padded_requests=126)
+    for dtype in (torch.float32, torch.bfloat16):
+        for layout in ("pitched", "envelope", "unaligned"):
+            run_mapped_case(dtype, layout)
+        run_mapped_case(dtype, inner=True, ring_rows=10, width_dim=True,
+                        index_dtype=torch.int32, grouped=True)
+        run_mapped_case(dtype, layers=69, steps=1)
+    for index_dtype in (torch.int32, torch.int64):
+        for stride in (1, 3):
+            run_no_tracking_case(index_dtype, stride)
     for ring_len in range(1, 33):
         for index_dtype in (torch.int32, torch.int64):
             run_ring_case(ring_len, index_dtype)
@@ -265,14 +546,13 @@ def main():
         unaligned.temporal = torch.empty(
             initial.temporal.numel() + 1, device="cuda", dtype=torch.float32
         )[1:].view_as(initial.temporal)
-        try:
-            commit_kda_replayssm_after_verify(
-                spec_state=unaligned, conv_state_layout="width_dim", **kwargs
-            )
-        except RuntimeError as error:
-            assert "16-byte aligned" in str(error), error
-        else:
-            raise AssertionError("unaligned float4 state was not rejected")
+        unaligned.temporal.copy_(initial.temporal)
+        unaligned.conv = [t.clone() for t in initial.conv]
+        commit_kda_replayssm_after_verify(
+            spec_state=unaligned, conv_state_layout="width_dim", **kwargs)
+        torch.cuda.synchronize()
+        assert torch.equal(unaligned.temporal, expected.temporal), "unaligned typed state IO"
+        assert torch.equal(unaligned.conv[0], expected.conv[0]), "unaligned conv rollback"
         print(f"PASS H={heads} T={steps}: exact fold/conv, padding, tracking, graph")
     run_large_case(512, 1)
     run_large_case(256, 2, grouped=True)

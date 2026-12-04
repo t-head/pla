@@ -283,7 +283,8 @@ def verify_case():
 
 
 @pytest.mark.usefixtures("decode_device")
-@pytest.mark.parametrize("defect", ["cu", "scratch", "slot", "overflow", "duplicate"])
+@pytest.mark.parametrize("defect", ["cu", "scratch", "slot", "overflow", "duplicate",
+                                        "ring", "ring_duplicate"])
 def test_verify_metadata_failure(defect):
     op, args = verify_case()
     if defect == "cu":
@@ -294,6 +295,8 @@ def test_verify_metadata_failure(defect):
         args[22][0] = 3
     elif defect == "overflow":
         args[22][0] = 2**32 + 1
+    elif defect in ("ring", "ring_duplicate"):
+        args += [None, None, None, indices([3, 0] if defect == "ring" else [0, 0])]
     else:
         args[23].fill_(0)
     with pytest.raises(RuntimeError, match="PLA_SANITY_CHECK"):
@@ -313,7 +316,7 @@ def fold_case():
 
 
 @pytest.mark.usefixtures("decode_device")
-@pytest.mark.parametrize("defect", ["accepted", "slot", "track_step", "track_collision"])
+@pytest.mark.parametrize("defect", ["accepted", "slot", "track_step", "track_collision", "ring"])
 def test_fold_metadata_failure(defect):
     op, args = fold_case()
     if defect == "accepted":
@@ -322,6 +325,8 @@ def test_fold_metadata_failure(defect):
         args[5][0] = 3
     elif defect == "track_step":
         args[7], args[8] = indices([2, -1]), indices([2, -1])
+    elif defect == "ring":
+        args.append(indices([3, 0]))
     else:
         args[7], args[8] = indices([1, -1]), indices([0, -1])
     with pytest.raises(RuntimeError, match="PLA_SANITY_CHECK"):
@@ -340,7 +345,7 @@ def scatter_case():
 
 
 @pytest.mark.usefixtures("decode_device")
-@pytest.mark.parametrize("defect", ["step", "slot", "overflow", "duplicate"])
+@pytest.mark.parametrize("defect", ["step", "slot", "overflow", "duplicate", "source"])
 def test_scatter_metadata_failure(defect):
     op, args = scatter_case()
     if defect == "step":
@@ -349,6 +354,8 @@ def test_scatter_metadata_failure(defect):
         args[2][0] = 3
     elif defect == "overflow":
         args[2][0] = 2**32
+    elif defect == "source":
+        args.append(indices([2, 0]))
     else:
         args[2].fill_(0)
     with pytest.raises(RuntimeError, match="PLA_SANITY_CHECK"):
@@ -361,6 +368,98 @@ def test_scatter_preserves_valid_overlapping_source():
     op(*args)
     torch.testing.assert_close(args[0][0, 0], args[1][0, 0, 1], rtol=0, atol=0)
     torch.testing.assert_close(args[0][0, 1], args[1][0, 1, 0], rtol=0, atol=0)
+
+
+@pytest.mark.usefixtures("decode_device")
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("stride", [1, 2])
+def test_replayssm_checked_index_words_and_dynamic_graph(monkeypatch, dtype, stride):
+    # Disable host value checks to exercise device index reads and in-place Graph updates.
+    monkeypatch.setenv("PLA_SANITY_CHECK", "0")
+    op, args = scatter_case()
+    values = [-(2**31), -1, 0, 1, 2**31 - 1]
+    if dtype == torch.int64:
+        values += [2**31, -(2**31) - 1, 2**32, 2**32 + 1,
+                   -(2**32), -(2**32) + 1, 2**63 - 1, -(2**63)]
+    for key, logical in ((2, [0, 1]), (3, [1, 0])):
+        # No trailing word is available; the final int32 entry must not read the next word.
+        storage = torch.full((1 + stride,), 77, device="cuda", dtype=dtype)
+        args[key] = storage[::stride]
+        args[key].copy_(indices(logical, dtype))
+    op(*args)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        op(*args)
+    for value in values:
+        args[2][1] = value
+        for invoke in (lambda: op(*args), graph.replay):
+            args[0].fill_(7)
+            expected = args[0].clone()
+            expected[0, 0] = args[1][0, 0, 1]
+            if 0 <= value < args[0].size(1):
+                expected[0, value] = args[1][0, 1, 0]
+            # value=0 collides with the first row; assertions must not depend on concurrent write order.
+            if value == 0:
+                args[2][0] = -1
+                expected.fill_(7)
+                expected[0, 0] = args[1][0, 1, 0]
+            invoke()
+            torch.cuda.synchronize()
+            assert torch.equal(args[0], expected), (dtype, stride, value)
+            args[2][0] = 0
+
+
+@pytest.mark.usefixtures("decode_device")
+@pytest.mark.parametrize("factory", [verify_case, fold_case])
+@pytest.mark.parametrize("value", [2**32 + 1, -(2**32) + 1, 2**31, -(2**31) - 1])
+def test_replayssm_checked_index_rejects_wide_slot(monkeypatch, factory, value):
+    monkeypatch.setenv("PLA_SANITY_CHECK", "0")
+    op, args = factory()
+    slot_key, state_key = (22, 13) if factory is verify_case else (5, 0)
+    args[slot_key].fill_(value)
+    args[state_key].fill_(7)
+    before = args[state_key].clone()
+    if factory is verify_case:
+        args[14].fill_(7)
+    op(*args)
+    torch.cuda.synchronize()
+    assert torch.equal(args[state_key], before)
+    if factory is verify_case:
+        assert torch.count_nonzero(args[14]).item() == 0
+
+
+@pytest.mark.usefixtures("decode_device")
+def test_replayssm_independent_rows_and_read_only_shared_state():
+    op, args = verify_case()
+    args[13] = args[13].bfloat16()
+    args[22].fill_(1)  # Reading one checkpoint twice is safe with distinct writers.
+    args += [None, None, None, indices([2, 0])]
+    op(*args)
+    op, args = fold_case()
+    args[0] = args[0].bfloat16()
+    for ring in args[1:5]:
+        ring[:, 1].fill_(float("nan"))
+    args.append(indices([2, 0]))
+    op(*args)  # Finite checks must select ring rows, not state slots.
+    assert torch.isfinite(args[0]).all()
+    op, args = scatter_case()
+    args.append(indices([1, 0]))
+    op(*args)
+    assert torch.equal(args[0][0, 0], args[1][0, 1, 1])
+    assert torch.equal(args[0][0, 1], args[1][0, 0, 0])
+
+
+@pytest.mark.usefixtures("decode_device")
+@pytest.mark.parametrize("factory", [verify_case, fold_case])
+def test_replayssm_rejects_overlapping_writer_layout(factory):
+    op, args = factory()
+    index = 18 if factory is verify_case else 1
+    value = args[index]
+    strides = list(value.stride())
+    strides[0 if factory is verify_case else 1] = 1
+    args[index] = value.as_strided(value.shape, strides)
+    with pytest.raises(RuntimeError, match="overlapping"):
+        op(*args)
 
 
 @pytest.mark.usefixtures("decode_device")
