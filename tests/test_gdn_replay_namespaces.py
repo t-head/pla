@@ -170,7 +170,10 @@ class NamespaceTests(unittest.TestCase):
                     self.assertIn(source, sources)
                     self.assertTrue({str(header) for header in source.parent.glob("*.cuh")}
                                     <= set(extension.depends))
-                self.assertEqual({flag for flag in extension.extra_compile_args["hgcc"] if flag.startswith("-arch=")},
+                # CUDA-compatible toolchains spell the same two targets as a
+                # -gencode pair, so the gate must accept both flag forms.
+                self.assertEqual({flag for flag in extension.extra_compile_args["hgcc"]
+                                  if flag.startswith(("-arch=", "-gencode="))},
                                  {"-arch=ppu_10", "-arch=ppu_15"})
                 for source in extension.sources + extension.depends:
                     self.assertTrue(Path(source).is_file(), source)

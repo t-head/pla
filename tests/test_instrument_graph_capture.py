@@ -378,8 +378,12 @@ inline Stream getCurrentCUDAStream(int) { return {}; }
 #include <cstddef>
 #include <cstring>
 // Native PPU and ATen stream handles are distinct opaque pointer types.
-struct hggcStream_st;
-using hggcStream_t = hggcStream_st*;
+// The opaque struct deliberately shares the CUstream_st name: if
+// hggcStream_t is ever presented as cudaStream_t (CUDA-compatible
+// toolchains), both mocks must resolve cudaStream_t to the same type or
+// the combined TU fails to compile.
+struct CUstream_st;
+using hggcStream_t = CUstream_st*;
 enum hggcStreamCaptureStatus {
     hggcStreamCaptureStatusNone, hggcStreamCaptureStatusActive, hggcStreamCaptureStatusInvalidated
 };
