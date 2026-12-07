@@ -781,47 +781,73 @@ def test_correlated_keys_guard_reference(monkeypatch, state_dtype, decay_exponen
         _assert_relative(actual, reference, dims)
 
 
+def _make_guard_pattern_tile(pattern, dim=128):
+    """Build a 16-token key and raw-beta tile exercising each branch of the inverse guard."""
+    gen = torch.Generator().manual_seed(20261207)
+    if pattern == "conv4_well_conditioned":
+        raw_k = torch.randn(19, dim, generator=gen)
+        k_tile = ((raw_k[:-3] + raw_k[1:-2] + raw_k[2:-1] + raw_k[3:]) * 0.25).to(torch.bfloat16)
+        b_tile = torch.full((16,), 1.5, dtype=torch.bfloat16)
+    elif pattern == "rank1_first_order":
+        k_tile = torch.ones(16, dim, dtype=torch.bfloat16)
+        k_tile[1::2, 0] = -1.0
+        b_tile = torch.full((16,), -100.0, dtype=torch.bfloat16)
+        b_tile[15] = 0.0
+    elif pattern == "mixed_row_high_order_ill":
+        # Nonzero higher-order term on row 2 combined with ||inv[15,:]||_1 > 6 on row 15
+        # verifies the higher-order exemption is reduced across the whole tile, not per row.
+        k_tile = torch.ones(16, dim, dtype=torch.bfloat16)
+        k_tile[1::2, 0] = -1.0
+        b_tile = torch.full((16,), -100.0, dtype=torch.bfloat16)
+        b_tile[1] = 0.0
+        b_tile[2] = 0.0
+        b_tile[15] = 0.0
+    else:
+        assert pattern == "dense_ill_conditioned"
+        k_tile = (torch.ones(16, dim) * 0.98 + torch.randn(16, dim, generator=gen) * 0.02).to(torch.bfloat16)
+        b_tile = torch.full((16,), -2.5, dtype=torch.bfloat16)
+        b_tile[15] = 4.5
+    return k_tile, b_tile
+
+
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("pattern", ["conv4_well_conditioned", "anti_correlated_ill", "near_parallel_ill"])
+@pytest.mark.parametrize("pattern", ["conv4_well_conditioned", "mixed_row_high_order_ill", "dense_ill_conditioned"])
 def test_inverse_conditioning_guard_patterns(monkeypatch, state_dtype, pattern):
     """Direct FP32 inverse guard admits well-conditioned Conv1d keys and still repairs ill-conditioned tiles."""
     monkeypatch.setenv("PLA_FLASHKDA_VALUE_GUARD", "0")
     torch.manual_seed(20261207)
     tokens, heads, dim = 128, 3, 128
-    if pattern == "conv4_well_conditioned":
-        raw_k = torch.randn(tokens + 3, heads, dim)
-        k_fp32 = (raw_k[:-3] + raw_k[1:-2] + raw_k[2:-1] + raw_k[3:]) * 0.25
-        key = k_fp32.to(torch.bfloat16)
-        raw_gate, raw_beta = -5.0, 1.5
-    elif pattern == "anti_correlated_ill":
-        base = torch.randn(1, heads, dim)
-        signs = torch.tensor([1.0 if i % 2 == 0 else -1.0 for i in range(tokens)]).view(tokens, 1, 1)
-        key = (signs * base * 0.95 + torch.randn(tokens, heads, dim) * 0.05).to(torch.bfloat16)
-        raw_gate, raw_beta = -4.0, 1.5
-    else:
-        base = torch.randn(1, heads, dim)
-        key = (base * 0.99 + torch.randn(tokens, heads, dim) * 0.01).to(torch.bfloat16)
-        raw_gate, raw_beta = -4.0, 4.5
-
+    raw_gate = -5.0
+    k_tile, b_tile = _make_guard_pattern_tile(pattern, dim)
+    key = k_tile.unsqueeze(1).expand(16, heads, dim).repeat(tokens // 16, 1, 1).contiguous()
+    beta_cpu = b_tile.unsqueeze(1).expand(16, heads).repeat(tokens // 16, 1).contiguous()
     query = (torch.randn(tokens, heads, dim) * 0.2).to(torch.bfloat16)
     value = (torch.randn(tokens, heads, dim) * 0.2).to(torch.bfloat16)
     decay = torch.exp(-5. * torch.sigmoid(torch.tensor(raw_gate, dtype=torch.float64)))
-    weight = torch.sigmoid(torch.tensor(raw_beta, dtype=torch.float64))
+    weight = torch.sigmoid(beta_cpu.double())
     state = (torch.randn(1, heads, dim, dim) * 0.1).to(state_dtype)
     q, k = _normalize_qk(query, key)
+
+    # Validate each fixture against the exact tile conditioning predicate.
+    k0 = k[:16, 0].float()
+    c = decay.float() ** torch.arange(16, dtype=torch.float32)
+    gram = torch.tril((k0 * c[:, None]) @ (k0 / c[:, None]).t(), -1) * weight[:16, 0].float()[:, None]
+    eye = torch.eye(16)
+    inv = torch.linalg.inv(eye + gram)
+    l2_norm = (gram @ gram).abs().sum(1).max().item()
+    inv_norm = inv.abs().sum(1).max().item()
+    krow = ((eye + gram).abs().sum(1) * inv.abs().sum(1)).max().item()
+    high_order = (inv - (eye - gram)).abs().sum(1).max().item()
     if pattern == "conv4_well_conditioned":
-        # Verify the fixture actually crosses ||L^2||_inf >= 1 while remaining well-conditioned.
-        k0 = k[:16, 0].float()
-        c = decay.float() ** torch.arange(16, dtype=torch.float32)
-        gram = torch.tril((k0 * c[:, None]) @ (k0 / c[:, None]).t(), -1) * weight.float()
-        assert (gram @ gram).abs().sum(1).max().item() > 1.5
-        assert torch.linalg.inv(torch.eye(16) + gram).abs().sum(1).max().item() < 4.0
+        assert l2_norm > 1.5 and inv_norm < 6.0 and krow < 64.0
+    else:
+        assert high_order >= 1e-5 and (inv_norm >= 6.0 or krow >= 64.0)
 
     expected, states = _reference(q, k, value.double(), state, (0, tokens), decay, weight)
     expected_state = states[0]
     query, key, value, state = [x.cuda() for x in (query, key, value, state)]
     gate = torch.full_like(query, raw_gate)
-    beta = torch.full((tokens, heads), raw_beta, device="cuda", dtype=torch.bfloat16)
+    beta = beta_cpu.cuda()
     alog, bias = torch.zeros(heads, device="cuda"), torch.zeros(heads, dim, device="cuda")
     output, final = torch.empty_like(value), torch.empty_like(state)
     kwargs = dict(initial_state=state, final_state=final,
@@ -836,6 +862,63 @@ def test_inverse_conditioning_guard_patterns(monkeypatch, state_dtype, pattern):
     for actual, reference, dims in [(output.cpu().double(), expected, (0, 2)),
                                      (final[0].cpu().double(), expected_state, (1, 2))]:
         _assert_relative(actual, reference, dims)
+
+
+@pytest.mark.parametrize(
+    "pattern,expect_repair",
+    [
+        ("conv4_well_conditioned", False),
+        ("rank1_first_order", False),
+        ("mixed_row_high_order_ill", True),
+        ("dense_ill_conditioned", True),
+    ],
+)
+def test_inverse_conditioning_guard_selection(monkeypatch, pattern, expect_repair):
+    """Assert fast-path vs repair selection deterministically in both eager and Graph replay."""
+    monkeypatch.setenv("PLA_FLASHKDA_VALUE_GUARD", "0")
+    torch.manual_seed(99)
+    tokens, heads, dim = 128, 3, 128
+    # Token 0 has beta=-100 (no state write) and q=[+1x64, -1x64] against FP32 initial state
+    # [1.003x64, 1x64]: BF16 fast-path narrowing yields exact 0.0, whereas FP32 repair preserves ~0.00145.
+    q = torch.zeros(tokens, heads, dim, dtype=torch.bfloat16)
+    q[0, :, :64] = 1.0
+    q[0, :, 64:] = -1.0
+    k = torch.randn(tokens, heads, dim, dtype=torch.bfloat16)
+    k_tile, b_tile = _make_guard_pattern_tile(pattern, dim)
+    k[16:32] = k_tile.unsqueeze(1).expand(16, heads, dim)
+    v = torch.zeros(tokens, heads, dim, dtype=torch.bfloat16)
+    beta = torch.full((tokens, heads), -100.0, dtype=torch.bfloat16)
+    beta[16:32] = b_tile.unsqueeze(1).expand(16, heads)
+    initial = torch.ones(1, heads, dim, dim, dtype=torch.float32)
+    initial[..., :64] = 1.003
+
+    q, k, v, beta, initial = [x.cuda() for x in (q, k, v, beta, initial)]
+    gate = torch.full_like(q, -5.0)
+    alog, bias = torch.zeros(heads, device="cuda"), torch.zeros(heads, dim, device="cuda")
+    output, final = torch.empty_like(v), torch.empty_like(initial)
+    cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
+
+    def call():
+        flashkda_fwd(q, k, v, gate, beta, alog, bias, output,
+                     initial_state=initial, final_state=final,
+                     cu_seqlens=cu, raw_cu_seqlens=(0, tokens))
+
+    call()
+    torch.cuda.synchronize()
+    eager_probe = output[0, :, 0].abs().min().item()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        call()
+    output.fill_(-99.0)
+    graph.replay()
+    torch.cuda.synchronize()
+    graph_probe = output[0, :, 0].abs().min().item()
+
+    for probe in (eager_probe, graph_probe):
+        if expect_repair:
+            assert probe > 1e-3, f"expected repair selection for {pattern}, got probe={probe}"
+        else:
+            assert probe == 0.0, f"expected fast-path selection for {pattern}, got probe={probe}"
 
 
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])

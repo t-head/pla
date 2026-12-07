@@ -131,7 +131,7 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
     static_assert(sizeof(SharedStorage<128>) == sizeof(SharedStorage<136>));
     __shared__ SharedStorage<InputPitch> sm;
     __shared__ int raw_repair;
-    __shared__ int inv_ok_flag;
+    __shared__ uint8_t warp_inv_flags[8];
     static_assert(Threads == 128 || Threads == 256);
     // Every launcher uses exactly Threads in a one-dimensional block.
     // Expose the same power-of-two ranges as the upstream prepare kernel.
@@ -549,7 +549,6 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
         for (int c = tid - 64; c < 128; c += Threads - 64)
             reinterpret_cast<float *>(slot + WS_OFF_GT_U)[c] = sm.gt[c];
     }
-    if (tid == 0) inv_ok_flag = 1;
     __syncthreads();
     if (warp == 0) {
         if constexpr (ResolveConditions) condition = (condition & 1) | *flag;
@@ -600,35 +599,49 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
     }
     float const l_bound = sm.gram.lower[16];
     bool const need_cond_check = !(l_bound <= 0.9375f);
-    bool row_inv_ok = isfinite(l_bound);
+    bool lane_finite = isfinite(l_bound);
+    bool lane_high_order = false;
+    bool lane_cond_bad = false;
     CUTE_UNROLL
     for (int r = 0; r < InverseRows; ++r) {
         int const row = first_row + r * (Threads / 16);
         float const v = inv[r];
         slot[WS_OFF_INV_U + row * 16 + column] = BF16(v);
-        row_inv_ok &= isfinite(v);
+        lane_finite &= isfinite(v);
         if (need_cond_check) {
             float const first_order = row == column ? 1.f : -sm.gram.lower[row * 20 + column];
+            float l_row_sum = fabsf(first_order);
             float row_sum = fabsf(v);
             float high_order_sum = fabsf(v - first_order);
             CUTE_UNROLL
             for (int d = 8; d; d >>= 1) {
+                l_row_sum += __shfl_xor_sync(0xffffffff, l_row_sum, d, 16);
                 row_sum += __shfl_xor_sync(0xffffffff, row_sum, d, 16);
                 high_order_sum += __shfl_xor_sync(0xffffffff, high_order_sum, d, 16);
             }
-            // When (I + L)^-1 == I - L (L^2 == 0, e.g. single-active-row tile),
-            // there is no higher-order inversion amplification. Otherwise bound
-            // both ||(I + L)^-1||_inf and the condition-number proxy (1 + ||L||) * ||inv||.
-            row_inv_ok &= (high_order_sum < 1e-5f)
-                || ((row_sum < 4.0f) && ((1.0f + l_bound) * row_sum < 24.0f));
+            lane_high_order |= (high_order_sum >= 1e-5f);
+            lane_cond_bad |= !(row_sum < 6.0f && l_row_sum * row_sum < 64.0f);
         }
     }
-    if (!__all_sync(0xffffffff, row_inv_ok) && lane == 0) inv_ok_flag = 0;
+    // Each warp leader writes its own disjoint slot (no shared-memory write race).
+    // Higher-order exemption (L^2 == 0 -> (I + L)^-1 == I - L) is reduced across
+    // the whole tile before checking the per-row norm and condition-number bounds.
+    uint8_t const w_flag =
+        (uint8_t(!__all_sync(0xffffffff, lane_finite)) << 0) |
+        (uint8_t(__any_sync(0xffffffff, lane_high_order)) << 1) |
+        (uint8_t(__any_sync(0xffffffff, lane_cond_bad)) << 2);
+    if (lane == 0) warp_inv_flags[warp] = w_flag;
     __syncthreads();
     // Publish once after all warps complete inverse conditioning certification;
     // consumers run only after this producer completes.
     if (tid == 0) {
-        if (!inv_ok_flag) condition |= 1;
+        uint8_t tile_flags_acc = 0;
+        CUTE_UNROLL
+        for (int w = 0; w < Threads / 32; ++w) tile_flags_acc |= warp_inv_flags[w];
+        bool const tile_nonfinite = (tile_flags_acc & 1u) != 0;
+        bool const tile_high_order = (tile_flags_acc & 2u) != 0;
+        bool const tile_cond_bad = (tile_flags_acc & 4u) != 0;
+        if (tile_nonfinite || (tile_high_order && tile_cond_bad)) condition |= 1;
         *flag = condition;
         if (tile_flags) tile_flags[int64_t(head) * tiles + tile] = condition;
     }
