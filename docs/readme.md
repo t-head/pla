@@ -457,16 +457,17 @@ from pla.prefill.flashqla import (
 
 ### `chunk_gated_delta_rule_fwd`
 
-This GDN prefill API is integrated by vLLM. It returns
-`(g_cum, A, output, None, final_state)`. The indexed state pool is updated in
-place even when `output_final_state=False`.
+This GDN prefill API is integrated by vLLM. By default, it returns
+`(empty, empty, output, empty, empty)`, where `empty` is a zero-element tensor.
+Pass `is_inference=False` for `(g_cum, A, output, None, final_state)`.
+The indexed state pool is updated in place even when `output_final_state=False`.
 
 UT-style usage from `scripts/prefill/flashqla/e2e_acc_full.py`:
 
 ```python
 g_cum, A, output, _, final_state = chunk_gated_delta_rule_fwd(
     q, k, v, g, beta, scale=scale, initial_state=initial_state,
-    cu_seqlens=cu_seqlens, auto_cp=True,
+    cu_seqlens=cu_seqlens, auto_cp=True, is_inference=False,
 )
 ```
 
@@ -503,7 +504,7 @@ g_cum, A, output, _, final_state = gdn_prefill_packed_qkv_fwd(
     packed_qkv, raw_gate_a, raw_beta_b, A_log, dt_bias, cu_seqlens,
     num_qk_heads=Hg, num_v_heads=H, scale=128 ** -0.5,
     initial_state=state, initial_state_indices=state_indices,
-    raw_cu_seqlens=raw_offsets, auto_cp=True,
+    raw_cu_seqlens=raw_offsets, auto_cp=True, is_inference=False,
 )
 ```
 
