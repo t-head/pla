@@ -131,6 +131,7 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
     static_assert(sizeof(SharedStorage<128>) == sizeof(SharedStorage<136>));
     __shared__ SharedStorage<InputPitch> sm;
     __shared__ int raw_repair;
+    __shared__ int inv_ok_flag;
     static_assert(Threads == 128 || Threads == 256);
     // Every launcher uses exactly Threads in a one-dimensional block.
     // Expose the same power-of-two ranges as the upstream prepare kernel.
@@ -548,6 +549,7 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
         for (int c = tid - 64; c < 128; c += Threads - 64)
             reinterpret_cast<float *>(slot + WS_OFF_GT_U)[c] = sm.gt[c];
     }
+    if (tid == 0) inv_ok_flag = 1;
     __syncthreads();
     if (warp == 0) {
         if constexpr (ResolveConditions) condition = (condition & 1) | *flag;
@@ -556,32 +558,10 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
         if (valid == 16 && !(condition & 1))
             condition |= int(conditioned::weak_passive_channel(sm.factor.kr, 136, sm.gt, lane));
     }
-    // A rounded-L row-pair norm <=15/16 certifies the existing FP16
-    // L^2 row-norm remains below1, including accumulation/FTZ and FP32
-    // reduction errors: its conservative upper bound is less than0.972.
-    // Uncertified inputs keep the identical FP16 image and threshold. A
-    // previously selected repair also needs no second selection predicate.
-    if (warp == 0 && sm.gram.lower[16] > 0.9375f && !(condition & 1)) {
-        auto *lower = reinterpret_cast<half_t *>(sm.factor.qd);
-        auto *power = lower + 256;
-        for (int i = lane; i < 256; i += 32) lower[i] = half_t(sm.gram.lower[(i / 16) * 20 + i % 16]);
-        __syncwarp();
-        auto l = make_tensor(make_smem_ptr(lower), Layout<Shape<_16, _16>, Stride<_16, _1>>{});
-        auto lt = make_tensor(make_smem_ptr(lower), Layout<Shape<_16, _16>, Stride<_1, _16>>{});
-        auto acc = fk::make_acc16_f16acc_1warp(lane);
-        fk::gemm16_ss_1warp_f16acc(l, lt, lane, acc);
-        fk::store_acc16_f16acc_1warp(acc, reinterpret_cast<__half *>(power), 16, lane);
-        __syncwarp();
-        float norm = 0.f;
-        if (lane < 16) {
-            #pragma unroll 1
-            for (int col = 0; col < 16; ++col) norm += fabsf(float(power[lane * 16 + col]));
-            if (!isfinite(norm)) norm = INFINITY;
-        }
-        CUTE_UNROLL
-        for (int d = 16; d; d >>= 1) norm = fmaxf(norm, __shfl_xor_sync(0xffffffff, norm, d));
-        if (!(norm < 1.f)) condition |= 1;
-    }
+    // This kernel solves (I + L)^-1 directly by FP32 triangular substitution
+    // rather than an FP16 Neumann series, so ||L^2||_inf >= 1 does not imply
+    // inverse instability on positively-correlated keys. Conditioning is
+    // certified directly on the solved FP32 inverse rows immediately below.
     int const first_row = tid / 16, column = tid % 16;
     constexpr int InverseRows = 256 / Threads;
     float inv[InverseRows];
@@ -618,14 +598,37 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
             }
         }
     }
+    float const l_bound = sm.gram.lower[16];
+    bool const need_cond_check = !(l_bound <= 0.9375f);
+    bool row_inv_ok = isfinite(l_bound);
     CUTE_UNROLL
     for (int r = 0; r < InverseRows; ++r) {
         int const row = first_row + r * (Threads / 16);
-        slot[WS_OFF_INV_U + row * 16 + column] = BF16(inv[r]);
+        float const v = inv[r];
+        slot[WS_OFF_INV_U + row * 16 + column] = BF16(v);
+        row_inv_ok &= isfinite(v);
+        if (need_cond_check) {
+            float const first_order = row == column ? 1.f : -sm.gram.lower[row * 20 + column];
+            float row_sum = fabsf(v);
+            float high_order_sum = fabsf(v - first_order);
+            CUTE_UNROLL
+            for (int d = 8; d; d >>= 1) {
+                row_sum += __shfl_xor_sync(0xffffffff, row_sum, d, 16);
+                high_order_sum += __shfl_xor_sync(0xffffffff, high_order_sum, d, 16);
+            }
+            // When (I + L)^-1 == I - L (L^2 == 0, e.g. single-active-row tile),
+            // there is no higher-order inversion amplification. Otherwise bound
+            // both ||(I + L)^-1||_inf and the condition-number proxy (1 + ||L||) * ||inv||.
+            row_inv_ok &= (high_order_sum < 1e-5f)
+                || ((row_sum < 4.0f) && ((1.0f + l_bound) * row_sum < 24.0f));
+        }
     }
-    // All selection predicates are uniform in warp zero. Publish once after
-    // the final predicate; consumers run only after this producer completes.
+    if (!__all_sync(0xffffffff, row_inv_ok) && lane == 0) inv_ok_flag = 0;
+    __syncthreads();
+    // Publish once after all warps complete inverse conditioning certification;
+    // consumers run only after this producer completes.
     if (tid == 0) {
+        if (!inv_ok_flag) condition |= 1;
         *flag = condition;
         if (tile_flags) tile_flags[int64_t(head) * tiles + tile] = condition;
     }

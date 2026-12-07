@@ -782,6 +782,63 @@ def test_correlated_keys_guard_reference(monkeypatch, state_dtype, decay_exponen
 
 
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("pattern", ["conv4_well_conditioned", "anti_correlated_ill", "near_parallel_ill"])
+def test_inverse_conditioning_guard_patterns(monkeypatch, state_dtype, pattern):
+    """Direct FP32 inverse guard admits well-conditioned Conv1d keys and still repairs ill-conditioned tiles."""
+    monkeypatch.setenv("PLA_FLASHKDA_VALUE_GUARD", "0")
+    torch.manual_seed(20261207)
+    tokens, heads, dim = 128, 3, 128
+    if pattern == "conv4_well_conditioned":
+        raw_k = torch.randn(tokens + 3, heads, dim)
+        k_fp32 = (raw_k[:-3] + raw_k[1:-2] + raw_k[2:-1] + raw_k[3:]) * 0.25
+        key = k_fp32.to(torch.bfloat16)
+        raw_gate, raw_beta = -5.0, 1.5
+    elif pattern == "anti_correlated_ill":
+        base = torch.randn(1, heads, dim)
+        signs = torch.tensor([1.0 if i % 2 == 0 else -1.0 for i in range(tokens)]).view(tokens, 1, 1)
+        key = (signs * base * 0.95 + torch.randn(tokens, heads, dim) * 0.05).to(torch.bfloat16)
+        raw_gate, raw_beta = -4.0, 1.5
+    else:
+        base = torch.randn(1, heads, dim)
+        key = (base * 0.99 + torch.randn(tokens, heads, dim) * 0.01).to(torch.bfloat16)
+        raw_gate, raw_beta = -4.0, 4.5
+
+    query = (torch.randn(tokens, heads, dim) * 0.2).to(torch.bfloat16)
+    value = (torch.randn(tokens, heads, dim) * 0.2).to(torch.bfloat16)
+    decay = torch.exp(-5. * torch.sigmoid(torch.tensor(raw_gate, dtype=torch.float64)))
+    weight = torch.sigmoid(torch.tensor(raw_beta, dtype=torch.float64))
+    state = (torch.randn(1, heads, dim, dim) * 0.1).to(state_dtype)
+    q, k = _normalize_qk(query, key)
+    if pattern == "conv4_well_conditioned":
+        # Verify the fixture actually crosses ||L^2||_inf >= 1 while remaining well-conditioned.
+        k0 = k[:16, 0].float()
+        c = decay.float() ** torch.arange(16, dtype=torch.float32)
+        gram = torch.tril((k0 * c[:, None]) @ (k0 / c[:, None]).t(), -1) * weight.float()
+        assert (gram @ gram).abs().sum(1).max().item() > 1.5
+        assert torch.linalg.inv(torch.eye(16) + gram).abs().sum(1).max().item() < 4.0
+
+    expected, states = _reference(q, k, value.double(), state, (0, tokens), decay, weight)
+    expected_state = states[0]
+    query, key, value, state = [x.cuda() for x in (query, key, value, state)]
+    gate = torch.full_like(query, raw_gate)
+    beta = torch.full((tokens, heads), raw_beta, device="cuda", dtype=torch.bfloat16)
+    alog, bias = torch.zeros(heads, device="cuda"), torch.zeros(heads, dim, device="cuda")
+    output, final = torch.empty_like(value), torch.empty_like(state)
+    kwargs = dict(initial_state=state, final_state=final,
+                  cu_seqlens=torch.tensor([0, tokens], device="cuda", dtype=torch.int32),
+                  raw_cu_seqlens=(0, tokens))
+    flashkda_fwd(query, key, value, gate, beta, alog, bias, output, **kwargs)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        flashkda_fwd(query, key, value, gate, beta, alog, bias, output, **kwargs)
+    graph.replay()
+    torch.cuda.synchronize()
+    for actual, reference, dims in [(output.cpu().double(), expected, (0, 2)),
+                                     (final[0].cpu().double(), expected_state, (1, 2))]:
+        _assert_relative(actual, reference, dims)
+
+
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 def test_short_repair_cache_graph_lengths(state_dtype):
     _check_graph_lengths(17, (3, 4, 1, 5), state_dtype)
 
