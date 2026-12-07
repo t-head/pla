@@ -203,6 +203,7 @@ def run_legacy_packed_case(dtype: torch.dtype, auto_cp: bool):
         cu_seqlens=cu,
         raw_cu_seqlens=offsets,
         output_final_state=True,
+        is_inference=False,
         auto_cp=auto_cp,
         normalize_qk=True,
         raw_gate_a=a,
@@ -216,6 +217,7 @@ def run_legacy_packed_case(dtype: torch.dtype, auto_cp: bool):
         num_v_heads=H_legacy,
         raw_cu_seqlens=offsets,
         output_final_state=True,
+        is_inference=False,
         auto_cp=auto_cp,
     )
     output_equal = torch.equal(direct[2], split[2])

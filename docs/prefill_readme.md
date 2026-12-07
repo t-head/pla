@@ -58,7 +58,7 @@ Public namespace `pla.prefill.flashqla`:
 from pla.prefill.flashqla import chunk_gated_delta_rule_fwd
 
 g_cum, A, o, _, ht = chunk_gated_delta_rule_fwd(
-    q, k, v, g, beta, initial_state=initial_state
+    q, k, v, g, beta, initial_state=initial_state, is_inference=False
 )
 ```
 

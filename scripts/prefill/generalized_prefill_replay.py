@@ -696,7 +696,7 @@ def accuracy_gdn(
         q, k, v, g, beta, cu = make_gdn_inputs(record, True, seed)
         candidate = chunk_gated_delta_rule_fwd(
             q, k, v, g, beta, cu_seqlens=cu, output_final_state=True,
-            overlap_warmup_threshold=overlap_warmup_threshold,
+            is_inference=False, overlap_warmup_threshold=overlap_warmup_threshold,
             force_tc01_cp_candidate=force_tc01_cp_candidate,
         )
         out, state = candidate[2], candidate[4]
@@ -779,13 +779,13 @@ def accuracy_gdn_serial(
         q, k, v, g, beta, cu = make_gdn_inputs(record, True, seed)
         candidate = chunk_gated_delta_rule_fwd(
             q, k, v, g, beta, cu_seqlens=cu,
-            output_final_state=True, auto_cp=True,
+            output_final_state=True, auto_cp=True, is_inference=False,
             overlap_warmup_threshold=overlap_warmup_threshold,
             force_tc01_cp_candidate=force_tc01_cp_candidate,
         )
         reference = chunk_gated_delta_rule_fwd(
             q, k, v, g, beta, cu_seqlens=cu,
-            output_final_state=True, auto_cp=False,
+            output_final_state=True, auto_cp=False, is_inference=False,
         )
         candidate_state = candidate[4]
         reference_state = reference[4]

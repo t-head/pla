@@ -401,13 +401,14 @@ def run_e2e(
 
     # Run CuTe PPU pipeline
     g_cum, A, o_cute, _, ht_cute = chunk_gated_delta_rule_fwd(
-        q, k, v, g, beta, scale=scale, initial_state=h0, cu_seqlens=cu, auto_cp=True)
+        q, k, v, g, beta, scale=scale, initial_state=h0,
+        cu_seqlens=cu, auto_cp=True, is_inference=False)
 
     serial_metrics = None
     if compare_no_cp:
         _, _, o_serial, _, ht_serial = chunk_gated_delta_rule_fwd(
             q, k, v, g, beta, scale=scale, initial_state=h0,
-            cu_seqlens=cu, auto_cp=False)
+            cu_seqlens=cu, auto_cp=False, is_inference=False)
         serial_o_cos, serial_o_rel, serial_o_finite = tensor_metrics(o_cute, o_serial)
         serial_ht_cos, serial_ht_rel, serial_ht_finite = tensor_metrics(ht_cute, ht_serial)
         serial_metrics = (
@@ -526,11 +527,11 @@ def run_indexed_state_case(lengths, H, Hg, dtype, auto_cp, seed):
 
     _, legacy_a, legacy_o, _, legacy_ht = chunk_gated_delta_rule_fwd(
         q, k, v, g, beta, initial_state=legacy_h0, cu_seqlens=cu,
-        auto_cp=auto_cp)
+        auto_cp=auto_cp, is_inference=False)
     indexed_pool = pool_before.clone()
     _, indexed_a, indexed_o, _, indexed_ht = chunk_gated_delta_rule_fwd(
         q, k, v, g, beta, initial_state=indexed_pool, cu_seqlens=cu,
-        auto_cp=auto_cp, initial_state_indices=slots)
+        auto_cp=auto_cp, initial_state_indices=slots, is_inference=False)
 
     expected_pool = pool_before.clone()
     expected_pool[slots] = legacy_ht.transpose(-1, -2)
@@ -602,7 +603,7 @@ def run_indexed_no_return_state_case(lengths, H, Hg, dtype, auto_cp, seed):
     _, return_a, return_o, _, return_ht = chunk_gated_delta_rule_fwd(
         q, k, v, g, beta, initial_state=return_pool, cu_seqlens=cu,
         auto_cp=auto_cp, initial_state_indices=slots,
-        output_final_state=True)
+        output_final_state=True, is_inference=False)
 
     no_return_pool = pool_before.clone()
     pool_ptr = no_return_pool.data_ptr()
@@ -610,7 +611,8 @@ def run_indexed_no_return_state_case(lengths, H, Hg, dtype, auto_cp, seed):
         chunk_gated_delta_rule_fwd(
             q, k, v, g, beta, initial_state=no_return_pool,
             cu_seqlens=cu, auto_cp=auto_cp,
-            initial_state_indices=slots, output_final_state=False))
+            initial_state_indices=slots, output_final_state=False,
+            is_inference=False))
 
     checks = {
         "ht_none": no_return_ht is None,

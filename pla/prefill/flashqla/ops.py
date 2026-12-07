@@ -294,8 +294,18 @@ def chunk_gated_delta_rule_fwd(
     A_log: Optional[torch.Tensor] = None,        # [H] fp32
     dt_bias: Optional[torch.Tensor] = None,      # [H] fp32
     final_state_dtype: Optional[torch.dtype] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, None, Optional[torch.Tensor]]:
-    """Returns (g_cum_32, A, O, None, final_state).
+    is_inference: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Return a five-tuple with O in the third slot.
+
+    With ``is_inference=True`` (default), return ``(empty, empty, O, empty,
+    empty)`` using zero-element tensors on O's device and with O's dtype.
+    This overrides ``output_final_state`` to avoid allocating or gathering a
+    returned state. The indexed state pool is still updated in place.
+    Pass ``is_inference=False`` to keep the legacy return contract
+    ``(g_cum_32, A, O, None, final_state)``; ``output_final_state`` then controls
+    the last slot as before. Dense-state continuation requires this mode.
+    The gate cumsum and WY factor are still computed as internal operands.
 
     The pool is updated in place even when output_final_state is false.
     ``cu_seqlens`` covers the real-token prefix and may end before the physical
@@ -323,6 +333,7 @@ def chunk_gated_delta_rule_fwd(
     that bypasses production admission while preserving planner feasibility.
     """
     global _input_validation_signature
+    output_final_state = output_final_state and not is_inference
     raw_gate_args = (raw_gate_a, raw_beta_b, A_log, dt_bias)
     use_raw_gating = any(tensor is not None for tensor in raw_gate_args)
     num_tokens = q.size(1)
@@ -748,6 +759,9 @@ def chunk_gated_delta_rule_fwd(
                   if output_final_state else None))
         apply_precision(o, final)
         ht = (initial_state[initial_state_indices] if indexed_state else final) if output_final_state else None
+        if is_inference:
+            empty = o.new_empty((0,))
+            return empty, empty, o, empty, empty
         return g_cum_32, A, o, None, ht
 
     cp_plan = (
@@ -890,6 +904,9 @@ def chunk_gated_delta_rule_fwd(
         ht = initial_state[initial_state_indices] if indexed_state else ht
     else:
         ht = None
+    if is_inference:
+        empty = o.new_empty((0,))
+        return empty, empty, o, empty, empty
     return g_cum_32, A, o, None, ht
 
 
@@ -912,7 +929,8 @@ def gdn_prefill_packed_qkv_fwd(
     force_tc01_cp_candidate: bool = False,
     raw_cu_seqlens: Optional[Union[Sequence[int], torch.Tensor]] = None,
     final_state_dtype: Optional[torch.dtype] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, None, Optional[torch.Tensor]]:
+    is_inference: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
     """Run GDN prefill directly on a post-convolution ``Q|K|V`` buffer.
 
     ``packed_qkv`` follows the common SGLang/vLLM layout ``[T, Q|K|V]``.
@@ -980,4 +998,5 @@ def gdn_prefill_packed_qkv_fwd(
         A_log=A_log,
         dt_bias=dt_bias,
         final_state_dtype=final_state_dtype,
+        is_inference=is_inference,
     )
