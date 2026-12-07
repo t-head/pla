@@ -69,9 +69,11 @@ def run_case(lengths, h, hg, dtype, gate_mode, expected_cp, seed):
     planner_ok = use_cp == expected_cp
 
     _, packed_a, packed_o, _, packed_h = chunk_gated_delta_rule_fwd(
-        q, k, v, g, beta, initial_state=h0, cu_seqlens=cu, auto_cp=True)
+        q, k, v, g, beta, initial_state=h0, cu_seqlens=cu,
+        auto_cp=True, is_inference=False)
     _, no_cp_a, no_cp_o, _, no_cp_h = chunk_gated_delta_rule_fwd(
-        q, k, v, g, beta, initial_state=h0, cu_seqlens=cu, auto_cp=False)
+        q, k, v, g, beta, initial_state=h0, cu_seqlens=cu,
+        auto_cp=False, is_inference=False)
     _, ref_o, _, _, ref_h = ref_gdr.chunk_gated_delta_rule_fwd(
         q.float(), k.float(), v.float(), g, beta,
         cu_seqlens=cu, initial_state=h0, chunk_size=32,
@@ -85,7 +87,8 @@ def run_case(lengths, h, hg, dtype, gate_mode, expected_cp, seed):
         _, one_a, one_o, _, one_h = chunk_gated_delta_rule_fwd(
             q[:, start:end], k[:, start:end], v[:, start:end],
             g[:, start:end], beta[:, start:end],
-            initial_state=h0[index:index + 1], cu_seqlens=one_cu, auto_cp=False,
+            initial_state=h0[index:index + 1], cu_seqlens=one_cu,
+            auto_cp=False, is_inference=False,
         )
         separate_a.append(one_a)
         separate_o.append(one_o)
@@ -152,7 +155,7 @@ def run_padded_case(lengths, h, hg, dtype, padding, seed):
     for auto_cp in (False, True):
         padded_g, padded_a, padded_o, _, padded_h = chunk_gated_delta_rule_fwd(
             q, k, v, g, beta, initial_state=h0, cu_seqlens=cu,
-            auto_cp=auto_cp, raw_cu_seqlens=raw_cu)
+            auto_cp=auto_cp, raw_cu_seqlens=raw_cu, is_inference=False)
         real_g, real_a, real_o, _, real_h = chunk_gated_delta_rule_fwd(
             q[:, :real_tokens].contiguous(),
             k[:, :real_tokens].contiguous(),
@@ -160,7 +163,7 @@ def run_padded_case(lengths, h, hg, dtype, padding, seed):
             g[:, :real_tokens].contiguous(),
             beta[:, :real_tokens].contiguous(),
             initial_state=h0, cu_seqlens=cu, auto_cp=auto_cp,
-            raw_cu_seqlens=raw_cu)
+            raw_cu_seqlens=raw_cu, is_inference=False)
         _, ref_o, _, _, ref_h = ref_gdr.chunk_gated_delta_rule_fwd(
             q[:, :real_tokens].float(), k[:, :real_tokens].float(),
             v[:, :real_tokens].float(), g[:, :real_tokens],
