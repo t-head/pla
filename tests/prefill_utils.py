@@ -205,7 +205,8 @@ def _forward(backend, q, k, v, g, beta, scale, cu, initial_state,
         kw = {} if state_dtype is None else {"final_state_dtype": state_dtype}
         _, _, o, _, ht = chunk_gated_delta_rule_fwd(
             q, k, v, g, beta, scale=scale, initial_state=initial_state,
-            cu_seqlens=cu, auto_cp=True, normalize_qk=normalize_qk, **kw)
+            cu_seqlens=cu, auto_cp=True, normalize_qk=normalize_qk,
+            is_inference=False, **kw)
         return o, ht
 
     from sglang.srt.layers.attention.fla.chunk import chunk_gated_delta_rule

@@ -33,6 +33,130 @@ REFERENCE_PREFIX_SHA256 = "c697c9aad3c695df9bf003f78363019e6d9681625a3a4ebf78dfd
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a PPU device")
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("mode", ["none", "dense", "indexed"])
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("tokens,auto_cp,direct", [
+    (3, False, False), (97, False, False), (8192, True, False), (97, False, True),
+])
+@torch.inference_mode()
+def test_inference_return_preserves_output_and_indexed_writeback(
+    monkeypatch, packed, mode, state_dtype, tokens, auto_cp, direct,
+):
+    monkeypatch.setenv("PLA_FLASHQLA_DIRECT_PRECISION", str(int(direct)))
+    torch.manual_seed(20261207)
+    q = torch.randn(1, tokens, HG, D, device="cuda", dtype=torch.bfloat16) * 0.1
+    k = torch.randn_like(q)
+    v = torch.randn(1, tokens, H, D, device="cuda", dtype=q.dtype) * 0.1
+    raw_a = torch.randn(tokens, H, device="cuda", dtype=q.dtype)
+    raw_b = torch.randn_like(raw_a)
+    a_log = torch.full((H,), -4.0, device="cuda")
+    bias = torch.zeros_like(a_log)
+    g = (-a_log.exp() * F.softplus(raw_a.float()))[None].contiguous()
+    beta = raw_b.float().sigmoid()[None].contiguous()
+    qkv = torch.cat((q.reshape(tokens, -1), k.reshape(tokens, -1),
+                     v.reshape(tokens, -1)), dim=-1)
+    cu = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
+    indices = torch.tensor([3], dtype=torch.int32, device="cuda") if mode == "indexed" else None
+    initial = torch.randn(5 if mode == "indexed" else 1, H, D, D,
+                          dtype=state_dtype, device="cuda") * 0.01
+
+    def run(state, **options):
+        common = dict(initial_state=state, initial_state_indices=indices,
+                      final_state_dtype=state_dtype, raw_cu_seqlens=(0, tokens),
+                      auto_cp=auto_cp, force_tc01_cp_candidate=auto_cp, **options)
+        if packed:
+            return gdn_prefill_packed_qkv_fwd(
+                qkv, raw_a, raw_b, a_log, bias, cu,
+                num_qk_heads=HG, num_v_heads=H, **common)
+        return chunk_gated_delta_rule_fwd(q, k, v, g, beta, cu_seqlens=cu,
+                                         normalize_qk=True, **common)
+
+    reference_state = None if mode == "none" else initial.clone()
+    reference = run(reference_state, is_inference=False)
+    assert reference[0].numel() > 0 and reference[1].numel() > 0
+    assert reference[3] is None and reference[4].numel() > 0
+    for options in ({}, {"is_inference": True}):
+        state = None if mode == "none" else initial.clone()
+        result = run(state, **options)
+        assert isinstance(result, tuple) and len(result) == 5
+        assert torch.equal(result[2], reference[2])
+        for index in (0, 1, 3, 4):
+            assert isinstance(result[index], torch.Tensor)
+            assert result[index].numel() == 0
+            assert result[index].device == result[2].device
+            assert result[index].dtype == result[2].dtype
+        if mode == "indexed":
+            assert torch.equal(state, reference_state)
+            assert torch.equal(state[[0, 1, 2, 4]], initial[[0, 1, 2, 4]])
+        elif mode == "dense":
+            assert torch.equal(state, initial)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a PPU device")
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@torch.inference_mode()
+def test_inference_return_preserves_indexed_state_in_graph(monkeypatch, packed, state_dtype):
+    monkeypatch.setenv("PLA_FLASHQLA_DIRECT_PRECISION", "0")
+    torch.manual_seed(20261208)
+    tokens = 97
+    q = torch.randn(1, tokens, HG, D, device="cuda", dtype=torch.bfloat16) * 0.1
+    k = torch.randn_like(q)
+    v = torch.randn(1, tokens, H, D, device="cuda", dtype=q.dtype) * 0.1
+    raw_a = torch.randn(tokens, H, device="cuda", dtype=q.dtype)
+    raw_b = torch.randn_like(raw_a)
+    a_log = torch.full((H,), -4.0, device="cuda")
+    bias = torch.zeros_like(a_log)
+    g = (-a_log.exp() * F.softplus(raw_a.float()))[None].contiguous()
+    beta = raw_b.float().sigmoid()[None].contiguous()
+    qkv = torch.cat((q.reshape(tokens, -1), k.reshape(tokens, -1),
+                     v.reshape(tokens, -1)), dim=-1)
+    cu = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
+    indices = torch.tensor([3], dtype=torch.int32, device="cuda")
+    initial = torch.randn(5, H, D, D, device="cuda", dtype=state_dtype) * 0.01
+
+    def run(state, **options):
+        common = dict(initial_state=state, initial_state_indices=indices,
+                      raw_cu_seqlens=(0, tokens), auto_cp=False, **options)
+        if packed:
+            return gdn_prefill_packed_qkv_fwd(
+                qkv, raw_a, raw_b, a_log, bias, cu,
+                num_qk_heads=HG, num_v_heads=H, **common)
+        return chunk_gated_delta_rule_fwd(q, k, v, g, beta, cu_seqlens=cu,
+                                         normalize_qk=True, **common)
+
+    expected_state = initial.clone()
+    expected = run(expected_state, is_inference=False)
+    state = initial.clone()
+    warmup = torch.cuda.Stream()
+    warmup.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(warmup):
+        for _ in range(3):
+            state.copy_(initial)
+            run(state)
+    warmup.synchronize()
+    state.copy_(initial)
+    warmup.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=warmup):
+        result = run(state)
+    torch.cuda.current_stream().wait_stream(warmup)
+    for _ in range(2):
+        state.copy_(initial)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(result[2], expected[2])
+        assert torch.equal(state, expected_state)
+    assert len(result) == 5
+    for index in (0, 1, 3, 4):
+        assert isinstance(result[index], torch.Tensor)
+        assert result[index].numel() == 0
+        assert result[index].device == result[2].device
+        assert result[index].dtype == result[2].dtype
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a PPU device")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("include_empty", [False, True])
 @pytest.mark.parametrize("offsets, key_heads, heads", [
@@ -215,7 +339,8 @@ def test_tc01_mixed_batch_cta_order_matches_single_sequence(
         qkv, raw_a, raw_b, a_log, dt_bias, cu,
         num_qk_heads=key_heads, num_v_heads=heads,
         initial_state=packed_pool, initial_state_indices=indices,
-        output_final_state=not indexed, raw_cu_seqlens=raw_cu, auto_cp=False,
+        is_inference=indexed, output_final_state=not indexed,
+        raw_cu_seqlens=raw_cu, auto_cp=False,
     )
 
     for i, length in enumerate(lengths):
@@ -238,7 +363,8 @@ def test_tc01_mixed_batch_cta_order_matches_single_sequence(
             a_log, dt_bias, single_cu,
             num_qk_heads=key_heads, num_v_heads=heads,
             initial_state=single_pool, initial_state_indices=single_idx,
-            output_final_state=not indexed, raw_cu_seqlens=(0, length), auto_cp=False,
+            is_inference=indexed, output_final_state=not indexed,
+            raw_cu_seqlens=(0, length), auto_cp=False,
         )
         assert torch.equal(packed_out[:, start:end], single_out)
         if indexed:
@@ -325,6 +451,7 @@ def _run(q, k, v, cu, state_pool, state_indices, *, gate, raw, auto_cp=False):
         "initial_state_indices": state_indices,
         "cu_seqlens": cu,
         "output_final_state": False,
+        "is_inference": False,
         "auto_cp": auto_cp,
         "normalize_qk": True,
         "raw_cu_seqlens": RAW_CU,
@@ -519,7 +646,7 @@ def test_gva_history(
             q, k, v, gate, beta, initial_state=state,
             initial_state_indices=indices if indexed else None,
             cu_seqlens=cu, raw_cu_seqlens=(0, total), normalize_qk=True,
-            output_final_state=output_final_state, auto_cp=auto_cp,
+            is_inference=False, output_final_state=output_final_state, auto_cp=auto_cp,
         )
 
     with patch.object(ops, "calc_cp_seqs", wraps=ops.calc_cp_seqs) as planner:
@@ -744,7 +871,7 @@ def test_cp_finite_initial_state_carry(
                 initial_state=state,
                 initial_state_indices=indices if indexed else None,
                 cu_seqlens=cu, raw_cu_seqlens=offsets,
-                normalize_qk=True, output_final_state=output_final_state,
+                normalize_qk=True, is_inference=False, output_final_state=output_final_state,
                 auto_cp=auto_cp, overlap_warmup_threshold=threshold,
                 force_tc01_cp_candidate=auto_cp,
             )
@@ -801,7 +928,7 @@ def test_auto_cp_initial_state_carry(dtype):
                 q, k, v, gate, beta,
                 initial_state=pool, initial_state_indices=indices,
                 cu_seqlens=cu, normalize_qk=True,
-                output_final_state=False, auto_cp=auto_cp)
+                is_inference=False, output_final_state=False, auto_cp=auto_cp)
             expected_cp = auto_cp and torch.cuda.get_device_capability() != (8, 0)
             assert (fused.call_args.args[7] is not None) == expected_cp
         relative = (pool[1] - expected).norm() / expected.expand_as(pool[1]).norm()
@@ -842,7 +969,7 @@ def test_auto_cp_fresh_prefix(dtype):
                 result = chunk_gated_delta_rule_fwd(
                     q, k, v, gate, beta, initial_state=initial,
                     cu_seqlens=cu, normalize_qk=True,
-                    output_final_state=True, auto_cp=auto_cp)
+                    is_inference=False, output_final_state=True, auto_cp=auto_cp)
                 if not zero_state:
                     expected_cp = auto_cp and torch.cuda.get_device_capability() != (8, 0)
                     assert (fused.call_args.args[7] is not None) == expected_cp
@@ -901,7 +1028,8 @@ def test_tc01_automatic_overlap_stays_serial(
         if state is not None:
             state.copy_(base)
         common = dict(initial_state=state, initial_state_indices=indices,
-                      output_final_state=output_final_state, final_state_dtype=state_dtype,
+                      is_inference=False, output_final_state=output_final_state,
+                      final_state_dtype=state_dtype,
                       auto_cp=auto_cp, raw_cu_seqlens=offsets)
         if packed:
             return gdn_prefill_packed_qkv_fwd(
@@ -996,7 +1124,7 @@ def test_cp_fresh_prefix_history(dtype, state_dtype, threshold, output_final_sta
                 q, k, v, gate, beta, initial_state=initial,
                 initial_state_indices=indices, cu_seqlens=cu,
                 raw_cu_seqlens=offsets, normalize_qk=True,
-                final_state_dtype=state_dtype, output_final_state=output_final_state,
+                final_state_dtype=state_dtype, is_inference=False, output_final_state=output_final_state,
                 auto_cp=True, force_tc01_cp_candidate=True,
                 overlap_warmup_threshold=threshold)
             assert fused.call_args.args[7] is not None
@@ -1037,7 +1165,7 @@ def test_overlap_without_initial_state_preserves_full_warmup():
                       wraps=ops.flashqla_cute.fused_fwd) as fused:
         result = chunk_gated_delta_rule_fwd(
             q, k, v, gate, torch.zeros_like(gate), cu_seqlens=cu,
-            output_final_state=False, auto_cp=True,
+            is_inference=False, output_final_state=False, auto_cp=True,
             overlap_warmup_threshold=-4.0, force_tc01_cp_candidate=True)
         warmup.assert_not_called()
         assert fused.call_args.args[7] is not None
@@ -1094,7 +1222,8 @@ def test_tc01_lpt_sequence_mapping(dtype, state_dtype, form, output_final_state)
                 packed[start:end], raw_a[start:end], raw_b[start:end], a_log, dt_bias,
                 torch.tensor([0, end - start], dtype=torch.int32, device="cuda"),
                 num_qk_heads=qk_heads, num_v_heads=heads, initial_state=h0,
-                auto_cp=False, output_final_state=True, final_state_dtype=state_dtype,
+                auto_cp=False, is_inference=False, output_final_state=True,
+                final_state_dtype=state_dtype,
                 raw_cu_seqlens=(0, end - start))
             expected_outputs.append(reference[2])
             expected_states.append(reference[4])
@@ -1104,7 +1233,7 @@ def test_tc01_lpt_sequence_mapping(dtype, state_dtype, form, output_final_state)
                 packed, raw_a, raw_b, a_log, dt_bias, cu,
                 num_qk_heads=qk_heads, num_v_heads=heads, initial_state=initial,
                 initial_state_indices=indices if form == "indexed" else None,
-                auto_cp=True, output_final_state=output_final_state,
+                auto_cp=True, is_inference=False, output_final_state=output_final_state,
                 final_state_dtype=state_dtype, raw_cu_seqlens=offsets)
             assert fused.call_args.args[7] is None
             assert fused.call_args.args[9] == valid
@@ -1149,7 +1278,8 @@ def test_tc01_lpt_empty_sequence_keeps_indexed_slots(dtype):
             torch.tensor(offsets, dtype=torch.int32, device="cuda"),
             num_qk_heads=qk_heads, num_v_heads=heads, initial_state=pool,
             initial_state_indices=torch.tensor(slots, dtype=torch.int32, device="cuda"),
-            auto_cp=True, output_final_state=False, raw_cu_seqlens=offsets)
+            auto_cp=True, is_inference=False, output_final_state=False,
+            raw_cu_seqlens=offsets)
         assert torch.equal(pool, before)
         assert not torch.count_nonzero(result[2])
         assert result[4] is None
@@ -1192,7 +1322,8 @@ def test_prepare_h_partial_tail_chunk_reads_inside_segment(dtype):
     # live on the chunk grid anchored at each segment start.
     g_cum, A, _, _, _ = chunk_gated_delta_rule_fwd(
         q, k, v, gate, beta, scale=D ** -0.5, cu_seqlens=cu,
-        raw_cu_seqlens=offsets, output_final_state=False, auto_cp=False)
+        raw_cu_seqlens=offsets, is_inference=False,
+        output_final_state=False, auto_cp=False)
 
     def _padded(tensor):
         storage = torch.zeros(
@@ -1392,7 +1523,7 @@ def test_folded_prefill(
         initial_state_indices=indices,
         raw_cu_seqlens=offsets,
         auto_cp=auto_cp,
-        output_final_state=True,
+        is_inference=False, output_final_state=True,
     )
     if packed:
         qk_width, v_width = qk_heads * 128, heads * 128
@@ -1510,7 +1641,7 @@ def test_folded_cp_preserves_early_history(folded_precision, fresh, heads, qk_he
         cu_seqlens=torch.tensor([0, total], device="cuda", dtype=torch.int32),
         raw_cu_seqlens=(0, total),
         normalize_qk=True,
-        output_final_state=False,
+        is_inference=False, output_final_state=False,
     )
     assert result[4] is None
     assert_folded_close(pool[3], expected_state)
@@ -1537,7 +1668,7 @@ def test_folded_cp_keeps_small_segment_decays(folded_precision, heads, qk_heads,
     chunk_gated_delta_rule_fwd(
         q, k, v, g, beta, cu_seqlens=cu, raw_cu_seqlens=(0, tokens),
         initial_state=pool, initial_state_indices=indices, auto_cp=True,
-        output_final_state=False,
+        is_inference=False, output_final_state=False,
     )
     torch.testing.assert_close(pool[1], expected, rtol=5e-4, atol=2e-5)
     assert torch.all(pool[[0, 2]] == 1)
@@ -1559,7 +1690,7 @@ def test_folded_packed_weak_gate_decay(folded_precision, heads, qk_heads):
         qkv, raw_a, raw_b, alog, bias, cu,
         num_qk_heads=qk_heads, num_v_heads=heads,
         initial_state=pool, initial_state_indices=indices,
-        raw_cu_seqlens=(0, tokens), output_final_state=False,
+        raw_cu_seqlens=(0, tokens), is_inference=False, output_final_state=False,
     )
 
     # The FP32 addition in log(1 + exp(-18)) rounds to one, but the
@@ -1599,7 +1730,7 @@ def test_folded_packed_fp64_guard_uses_fp32_beta(folded_precision, monkeypatch):
             qkv, raw_a, raw_b, alog, bias, cu,
             num_qk_heads=qk_heads, num_v_heads=heads,
             initial_state=pool, initial_state_indices=slots,
-            raw_cu_seqlens=(0, tokens),
+            raw_cu_seqlens=(0, tokens), is_inference=False,
         )
 
     with patch.object(ops.flashqla_cute, "folded_coefficients",
@@ -1658,7 +1789,7 @@ def test_folded_long_weak_decay(folded_precision, length, auto_cp, heads, qk_hea
         raw_cu_seqlens=(0, length),
         normalize_qk=True,
         auto_cp=auto_cp,
-        output_final_state=False,
+        is_inference=False, output_final_state=False,
     )
     assert_folded_close(result[2], expected)
     assert_folded_close(pool[indices], state.transpose(-1, -2))
@@ -1722,7 +1853,8 @@ def test_large_repair_preserves_live_initial_state(folded_precision, monkeypatch
     def run(pool):
         return chunk_gated_delta_rule_fwd(
             q, k, v, g, beta, initial_state=pool, initial_state_indices=indices,
-            cu_seqlens=cu, raw_cu_seqlens=raw, normalize_qk=True)
+            cu_seqlens=cu, raw_cu_seqlens=raw, normalize_qk=True,
+            is_inference=False)
     expected_pool = state.clone()
     expected = run(expected_pool)
     monkeypatch.setattr(ops, "_MAX_REPAIR_SNAPSHOT_BYTES", 0)

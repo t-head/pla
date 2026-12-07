@@ -4,11 +4,12 @@ import ast
 import importlib.util
 import itertools
 import math
+import os
 from pathlib import Path
 import sys
 from types import ModuleType
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 
 class FakeTensor:
@@ -399,6 +400,160 @@ class TorchCPUMetricTests(MetricChecks, unittest.TestCase):
                 self.assertTrue(self.run_on_cpu(lengths, packed=packed))
                 if lengths:
                     self.assertFalse(self.run_on_cpu(lengths, packed=packed, corrupt="state"))
+
+
+class GdnInferenceContractTests(unittest.TestCase):
+    """Execute the real forward control flow with device/kernel doubles only."""
+
+    def setUp(self):
+        environment = patch.dict(os.environ, {}, clear=True)
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.device = Mock(type="cuda", index=0)
+        self.torch = Mock()
+        for dtype in ("float16", "bfloat16", "float32", "int32", "int64"):
+            setattr(self.torch, dtype, dtype)
+        self.torch.empty.side_effect = self.tensor
+        self.native = Mock()
+        self.native._precision_bypass_enabled.return_value = True
+        self.cu = self.tensor((2,), dtype="int32")
+        self.q = self.tensor((1, 64, 2, 128))
+        self.k = self.tensor(self.q.shape)
+        self.v = self.tensor((1, 64, 8, 128))
+        self.g = self.tensor((1, 64, 8), dtype="float32")
+        self.beta = self.tensor(self.g.shape, dtype="float32")
+        self.g_cum = self.tensor(self.g.shape, dtype="float32")
+        self.a = self.tensor((1, 64, 8, 32))
+        self.native.kkt_solve.return_value = self.a
+        self.native.fused_fwd.side_effect = self.fused_forward
+        self.native._precision_repair.side_effect = self.precision_repair
+        self.native._precision_snapshot.return_value = self.tensor((0,), dtype="float32")
+        self.namespace = dict(
+            torch=self.torch, math=math, os=os, CHUNK_SIZE=32, DK=128, DV=128,
+            _STATE_DTYPES=("float32", "bfloat16"), _input_validation_signature=None,
+            _MAX_REPAIR_SNAPSHOT_BYTES=128 << 20, _packed_coefficients_available=False,
+            SUPPORTED_HEAD_CONFIGS={(8, 2)}, flashqla_cute=self.native,
+            _sanity=Mock(offsets=Mock(return_value=(0, 64))),
+            _prepare_chunk_indices=Mock(),
+            _chunk_local_cumsum=Mock(return_value=self.g_cum),
+            _cuda_device_properties=Mock(return_value=(8, 0, 64)),
+            tc01_packed_coefficients_mode=Mock(return_value=0),
+            calc_cp_seqs=Mock(return_value=(False, None, None, None, None)),
+        )
+        path = Path(__file__).resolve().parents[1] / "pla/prefill/flashqla/ops.py"
+        tree = ast.parse(path.read_text())
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name in ("chunk_gated_delta_rule_fwd", "gdn_prefill_packed_qkv_fwd")]
+        self.assertEqual(len(functions), 2)
+        future = ast.parse("from __future__ import annotations").body
+        exec(compile(ast.Module(body=future + functions, type_ignores=[]), str(path), "exec"),
+             self.namespace)
+        self.forward = self.namespace["chunk_gated_delta_rule_fwd"]
+
+    def tensor(self, shape, *, dtype="bfloat16", device=None):
+        shape = (shape,) if isinstance(shape, int) else tuple(shape)
+        tensor = MagicMock()
+        tensor.shape, tensor.ndim = tuple(shape), len(shape)
+        tensor.dtype, tensor.device, tensor.is_cuda = dtype, self.device, True
+        strides = tuple(math.prod(shape[i + 1:]) for i in range(len(shape)))
+        tensor.size.side_effect = lambda axis: shape[axis]
+        tensor.stride.side_effect = lambda axis=None: strides if axis is None else strides[axis]
+        tensor.numel.return_value = math.prod(shape)
+        tensor.is_contiguous.return_value = True
+        tensor.to.return_value = tensor.contiguous.return_value = tensor
+        tensor.untyped_storage.return_value.data_ptr.return_value = id(tensor)
+        tensor.new_empty.side_effect = lambda size: self.tensor(size, dtype=dtype)
+        return tensor
+
+    def fused_forward(self, *args, **kwargs):
+        # Indexed state writeback is independent of output_final_state.
+        pool, return_state = args[14], args[16]
+        if pool is not None:
+            pool.copy_(self.a)
+        state_shape = (1, 8, 128, 128) if pool is None and return_state else (0,)
+        self.output = self.tensor(self.v.shape, dtype=self.v.dtype)
+        self.final = self.tensor(state_shape, dtype="float32")
+        return self.output, self.final
+
+    def precision_repair(self, *args, **kwargs):
+        if args[10] is not None:
+            args[10].copy_(self.a)
+
+    def assert_inference_result(self, result):
+        self.assertIsInstance(result, tuple)
+        self.assertEqual(len(result), 5)
+        self.assertEqual(result[2].shape, self.v.shape)
+        self.assertEqual(result[2].dtype, self.v.dtype)
+        for index in (0, 1, 3, 4):
+            empty = result[index]
+            self.assertEqual(empty.numel(), 0)
+            self.assertIs(empty.device, result[2].device)
+            self.assertEqual(empty.dtype, result[2].dtype)
+
+    def test_inference_defaults_and_explicit_flags_on_both_return_paths(self):
+        for direct in (False, True):
+            for mode in ("none", "dense", "indexed"):
+                for inference in (None, True, False):
+                    for return_state in (False, True):
+                        with self.subTest(direct=direct, mode=mode, inference=inference,
+                                          return_state=return_state):
+                            self.native.reset_mock()
+                            self.torch.empty.reset_mock()
+                            self.native._precision_bypass_enabled.return_value = not direct
+                            os.environ["PLA_FLASHQLA_DIRECT_PRECISION"] = str(int(direct))
+                            state = self.tensor((4, 8, 128, 128), dtype="float32")
+                            state.__getitem__.return_value = self.tensor((1, 8, 128, 128), dtype="float32")
+                            options = dict(cu_seqlens=self.cu, raw_cu_seqlens=(0, 64),
+                                           auto_cp=False, output_final_state=return_state)
+                            if inference is not None:
+                                options["is_inference"] = inference
+                            if mode != "none":
+                                options["initial_state"] = state
+                            if mode == "indexed":
+                                options["initial_state_indices"] = self.tensor((1,), dtype="int32")
+                            result = self.forward(self.q, self.k, self.v, self.g, self.beta, **options)
+                            effective_return = inference is False and return_state
+                            if inference is False:
+                                self.assertIs(result[0], self.g_cum)
+                                self.assertIs(result[1], self.a)
+                                self.assertIsNone(result[3])
+                                if effective_return:
+                                    self.assertEqual(result[4].shape, (1, 8, 128, 128))
+                                else:
+                                    self.assertIsNone(result[4])
+                            else:
+                                self.assert_inference_result(result)
+                            if mode == "indexed":
+                                state.copy_.assert_called_once()
+                            self.assertEqual(state.__getitem__.call_count,
+                                             int(mode == "indexed" and effective_return))
+                            if direct:
+                                self.native.fused_fwd.assert_not_called()
+                                final = self.native._precision_repair.call_args.args[10]
+                                if mode == "indexed":
+                                    self.assertIs(final, state)
+                                elif not effective_return:
+                                    self.assertIsNone(final)
+                                allocated_shapes = [call.args[0] for call in self.torch.empty.call_args_list]
+                                self.assertEqual((1, 8, 128, 128) in allocated_shapes,
+                                                 mode != "indexed" and effective_return)
+                            else:
+                                self.assertEqual(self.native.fused_fwd.call_args.args[16], effective_return)
+                                self.assertIs(result[2], self.output)
+
+    def test_packed_wrapper_forwards_inference_mode(self):
+        packed = self.tensor((64, (2 * 2 + 8) * 128))
+        packed.storage_offset.return_value = 17
+        self.namespace["chunk_gated_delta_rule_fwd"] = target = Mock()
+        wrapper = self.namespace["gdn_prefill_packed_qkv_fwd"]
+        for inference in (None, True, False):
+            with self.subTest(inference=inference):
+                target.reset_mock()
+                options = {} if inference is None else {"is_inference": inference}
+                result = wrapper(packed, self.g, self.beta, self.a, self.a, self.cu,
+                                 num_qk_heads=2, num_v_heads=8, **options)
+                self.assertIs(result, target.return_value)
+                self.assertEqual(target.call_args.kwargs["is_inference"], inference is not False)
 
 
 if __name__ == "__main__":
