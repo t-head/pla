@@ -921,24 +921,44 @@ def test_inverse_conditioning_guard_selection(monkeypatch, pattern, expect_repai
             assert probe == 0.0, f"expected fast-path selection for {pattern}, got probe={probe}"
 
 
-@pytest.mark.parametrize("indexed", [False, True])
-def test_orthogonal_prefix_preserves_fp32_state_projection(monkeypatch, indexed):
-    """The direct inverse guard must preserve cancellation repair for this input."""
+@pytest.mark.parametrize(
+    "indexed,variant,state_dtype",
+    [(False, "halves", torch.float32), (True, "halves", torch.float32),
+     (True, "permuted", torch.float32), (True, "permuted", torch.bfloat16)],
+)
+def test_orthogonal_prefix_preserves_fp32_state_projection(monkeypatch, indexed, variant, state_dtype):
+    """Keep a small orthogonal projection when the caller's state contains it."""
     monkeypatch.setenv("PLA_FLASHKDA_VALUE_GUARD", "0")
     tokens, heads, dim = 128, 3, 128
-    query = torch.ones(tokens, heads, dim, dtype=torch.bfloat16)
-    query[..., 64:] = -1
-    half = torch.ones(16, dim // 2, dtype=torch.bfloat16)
+    pair_count = dim // 2
+    half = torch.ones(16, pair_count, dtype=torch.bfloat16)
     delta = (torch.arange(16, dtype=torch.float32) - 7.5) / 32
+    if variant == "halves":
+        pos = torch.arange(pair_count)
+        neg = pos + pair_count
+        amplitude = torch.ones(pair_count)
+    else:
+        permutation = (torch.arange(dim) * 73 + 19) % dim
+        pos, neg = permutation[::2], permutation[1::2]
+        amplitude = 2.0 ** (torch.arange(pair_count) % 3 - 1)
+        half[:] = .875 + (torch.arange(pair_count) % 5) / 16
     half[:, 0], half[:, 1] = 1 + delta, 1 - delta
-    key = torch.cat((half, half), dim=-1)[:, None, :].repeat(tokens // 16, heads, 1)
+    query = torch.empty(tokens, heads, dim, dtype=torch.bfloat16)
+    query[..., pos], query[..., neg] = amplitude.to(query), -amplitude.to(query)
+    key_tile = torch.empty(16, dim, dtype=torch.bfloat16)
+    key_tile[:, pos], key_tile[:, neg] = half, half
+    key = key_tile[:, None, :].repeat(tokens // 16, heads, 1)
     value = torch.zeros_like(query)
     state = torch.ones(1, heads, dim, dim, dtype=torch.float32)
-    state[..., :64] = 1.003
+    state[..., pos] = 1.003
+    state = state.to(state_dtype)
     q_norm, k_norm = _normalize_qk(query[:1], key[:1])
     decay = torch.exp(-5. * torch.sigmoid(torch.tensor(-5., dtype=torch.float64)))
     expected, _ = _reference(q_norm, k_norm, value[:1].double(), state, (0, 1), decay)
-    assert expected.min() > .001
+    if state_dtype == torch.float32:
+        assert expected.min() > .001
+    else:
+        assert expected.abs().max() < 1e-10
 
     q, k, v = [x.cuda() for x in (query, key, value)]
     g, beta = torch.full_like(q, -5.), torch.zeros_like(q[..., 0]).contiguous()
@@ -948,7 +968,7 @@ def test_orthogonal_prefix_preserves_fp32_state_projection(monkeypatch, indexed)
     cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
     initial = state.cuda()
     if indexed:
-        pool = torch.empty((3, heads, dim, dim), dtype=torch.float32, device="cuda")
+        pool = torch.empty((3, heads, dim, dim), dtype=state_dtype, device="cuda")
         slots = torch.tensor([1], device="cuda", dtype=torch.int32)
         pool.fill_(-7.)
         pool[1:2].copy_(initial)
@@ -961,7 +981,7 @@ def test_orthogonal_prefix_preserves_fp32_state_projection(monkeypatch, indexed)
                      raw_cu_seqlens=(0, tokens), **kwargs)
 
     def check():
-        torch.testing.assert_close(out[:1].cpu().double(), expected, rtol=.025, atol=0)
+        torch.testing.assert_close(out[:1].cpu().double(), expected, rtol=.025, atol=2e-6)
         if indexed:
             assert torch.all(pool[0] == -7.) and torch.all(pool[2] == -7.)
         else:
