@@ -143,7 +143,10 @@ class PPUBuildExtensionTests(unittest.TestCase):
             "c++ -O1 -std=c++17 -fPIC -DTORCH_EXTENSION_NAME", cxx_command
         )
         self.assertNotIn("-include", cxx_command)
-        self.assertNotIn("nvcc", ninja)
+        # The ninja file must reference exactly one device toolchain: hgcc
+        # for native builds, nvcc for CUDA-compatible ones.
+        toolchains = {name for name in ("hgcc", "nvcc") if name in ninja}
+        self.assertEqual(len(toolchains), 1)
         self.assertNotIn("CUDA_HOME", ninja)
 
     def test_opt_in_compatibility_headers_are_host_only(self):
