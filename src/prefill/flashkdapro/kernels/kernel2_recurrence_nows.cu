@@ -1531,7 +1531,7 @@ void launch_flashkda_recurrence_nows(
     bool init_state_is_fp32, bool final_state_is_fp32,
     int T_total, int H, int N, int total_tiles, const int32_t* cu_seqlens,
     bool is_varlen, bool has_state_in, bool has_state_out,
-    flashkda::KrWorkspaceLayout kr_layout, hggcStream_t stream, int preferred_dv) {
+    flashkda::KrWorkspaceLayout kr_layout, hggcStream_t stream, int preferred_dv, int preferred_dk) {
     using BF16 = cutlass::bfloat16_t;
     namespace fkn = flashkda_cute_nows;
     const bool is_tc01 = flashkda::host_runtime::current_device_is_tc01();
@@ -1824,6 +1824,7 @@ void launch_flashkda_recurrence_nows(
             requested_dk_split = (long_affine_dk4 || medium_h12_dk4)
                 ? 4 : ((long_dk2 || medium_dk2) ? 2 : 1);
         }
+        if (preferred_dk && !(edk && edk[0])) requested_dk_split = preferred_dk;
         if (requested_dk_split != 2 && requested_dk_split != 4
             && requested_dk_split != 8)
             requested_dk_split = 1;

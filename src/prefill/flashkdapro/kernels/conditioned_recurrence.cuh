@@ -32,6 +32,7 @@
 
 #pragma once
 
+#include "prefill/flashkdapro/common/runtime_arch.h"
 #include "conditioned_repair.cuh"
 
 namespace flashkda {
@@ -393,7 +394,8 @@ __global__ __launch_bounds__(128) void check_repair_boundaries(
 // A task owns four DV columns, with one warp per column and four DK values
 // per lane. The persistent grid bounds normal unflagged launch overhead even
 // for large batches; flagged tasks never read state already written by fast K2.
-template <bool FloatState, bool MonitorValues = false, bool UseCache = false, bool LocalShort = false, bool Track = false>
+template <bool FloatState, bool MonitorValues = false, bool UseCache = false,
+          bool LocalShort = false, bool Track = false, int Stripes = 0>
 __global__ __launch_bounds__(128) void repair_kernel(
     ConditionedArguments a, const int32_t* flags, const float* snapshot,
     int32_t* output_flags, const int32_t* owner = nullptr,
@@ -402,17 +404,27 @@ __global__ __launch_bounds__(128) void repair_kernel(
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     __shared__ float metric_sums[8];
     __shared__ int value_selected;
-    const int tasks = a.sequences * a.heads * 32;
-    for (int task = blockIdx.x; task < tasks; task += gridDim.x) {
-        if constexpr (!MonitorValues)
+    static_assert(Stripes == 0 || (Stripes == 4 &&
+        !FloatState && !MonitorValues && !UseCache && !LocalShort && !Track));
+    const int tasks = Stripes ? 32 : a.sequences * a.heads * 32;
+    const int step = Stripes ? Stripes : int(gridDim.x);
+    if constexpr (Stripes != 0) {
+        // The launch supplies one (request, head) per blockIdx.y. A
+        // zero flag makes every value group in this block ineligible.
+        if (flags[blockIdx.y] == 0) return;
+    }
+    for (int task = blockIdx.x; task < tasks; task += step) {
+        if constexpr (!MonitorValues && Stripes == 0)
             if (a.nonempty && flags && flags[task / 32] == 0) continue;
-        const int dv_group = task % 32, sh = task / 32;
+        const int dv_group = Stripes ? task : task % 32;
+        const int sh = Stripes ? int(blockIdx.y) : task / 32;
         const int head = sh % a.heads, seq = sh / a.heads;
         const int dv = dv_group * 4 + warp;
         const int bos = a.cu ? a.cu[seq] : 0;
         const int eos = a.cu ? a.cu[seq + 1] : a.tokens;
         const int checkpoint = Track ? track_token(track, seq, eos - bos) : -1;
-        if (a.defer_repair && flags && dense_mma_repair(int64_t(eos) - bos, flags[sh])) continue;
+        if constexpr (Stripes == 0)
+            if (a.defer_repair && flags && dense_mma_repair(int64_t(eos) - bos, flags[sh])) continue;
         if (bos == eos) {
             copy_empty_values(a, seq, head, dv_group * 4, 4, threadIdx.x, 128, snapshot);
             if (a.value_flags && threadIdx.x == 0)
@@ -420,7 +432,7 @@ __global__ __launch_bounds__(128) void repair_kernel(
             if (output_flags && dv_group == 0 && threadIdx.x == 0) output_flags[sh] = 0;
             continue;
         }
-        const bool matrix_selected = !flags || flags[sh] != 0;
+        const bool matrix_selected = Stripes != 0 || !flags || flags[sh] != 0;
         bool selected = matrix_selected;
         if constexpr (MonitorValues) if (!selected && a.value_scales) {
             float state_square = 0.f;
@@ -567,6 +579,16 @@ void launch_conditioned_workspace_snapshot(ConditionedArguments a, void* ws,
 }
 void launch_conditioned_repair(ConditionedArguments a, const int32_t* flags,
                                const float* snapshot, hggcStream_t stream, bool cache_short_tokens) {
+    if (a.heads == 4 && a.sequences >= 10 && a.sequences <= 16
+        && a.tokens >= 1024 && a.tokens <= 2048 && a.cu && a.nonempty
+        && a.state_fp32 && a.indices && flags && snapshot
+        && !a.value_guard && !a.defer_repair && !cache_short_tokens
+        && host_runtime::current_architecture() == host_runtime::PpuArchitecture::kTc02) {
+        constexpr int Stripes = 4;
+        conditioned::repair_kernel<false, false, false, false, false, Stripes>
+            <<<dim3(Stripes, a.sequences * a.heads), 128, 0, stream>>>(a, flags, snapshot, nullptr);
+        return;
+    }
     const int tasks = a.sequences * a.heads * 32;
     if (tasks) {
         if (a.value_guard)

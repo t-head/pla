@@ -649,27 +649,30 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
 #endif
 }
 
-// Rare FP64 geometry checks retain their independent register allocation.
-// Classification can also publish the same per-request repair flags, avoiding
-// a second scan of the private workspace when the original state is read-only.
-template <bool Snapshot = false>
-__global__ __launch_bounds__(256) void classify_prepared_keys(
-    BF16 *ws, BF16 const *keys, int tokens, int heads, int sequences, int tiles,
-    const int32_t *cu, int32_t *aggregate_flags, const int32_t* tile_flags,
-    ConditionedArguments repair = {}, float* snapshot = nullptr) {
-#if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 150
-    const int64_t record = int64_t(blockIdx.x) * 8 + threadIdx.x / 32;
-    if (record >= int64_t(heads) * tiles) return;
-    const int lane = threadIdx.x % 32;
-    auto *flag = reinterpret_cast<int32_t *>(ws + record * flashkda::WS_SLOT_UNITS
-                                            + flashkda::WS_OFF_CONDITION_U);
+CUTE_DEVICE bool classify_prepared_record(
+    BF16* ws, const BF16* keys, const int32_t* tile_flags, int64_t record, int lane) {
+    auto* flag = reinterpret_cast<int32_t*>(ws + record * flashkda::WS_SLOT_UNITS
+                                             + flashkda::WS_OFF_CONDITION_U);
     const int pending = tile_flags ? tile_flags[record] : *flag;
     bool selected = (pending & 1) != 0;
     if (!selected && (pending & 2))
         selected = flashkda::conditioned::exact_structural_pair(keys + record * 256, 2, lane);
     if (lane == 0) *flag = int(selected);
-    if constexpr (!Snapshot) if (lane != 0) return;
-    if (!selected || !aggregate_flags) return;
+    return selected;
+}
+
+// Rare FP64 geometry checks retain their independent register allocation.
+// Classification can also publish the same per-request repair flags, avoiding
+// a second scan of the private workspace when the original state is read-only.
+__global__ __launch_bounds__(256) void classify_prepared_keys(
+    BF16 *ws, BF16 const *keys, int tokens, int heads, int sequences, int tiles,
+    const int32_t *cu, int32_t *aggregate_flags, const int32_t* tile_flags) {
+#if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 150
+    const int64_t record = int64_t(blockIdx.x) * 8 + threadIdx.x / 32;
+    if (record >= int64_t(heads) * tiles) return;
+    const int lane = threadIdx.x % 32;
+    const bool selected = classify_prepared_record(ws, keys, tile_flags, record, lane);
+    if (lane != 0 || !selected || !aggregate_flags) return;
 
     // Only selected records need a request lookup. Ordinary records do no
     // atomic work; the preceding prepare launch has already cleared all flags.
@@ -695,18 +698,57 @@ __global__ __launch_bounds__(256) void classify_prepared_keys(
     } else {
         seq = tile / (((tokens / sequences) + 15) / 16);
     }
-    if (seq < sequences) {
-        int previous = lane == 0 ? atomicAdd(aggregate_flags + seq * heads + head, 1) : 0;
-        if constexpr (Snapshot) {
-            previous = __shfl_sync(0xffffffff, previous, 0);
-            if (previous == 0) {
-                // One selected warp owns this request/head snapshot. All
-                // copies finish before recurrence can publish in-place state.
-                #pragma unroll
-                for (int part = 0; part < 4; ++part)
-                    conditioned::preserve_initial_state(repair, seq, head, snapshot, lane + 32 * part);
+    if (seq < sequences) atomicAdd(aggregate_flags + seq * heads + head, 1);
+#endif
+}
+
+// A block classifies one head so all threads can preserve the initial rows
+// of the request elected by a first repair flag.
+__global__ __launch_bounds__(256) void classify_and_preserve_small_batch(
+    ConditionedArguments repair, BF16* ws, const BF16* keys, int tiles,
+    int32_t* flags, const int32_t* tile_flags, float* snapshot) {
+#if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 150
+    __shared__ int elected[8];
+    const int thread = threadIdx.x, warp = thread / 32, lane = thread % 32;
+    const int tile = int(blockIdx.x) * 8 + warp, head = blockIdx.y;
+    int save = -1;
+    if (tile < tiles) {
+        const int64_t record = int64_t(head) * tiles + tile;
+        const bool selected = classify_prepared_record(ws, keys, tile_flags, record, lane);
+        if (lane == 0 && selected) {
+            int base = 0;
+            for (int seq = 0; seq < repair.sequences; ++seq) {
+                const int length = repair.cu ? repair.cu[seq + 1] - repair.cu[seq]
+                                              : repair.tokens / repair.sequences;
+                base += (length + 15) / 16;
+                if (tile < base) {
+                    if (atomicAdd(flags + seq * repair.heads + head, 1) == 0)
+                        save = seq;
+                    break;
+                }
             }
         }
+    }
+    if (lane == 0) elected[warp] = save;
+    if (!__syncthreads_or(save >= 0)) return;
+    CUTE_UNROLL
+    for (int other = 0; other < 8; ++other) {
+        const int seq = elected[other];
+        if (seq >= 0)
+            conditioned::preserve_initial_state<256>(repair, seq, head, snapshot, thread);
+    }
+#endif
+}
+
+template <int Stripes>
+__global__ __launch_bounds__(128) void preserve_selected_initial(
+    ConditionedArguments repair, const int32_t* flags, float* snapshot) {
+#if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 150
+    const int seq = blockIdx.x, head = blockIdx.y;
+    if (flags[seq * repair.heads + head] != 0) {
+        const int copy_thread = int(blockIdx.z) * 128 + int(threadIdx.x);
+        conditioned::preserve_initial_state<Stripes * 128>(
+            repair, seq, head, snapshot, copy_thread);
     }
 #endif
 }
@@ -726,6 +768,9 @@ const int32_t *launch_flashkda_bf16_prepare(const void *q, const void *k, const 
     int *prefix = cu && (sequences >= 64 || (serial_repair && sequences > 1))
         ? reinterpret_cast<int *>(static_cast<BF16 *>(ws) + int64_t(heads) * tiles * WS_SLOT_UNITS) : nullptr;
     if (prefix) build_prefix<<<1, 32, 0, stream>>>(cu, prefix, sequences, tokens, serial_repair != nullptr);
+    const bool head_first_short = sequences == 1 && heads == 16 && tokens >= 32 && tokens <= 64;
+    const bool head_first_small_batch = heads == 4 && sequences >= 10 && sequences <= 16
+        && tokens >= 1024 && tokens <= 2048;
     auto run = [&](auto swizzle, auto resolve, auto cooperative) {
         auto launch = [&](auto threads, auto producer_precision) {
             constexpr int Threads = decltype(threads)::value;
@@ -744,6 +789,17 @@ const int32_t *launch_flashkda_bf16_prepare(const void *q, const void *k, const 
                     static_cast<BF16 *>(ws), static_cast<BF16 *>(keys), aggregate_flags, tile_flags,
                     serial_repair ? *serial_repair : ConditionedArguments{});
             };
+            if constexpr (!decltype(producer_precision)::value) {
+                constexpr bool Short = decltype(resolve)::value && decltype(cooperative)::value
+                    && Threads == 256;
+                constexpr bool SmallBatch = !decltype(resolve)::value && Threads == 128;
+                if constexpr (Short || SmallBatch) {
+                    if ((Short && head_first_short) || (SmallBatch && head_first_small_batch)) {
+                        dispatch(std::true_type{});
+                        return;
+                    }
+                }
+            }
             if constexpr (decltype(resolve)::value && decltype(producer_precision)::value) {
                 // Group producer-owned precision work with its ordinary heads.
                 // Fall back to the existing grid when its transposition would
@@ -776,7 +832,7 @@ const int32_t *launch_flashkda_bf16_prepare(const void *q, const void *k, const 
     if (!defer_classification) {
         const int64_t records = int64_t(heads) * tiles;
         if (records)
-            classify_prepared_keys<><<<(records + 7) / 8, 256, 0, stream>>>(
+            classify_prepared_keys<<<(records + 7) / 8, 256, 0, stream>>>(
                 static_cast<BF16 *>(ws), static_cast<const BF16 *>(keys),
                 tokens, heads, sequences, tiles, cu, aggregate_flags, tile_flags);
     }
@@ -788,9 +844,31 @@ void launch_conditioned_classify_prepared(ConditionedArguments a, void* workspac
     const void* keys, int tiles, int32_t* flags, const int32_t* tile_flags,
     float* snapshot, hggcStream_t stream) {
     const int64_t records = int64_t(a.heads) * tiles;
-    if (records)
-        flashkda_bf16_prepare::classify_prepared_keys<true><<<(records + 7) / 8, 256, 0, stream>>>(
+    if (records) {
+        if (a.heads == 4 && a.sequences >= 10 && a.sequences <= 16
+                && a.tokens >= 1024 && a.tokens <= 2048) {
+            flashkda_bf16_prepare::classify_and_preserve_small_batch
+                <<<dim3((tiles + 7) / 8, a.heads), 256, 0, stream>>>(
+                    a, static_cast<cutlass::bfloat16_t*>(workspace),
+                    static_cast<const cutlass::bfloat16_t*>(keys), tiles, flags, tile_flags, snapshot);
+            return;
+        }
+        flashkda_bf16_prepare::classify_prepared_keys<<<(records + 7) / 8, 256, 0, stream>>>(
             static_cast<cutlass::bfloat16_t*>(workspace), static_cast<const cutlass::bfloat16_t*>(keys),
-            a.tokens, a.heads, a.sequences, tiles, a.cu, flags, tile_flags, a, snapshot);
+            a.tokens, a.heads, a.sequences, tiles, a.cu, flags, tile_flags);
+        // Use a CTA for each selected request/head before the in-place write.
+        // Classification warps can finish without copying the state.
+        // A small request/head grid leaves CUs idle during a selected copy.
+        const bool small_long_grid = a.heads <= 16
+            && int64_t(a.sequences) * a.heads <= 64 && a.tokens >= 4096;
+        if (a.heads <= 8 || small_long_grid) {
+            constexpr int Stripes = 8;
+            flashkda_bf16_prepare::preserve_selected_initial<Stripes>
+                <<<dim3(a.sequences, a.heads, Stripes), 128, 0, stream>>>(a, flags, snapshot);
+        } else {
+            flashkda_bf16_prepare::preserve_selected_initial<1>
+                <<<dim3(a.sequences, a.heads), 128, 0, stream>>>(a, flags, snapshot);
+        }
+    }
 }
 }  // namespace flashkda
