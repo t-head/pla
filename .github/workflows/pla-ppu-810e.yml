@@ -105,6 +105,9 @@ jobs:
           node_selector: board-type=OAM-810E
           namespace: ppu-sched
           timeout_minutes: 840
+          # NAS roots are read-only by cluster-run policy; the report root is
+          # outside the run working directory -> explicit rw declaration.
+          host_volumes: /wl_nas/devops/${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}:/mnt/wl_nas/devops/${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}:rw
           cleanup_policy: always
           dmesg_policy: on_failure
           extra_env: PLA_REPORT_ROOT=${{ env.WORKER_REPORT_ROOT }},PLA_TEST_REVISION=${{ github.sha }},PLA_CI_BOARD=OAM-810E
