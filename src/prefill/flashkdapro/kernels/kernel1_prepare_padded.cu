@@ -122,7 +122,8 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
                                                       float gate_scale, int tokens, int heads, int n, int tiles,
                                                       int beta_stride, int64_t qs, int64_t ks, int32_t const *cu,
                                                       int const *prefix, BF16 *ws, BF16 *keys, int32_t *aggregate_flags,
-                                                      int32_t *tile_flags, ConditionedArguments repair) {
+                                                      int32_t *tile_flags, ConditionedArguments repair,
+                                                      bool fp32_initial) {
 #if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 150
     using namespace cute;
     // Cooperative copies can scatter directly into the project's padded
@@ -556,6 +557,28 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
         // operands are narrowed for MMA. Retain the structural repair flags.
         if (valid == 16 && !(condition & 1))
             condition |= int(conditioned::weak_passive_channel(sm.factor.kr, 136, sm.gt, lane));
+        // A query nearly orthogonal to its first key exposes the initial-state
+        // projection directly to BF16 operand rounding. Preserve repair for
+        // densely correlated tiles that also failed the legacy L^2 test. One
+        // large element of L^2 suffices, so there is no second matrix product.
+        if (fp32_initial && !(condition & 1) && row0 == bos && valid == 16
+                && sm.gram.lower[16] > 0.9375f && scale != 0.f
+                && fabsf(sm.beta[16]) <= fabsf(scale) * 0x1p-20f) {
+            float entry = lane > 0 && lane < 15
+                ? sm.gram.lower[15 * 20 + lane] * sm.gram.lower[lane * 20] : 0.f;
+            CUTE_UNROLL
+            for (int step = 16; step; step >>= 1)
+                entry += __shfl_xor_sync(0xffffffff, entry, step);
+            // Leave margin for the FP16 accumulation used by the old test.
+            if (fabsf(entry) >= 1.125f) {
+                const BF16* first_query = q + int64_t(row0) * qs + head * 128;
+                bool nonzero = false;
+                CUTE_UNROLL
+                for (int col = lane; col < 128; col += 32)
+                    nonzero |= float(first_query[col]) != 0.f;
+                condition |= int(__any_sync(0xffffffff, nonzero));
+            }
+        }
     }
     // This kernel solves (I + L)^-1 directly by FP32 triangular substitution
     // rather than an FP16 Neumann series, so ||L^2||_inf >= 1 does not imply
@@ -760,7 +783,8 @@ const int32_t *launch_flashkda_bf16_prepare(const void *q, const void *k, const 
                                             int64_t qs, int64_t ks, const int32_t *cu, void *ws, void *keys,
                                             hggcStream_t stream, bool preswizzle, int32_t *aggregate_flags,
                                             bool defer_classification, int32_t *tile_flags,
-                                            const flashkda::ConditionedArguments *serial_repair) {
+                                            const flashkda::ConditionedArguments *serial_repair,
+                                            bool fp32_initial) {
     using namespace flashkda_bf16_prepare;
     if (!tiles) return nullptr;
     // Precision consumers need live compact request IDs for every varlen
@@ -787,7 +811,7 @@ const int32_t *launch_flashkda_bf16_prepare(const void *q, const void *k, const 
                     static_cast<BF16 const *>(beta), a_log, bias, scale, gate_scale,
                     tokens, heads, sequences, tiles, beta_stride, qs, ks, cu, prefix,
                     static_cast<BF16 *>(ws), static_cast<BF16 *>(keys), aggregate_flags, tile_flags,
-                    serial_repair ? *serial_repair : ConditionedArguments{});
+                    serial_repair ? *serial_repair : ConditionedArguments{}, fp32_initial);
             };
             if constexpr (!decltype(producer_precision)::value) {
                 constexpr bool Short = decltype(resolve)::value && decltype(cooperative)::value

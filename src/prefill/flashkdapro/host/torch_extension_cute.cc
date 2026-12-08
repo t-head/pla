@@ -1863,7 +1863,7 @@ void flashkda_fwd_impl(
             q.data_ptr(), k.data_ptr(), g.data_ptr(), beta.data_ptr(), A_log.data_ptr<float>(),
             dt_bias.data_ptr<float>(), float(scale), gate_scale, T_total, H, N, total_tiles, int(beta.stride(0)),
             flashkda::layout::token_stride(q), flashkda::layout::token_stride(k), cu, ws.data_ptr(), nullptr, stream,
-            false, nullptr, true, nullptr, conditioned);
+            false, nullptr, true, nullptr, conditioned, has_state_in && state_is_fp32);
         repair_flags = torch::empty({int64_t(N) * H}, q.options().dtype(torch::kInt32));
         // Export chunk zero and scan flags once per request/head. FP32 repairs
         // prepare only the flagged tiles, preserving the ordinary MMA workspace.
@@ -2076,7 +2076,7 @@ void flashkda_fwd_impl(
             kr_layout == flashkda::KrWorkspaceLayout::kNormalRaw,
             aggregate_prepared_flags || snapshot_in_classify ? conditioned_flags.data_ptr<int32_t>() : nullptr,
             repair_in_serial || snapshot_in_classify, prepared_conditions.data_ptr<int32_t>(),
-            repair_in_serial ? &repair_args : nullptr);
+            repair_in_serial ? &repair_args : nullptr, conditioned && has_state_in && state_is_fp32);
         if (snapshot_in_classify)
             flashkda::launch_conditioned_classify_prepared(repair_args, ws.data_ptr(), prepared_keys.data_ptr(),
                 total_tiles, conditioned_flags.data_ptr<int32_t>(), prepared_conditions.data_ptr<int32_t>(),

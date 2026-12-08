@@ -74,7 +74,9 @@ const int32_t* launch_flashkda_bf16_prepare(
     const float *a_log, const float *bias, float scale, float gate_scale,
     int tokens, int heads, int sequences, int tiles, int beta_stride,
     int64_t q_stride, int64_t k_stride, const int32_t *cu, void *ws, void *keys,
-    hggcStream_t stream, bool preswizzle = false, int32_t *aggregate_flags = nullptr, bool defer_classification = false, int32_t* tile_flags = nullptr, const flashkda::ConditionedArguments* serial_repair = nullptr);
+    hggcStream_t stream, bool preswizzle = false, int32_t *aggregate_flags = nullptr,
+    bool defer_classification = false, int32_t* tile_flags = nullptr,
+    const flashkda::ConditionedArguments* serial_repair = nullptr, bool fp32_initial = false);
 
 void launch_flashkda_zero_padded_output_tail(
     void* out, int T_total, int H, int N,

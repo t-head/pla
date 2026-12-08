@@ -921,6 +921,66 @@ def test_inverse_conditioning_guard_selection(monkeypatch, pattern, expect_repai
             assert probe == 0.0, f"expected fast-path selection for {pattern}, got probe={probe}"
 
 
+@pytest.mark.parametrize("indexed", [False, True])
+def test_orthogonal_prefix_preserves_fp32_state_projection(monkeypatch, indexed):
+    """The direct inverse guard must preserve cancellation repair for this input."""
+    monkeypatch.setenv("PLA_FLASHKDA_VALUE_GUARD", "0")
+    tokens, heads, dim = 128, 3, 128
+    query = torch.ones(tokens, heads, dim, dtype=torch.bfloat16)
+    query[..., 64:] = -1
+    half = torch.ones(16, dim // 2, dtype=torch.bfloat16)
+    delta = (torch.arange(16, dtype=torch.float32) - 7.5) / 32
+    half[:, 0], half[:, 1] = 1 + delta, 1 - delta
+    key = torch.cat((half, half), dim=-1)[:, None, :].repeat(tokens // 16, heads, 1)
+    value = torch.zeros_like(query)
+    state = torch.ones(1, heads, dim, dim, dtype=torch.float32)
+    state[..., :64] = 1.003
+    q_norm, k_norm = _normalize_qk(query[:1], key[:1])
+    decay = torch.exp(-5. * torch.sigmoid(torch.tensor(-5., dtype=torch.float64)))
+    expected, _ = _reference(q_norm, k_norm, value[:1].double(), state, (0, 1), decay)
+    assert expected.min() > .001
+
+    q, k, v = [x.cuda() for x in (query, key, value)]
+    g, beta = torch.full_like(q, -5.), torch.zeros_like(q[..., 0]).contiguous()
+    alog = torch.zeros(heads, device="cuda")
+    bias = torch.zeros(heads, dim, device="cuda")
+    out = torch.empty_like(v)
+    cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
+    initial = state.cuda()
+    if indexed:
+        pool = torch.empty((3, heads, dim, dim), dtype=torch.float32, device="cuda")
+        slots = torch.tensor([1], device="cuda", dtype=torch.int32)
+        pool.fill_(-7.)
+        pool[1:2].copy_(initial)
+        kwargs = dict(state_pool=pool, state_indices=slots)
+    else:
+        kwargs = dict(initial_state=initial, final_state=torch.empty_like(initial))
+
+    def call():
+        flashkda_fwd(q, k, v, g, beta, alog, bias, out, cu_seqlens=cu,
+                     raw_cu_seqlens=(0, tokens), **kwargs)
+
+    def check():
+        torch.testing.assert_close(out[:1].cpu().double(), expected, rtol=.025, atol=0)
+        if indexed:
+            assert torch.all(pool[0] == -7.) and torch.all(pool[2] == -7.)
+        else:
+            torch.testing.assert_close(initial.cpu(), state, rtol=0, atol=0)
+
+    call()
+    check()
+    if indexed:
+        pool[1:2].copy_(initial)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        call()
+    if indexed:
+        pool[1:2].copy_(initial)
+    out.fill_(float("nan"))
+    graph.replay()
+    check()
+
+
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 def test_short_repair_cache_graph_lengths(state_dtype):
     _check_graph_lengths(17, (3, 4, 1, 5), state_dtype)
