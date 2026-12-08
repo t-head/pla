@@ -905,20 +905,20 @@ def test_inverse_conditioning_guard_selection(monkeypatch, pattern, expect_repai
 
     call()
     torch.cuda.synchronize()
-    eager_probe = output[0, :, 0].abs().min().item()
+    eager_probe = output[0, :, 0].abs().cpu()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         call()
     output.fill_(-99.0)
     graph.replay()
     torch.cuda.synchronize()
-    graph_probe = output[0, :, 0].abs().min().item()
+    graph_probe = output[0, :, 0].abs().cpu()
 
     for probe in (eager_probe, graph_probe):
         if expect_repair:
-            assert probe > 1e-3, f"expected repair selection for {pattern}, got probe={probe}"
+            assert torch.all(probe > 1e-3), f"expected repair selection for {pattern}, got probe={probe}"
         else:
-            assert probe == 0.0, f"expected fast-path selection for {pattern}, got probe={probe}"
+            assert torch.all(probe == 0.0), f"expected fast-path selection for {pattern}, got probe={probe}"
 
 
 @pytest.mark.parametrize(
