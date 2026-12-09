@@ -1,6 +1,8 @@
 # Copyright (c) 2022-2026 T-Head (Shanghai) Semiconductor Co., Ltd.
 # SPDX-License-Identifier: BSD-3-Clause
 """Independent FP64 reference for TC02 prefill, checkpoints and repair."""
+import os
+
 import pytest
 import torch
 
@@ -853,15 +855,20 @@ def test_inverse_conditioning_guard_patterns(monkeypatch, state_dtype, pattern):
     kwargs = dict(initial_state=state, final_state=final,
                   cu_seqlens=torch.tensor([0, tokens], device="cuda", dtype=torch.int32),
                   raw_cu_seqlens=(0, tokens))
+
+    def check_result():
+        _assert_relative(output.cpu().double(), expected, (0, 2))
+        _assert_relative(final[0].cpu().double(), expected_state, (1, 2))
+
     flashkda_fwd(query, key, value, gate, beta, alog, bias, output, **kwargs)
+    check_result()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         flashkda_fwd(query, key, value, gate, beta, alog, bias, output, **kwargs)
+    output.fill_(float("nan"))
+    final.fill_(float("nan"))
     graph.replay()
-    torch.cuda.synchronize()
-    for actual, reference, dims in [(output.cpu().double(), expected, (0, 2)),
-                                     (final[0].cpu().double(), expected_state, (1, 2))]:
-        _assert_relative(actual, reference, dims)
+    check_result()
 
 
 @pytest.mark.parametrize(
@@ -1106,6 +1113,103 @@ def test_dense_weak_gate(state_dtype, raw_gate, raw_beta, lengths, indexed):
 def test_indexed_h6_two_request_recurrence():
     """Check the value and key split on an uneven TC02 Kimi TP16 batch."""
     _check_dense_weak_gate(torch.float32, -12., 0., (121, 799), True, heads=6, packed=True)
+
+
+@pytest.mark.parametrize("heads,lengths", [
+    pytest.param(8, (3976, 26215, 2577), id="h8-long-ragged"),
+    pytest.param(4, (48, 160, 174, 200, 196, 125, 173, 146, 147, 160, 153),
+                 id="h4-small-batch"),
+])
+@pytest.mark.parametrize("forced_repair", [False, True], ids=["ordinary", "forced-repair"])
+def test_indexed_tc02_prefill_overrides(monkeypatch, heads, lengths, forced_repair):
+    """Cover indexed state updates on the tuned recurrence and repair paths."""
+    if torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count != 39:
+        pytest.skip("requires the measured 39-CU TC02 schedules")
+    for name in tuple(os.environ):
+        if name.startswith("PLA_FLASHKDA_"):
+            monkeypatch.delenv(name)
+
+    offsets = tuple(_offsets(lengths))
+    tokens, dim = offsets[-1], 128
+    rng = torch.Generator().manual_seed(61209)
+    packed = (torch.randn(tokens, 3, heads, dim, generator=rng) * .12).bfloat16()
+    gate_cpu = (-2. + .1 * torch.randn(tokens, heads, dim, generator=rng)).bfloat16()
+    beta_cpu = (.2 * torch.randn(tokens, heads, generator=rng)).bfloat16()
+    slots = list(range(2 * len(lengths) - 1, 0, -2))
+    untouched = list(range(0, 2 * len(lengths) + 1, 2))
+    original = .05 * torch.randn(len(slots) + len(untouched), heads, dim, dim,
+                                 generator=rng, dtype=torch.float32)
+    if forced_repair:
+        # One saturated, duplicate-key tile selects a short request/head for repair.
+        packed[0, 0, 0, :64] = 1.
+        packed[0, 0, 0, 64:] = -1.
+        packed[:2, 1, 0].fill_(1.)
+        packed[0, 2, 0].zero_()
+        beta_cpu[0, 0] = 100.
+        gate_cpu[0, 0].fill_(-5.)
+        original[slots[0], 0].fill_(1.)
+        original[slots[0], 0, :, :64] = 1.003
+
+    if heads == 4:
+        # A request exceeds the fused recurrence scan window, so the in-place
+        # indexed state uses the small-batch classifier and striped repair.
+        query, key = _normalize_qk(packed[:, 0], packed[:, 1])
+        decay = (-5. * gate_cpu.double().sigmoid()).exp()
+        expected_out, expected_state = _reference(
+            query, key, packed[:, 2].double(), original[slots], offsets, decay,
+            beta_cpu.double().sigmoid())
+    if forced_repair:
+        scale = dim ** -.5 / (dim + 1e-6) ** .5
+        first_decay = (-5. * gate_cpu[0, 0, 0].double().sigmoid()).exp()
+        probe = (original[slots[0], 0, 0, 0].double() - 1.) * 64 * first_decay * scale
+
+    # Keep the ordinary token stride, which bypasses the contiguous-only CP schedule.
+    q, k, v = packed.cuda().unbind(1)
+    assert q.stride() == k.stride() == v.stride() == (3 * heads * dim, dim, 1)
+    gate, beta, initial = gate_cpu.cuda(), beta_cpu.cuda(), original.cuda()
+    pool = initial.clone()
+    output = torch.empty(v.shape, device=v.device, dtype=v.dtype)
+    alog, bias = torch.zeros(heads, device="cuda"), torch.zeros(heads, dim, device="cuda")
+    indices = torch.tensor(slots, dtype=torch.int32, device="cuda")
+    cu = torch.tensor(offsets, dtype=torch.int32, device="cuda")
+
+    def call():
+        flashkda_fwd(q, k, v, gate, beta, alog, bias, output, state_pool=pool,
+                     state_indices=indices, cu_seqlens=cu, raw_cu_seqlens=offsets)
+
+    def reset():
+        pool.copy_(initial)
+        output.fill_(float("nan"))
+
+    def collect():
+        out, state = output.cpu(), pool.cpu()
+        assert torch.isfinite(out).all() and torch.isfinite(state).all()
+        assert torch.equal(state[untouched], original[untouched])
+        assert (state[slots] != original[slots]).flatten(1).any(1).all()
+        if forced_repair:
+            torch.testing.assert_close(out[0, 0].double(), probe.expand(dim), rtol=.025, atol=2e-6)
+        if heads == 4:
+            for seq, (begin, end) in enumerate(zip(offsets, offsets[1:])):
+                _assert_relative(out[begin:end].double(), expected_out[begin:end], (0, 2))
+                _assert_relative(state[slots[seq]].double(), expected_state[seq], (1, 2))
+        return out, state
+
+    reset()
+    call()
+    eager = collect()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        call()
+    reset()
+    graph.replay()
+    assert all(torch.equal(a, b) for a, b in zip(eager, collect()))
+
+    if heads == 8:
+        # Compare the automatic BV16 path with the established BV32/DK1 path.
+        monkeypatch.setenv("PLA_FLASHKDA_K2_DVSPLIT", "32")
+        reset()
+        call()
+        assert all(torch.equal(a, b) for a, b in zip(eager, collect()))
 
 
 def _check_dense_weak_gate(state_dtype, raw_gate, raw_beta, lengths, indexed,
