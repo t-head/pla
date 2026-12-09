@@ -2255,10 +2255,28 @@ void flashkda_fwd_impl(
 
     if (!cp.engage) {
         int preferred_dv = split_two_requests ? 16 : 0;
+        int preferred_dk = split_two_requests ? 4 : 0;
         if (conditioned && lower_bound == -5.0 && raw_cu_seqlens_opt &&
             raw_cu_seqlens_opt->size() == size_t(N + 1) &&
             flashkda::host_runtime::current_architecture() ==
                 flashkda::host_runtime::PpuArchitecture::kTc02 && cp_cu_count() == 39) {
+            if (H == 8 && N == 3 && indexed_state && state_is_fp32 &&
+                has_state_in && has_state_out && !conditioned->value_guard &&
+                tc02_measured_schedule_defaults() && separate_outputs(/*allow_inplace_state=*/true)) {
+                const auto& offsets = *raw_cu_seqlens_opt;
+                const int64_t first_end = offsets[1], second_end = offsets[2];
+                if (offsets.front() == 0 && offsets.back() == T_total &&
+                    first_end > 0 && second_end > first_end && second_end < T_total) {
+                    const auto longest = std::max({first_end, second_end - first_end,
+                                                   int64_t(T_total) - second_end});
+                    // A dominant long request leaves only 32 BV32 CTAs on 39 CUs.
+                    // Split the value lanes without changing its DK reduction.
+                    if (longest >= 24576 && longest < 32768 && 4 * longest >= 3LL * T_total) {
+                        preferred_dv = 16;
+                        preferred_dk = 1;
+                    }
+                }
+            }
             struct ValueSplitShape { int heads, batch, tokens, offsets[6]; };
             static constexpr ValueSplitShape known[] = {
                 {16, 1, 508, {0, 508}},
@@ -2285,7 +2303,7 @@ void flashkda_fwd_impl(
             init_ptr, final_ptr,
             state_indices, final_indices, state_is_fp32, state_is_fp32,
             T_total, H, N, total_tiles, cu, is_varlen, has_state_in,
-            has_state_out, kr_layout, stream, preferred_dv, split_two_requests ? 4 : 0);
+            has_state_out, kr_layout, stream, preferred_dv, preferred_dk);
         finish_conditioned();
         return;
     }
