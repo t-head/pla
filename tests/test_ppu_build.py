@@ -241,8 +241,13 @@ class PPUBuildExtensionTests(unittest.TestCase):
         sdk = sdk.resolve()
         self.assertEqual(self.command._hgcc, str(sdk / "bin/hgcc"))
         self.assertIn(f"-L{sdk / 'lib'}", self.command._link_flags)
-        self.assertNotIn("-lcuda", self.command._link_flags)
-        self.assertNotIn("-lcudart", self.command._link_flags)
+        # cudafy maps the PPU runtime wrappers onto the CUDA runtime and
+        # driver libraries, so the converted nvcc toolchain links them while
+        # the native hgcc toolchain must stay free of CUDA driver libraries.
+        cuda_libs = ({"-lcudart", "-lcuda"}
+                     if Path(self.command._hgcc).name == "nvcc" else set())
+        for flag in ("-lcuda", "-lcudart"):
+            (self.assertIn if flag in cuda_libs else self.assertNotIn)(flag, self.command._link_flags)
 
     def make_toolchain(self, name, compiler="hgcc"):
         sdk = (self.root / name).resolve()
@@ -346,8 +351,12 @@ class PPUBuildExtensionTests(unittest.TestCase):
         self.assertIn("-Xlinker=--version-script=/source/exports.map", command)
         self.assertNotIn("-Wl,-Bsymbolic", command)
         self.assertIn("-lhggc_wrapper", command)
-        self.assertNotIn("-lcuda", command)
-        self.assertNotIn("-lcudart", command)
+        # The setUp link flags carry the single PPU wrapper library, which
+        # cudafy maps onto -lcudart for the nvcc toolchain; the native hgcc
+        # link must not pull in any CUDA driver library.
+        cuda_libs = ({"-lcudart"} if Path(self.command._hgcc).name == "nvcc" else set())
+        for flag in ("-lcuda", "-lcudart"):
+            (self.assertIn if flag in cuda_libs else self.assertNotIn)(flag, command)
 
 
 class ReplayNamespaceTests(unittest.TestCase):
