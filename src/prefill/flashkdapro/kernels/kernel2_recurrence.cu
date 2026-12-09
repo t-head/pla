@@ -510,7 +510,7 @@ void launch_flashkda_recurrence(
     bool init_state_is_fp32, bool final_state_is_fp32,
     int T_total, int H, int N, int total_tiles, const int32_t* cu_seqlens,
     bool is_varlen, bool has_state_in, bool has_state_out,
-    flashkda::KrWorkspaceLayout kr_layout, hggcStream_t stream, int preferred_dv) {
+    flashkda::KrWorkspaceLayout kr_layout, hggcStream_t stream, int preferred_dv, int preferred_dk) {
     // K2 variant selection: register-resident "nows" fast path vs the baseline
     // column-split (shared-memory state) recurrence.
     //   env PLA_FLASHKDA_K2_NOWS = "0"     -> force baseline
@@ -591,7 +591,7 @@ void launch_flashkda_recurrence(
                 init_state_is_fp32, final_state_is_fp32,
                 T_total, H, N, total_tiles, cu_seqlens,
                 is_varlen, has_state_in, has_state_out,
-                kr_layout, stream, preferred_dv);
+                kr_layout, stream, preferred_dv, preferred_dk);
             return;
         }
     }

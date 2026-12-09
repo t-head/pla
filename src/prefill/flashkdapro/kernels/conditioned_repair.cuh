@@ -303,13 +303,14 @@ __device__ __forceinline__ void repair_value(
 
 // BF16 embeds exactly in the high FP32 word. Preserve that representation
 // without a numeric conversion, including NaN payloads needed by empty rows.
+template <int CopyThreads = 128>
 __device__ __forceinline__ void preserve_initial_state(
     const ConditionedArguments& a, int seq, int head, float* snapshot, int tid) {
     const int state_slot = slot(a, seq);
     const bool valid = a.initial_state && state_slot >= 0 && state_slot < a.initial_slots;
     const int64_t src = (int64_t(state_slot) * a.heads + head) * 128 * 128;
     const int64_t dst = (int64_t(seq) * a.heads + head) * 128 * 128;
-    for (int i = tid; i < 128 * 128; i += 128) {
+    for (int i = tid; i < 128 * 128; i += CopyThreads) {
         uint32_t bits = 0;
         if (valid) bits = a.state_fp32 ? static_cast<const uint32_t*>(a.initial_state)[src + i]
             : uint32_t(static_cast<const uint16_t*>(a.initial_state)[src + i]) << 16;
