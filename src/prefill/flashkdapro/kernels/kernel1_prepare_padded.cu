@@ -129,6 +129,11 @@ CUTE_DEVICE bool nonzero_prefix_query(const BF16* q, int64_t stride, unsigned ro
     return false;
 }
 
+CUTE_DEVICE bool near_unit_key_pair(float gram) {
+    const float magnitude = fabsf(gram);
+    return magnitude >= 0.875f && isfinite(magnitude);
+}
+
 // Keep repair for weakly decaying, coherent prefixes even if beta makes L
 // small. Gram is the existing gate-weighted key product before beta. Require
 // multiple near-unit adjacent pairs, so ordinary Conv4 keys stay eligible for
@@ -136,20 +141,33 @@ CUTE_DEVICE bool nonzero_prefix_query(const BF16* q, int64_t stride, unsigned ro
 template <class Fragment>
 CUTE_DEVICE bool coherent_prefix_projection(const Fragment& gram, const float* diagonal,
     const BF16* q, int64_t stride, int valid, float scale, int lane) {
+    // The 3/4 test permits at most three misses in a 16-row tile, so at
+    // least one of the first four adjacent pairs must pass. With four live
+    // rows, all three of their pairs must pass. The MMA fragment places
+    // rows 1 and 3 in slot 0 and rows 2 and 4 in slot 1 of these lanes.
+    static_assert(frag_coord_mn(4, 0).m == 1 && frag_coord_mn(4, 0).n == 0
+                  && frag_coord_mn(8, 1).m == 2 && frag_coord_mn(8, 1).n == 1
+                  && frag_coord_mn(13, 0).m == 3 && frag_coord_mn(13, 0).n == 2
+                  && frag_coord_mn(17, 1).m == 4 && frag_coord_mn(17, 1).n == 3);
+    const bool first_pair = ((lane == 4 || lane == 13) && near_unit_key_pair(gram(0)))
+        || ((lane == 8 || (lane == 17 && valid > 4)) && near_unit_key_pair(gram(1)));
+    if (!__any_sync(0xffffffff, first_pair)) return false;
+
     const unsigned rows = __ballot_sync(0xffffffff,
         lane < valid && fabsf(diagonal[lane]) <= fabsf(scale) * 0x1p-8f);
     if (!rows) return false;
 
-    int adjacent = 0;
+    // A lane owns at most one adjacent pair in each eight-row half.
+    bool lower_pair = false, upper_pair = false;
     CUTE_UNROLL
     for (int j = 0; j < decltype(cute::size(gram))::value; ++j) {
         const FragCoord c = frag_coord_mn(lane, j);
-        const float magnitude = fabsf(gram(j));
-        adjacent += c.m == c.n + 1 && c.m < valid && magnitude >= 0.875f && isfinite(magnitude);
+        const bool adjacent = c.m == c.n + 1 && c.m < valid && near_unit_key_pair(gram(j));
+        if ((j & 2) == 0) lower_pair |= adjacent;
+        else upper_pair |= adjacent;
     }
-    CUTE_UNROLL
-    for (int step = 16; step; step >>= 1)
-        adjacent += __shfl_xor_sync(0xffffffff, adjacent, step);
+    const int adjacent = __popc(__ballot_sync(0xffffffff, lower_pair))
+        + __popc(__ballot_sync(0xffffffff, upper_pair));
     return adjacent * 4 >= 3 * (valid - 1) && nonzero_prefix_query(q, stride, rows, lane);
 }
 #endif
