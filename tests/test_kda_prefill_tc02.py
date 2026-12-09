@@ -955,12 +955,15 @@ def test_inverse_conditioning_guard_selection(monkeypatch, pattern, expect_repai
 
 
 @pytest.mark.parametrize(
-    "indexed,variant,state_dtype",
-    [(False, "halves", torch.float32), (True, "halves", torch.float32),
-     (True, "permuted", torch.float32), (True, "permuted", torch.bfloat16)],
+    "indexed,variant,state_dtype,projection",
+    [(False, "halves", torch.float32, "first"), (True, "halves", torch.float32, "first"),
+     (True, "permuted", torch.float32, "first"), (True, "permuted", torch.bfloat16, "first"),
+     (False, "halves", torch.float32, "last_beta_zero"), (True, "halves", torch.float32, "weak_beta"),
+     (True, "permuted", torch.float32, "later_approximate"), (True, "halves", torch.float32, "zero_prefix"),
+     (True, "halves", torch.float32, "conv4_prefix")],
 )
-def test_orthogonal_prefix_preserves_fp32_state_projection(monkeypatch, indexed, variant, state_dtype):
-    """Keep a small orthogonal projection when the caller's state contains it."""
+def test_orthogonal_prefix_preserves_fp32_state_projection(monkeypatch, indexed, variant, state_dtype, projection):
+    """Check live coherent prefix queries in both eager and Graph execution."""
     monkeypatch.setenv("PLA_FLASHKDA_VALUE_GUARD", "0")
     tokens, heads, dim = 128, 3, 128
     pair_count = dim // 2
@@ -975,7 +978,10 @@ def test_orthogonal_prefix_preserves_fp32_state_projection(monkeypatch, indexed,
         pos, neg = permutation[::2], permutation[1::2]
         amplitude = 2.0 ** (torch.arange(pair_count) % 3 - 1)
         half[:] = .875 + (torch.arange(pair_count) % 5) / 16
-    half[:, 0], half[:, 1] = 1 + delta, 1 - delta
+    if projection == "conv4_prefix":
+        half, _ = _make_guard_pattern_tile("conv4_well_conditioned", pair_count)
+    else:
+        half[:, 0], half[:, 1] = 1 + delta, 1 - delta
     query = torch.empty(tokens, heads, dim, dtype=torch.bfloat16)
     query[..., pos], query[..., neg] = amplitude.to(query), -amplitude.to(query)
     key_tile = torch.empty(16, dim, dtype=torch.bfloat16)
@@ -985,16 +991,40 @@ def test_orthogonal_prefix_preserves_fp32_state_projection(monkeypatch, indexed,
     state = torch.ones(1, heads, dim, dim, dtype=torch.float32)
     state[..., pos] = 1.003
     state = state.to(state_dtype)
-    q_norm, k_norm = _normalize_qk(query[:1], key[:1])
-    decay = torch.exp(-5. * torch.sigmoid(torch.tensor(-5., dtype=torch.float64)))
-    expected, _ = _reference(q_norm, k_norm, value[:1].double(), state, (0, 1), decay)
-    if state_dtype == torch.float32:
-        assert expected.min() > .001
+    raw_beta = torch.zeros(tokens, heads, dtype=torch.bfloat16)
+    raw_gate, probe = -5., 0
+    if projection == "last_beta_zero":
+        raw_beta[15::16] = -100.
+    elif projection == "weak_beta":
+        raw_beta.fill_(-6.)
+    elif projection == "later_approximate":
+        probe = 7
+        query[:probe].zero_()
+        query[probe, :, neg[0]] = -amplitude[0] * (1 - 2**-8)
+    elif projection == "zero_prefix":
+        # A later probe detects an erroneous whole-head repair driven by the
+        # zero Q rows in the first tile. Keep exact unit decay and zero beta.
+        probe, raw_gate = 16, -100.
+        query[:probe].zero_()
+        raw_beta.fill_(-100.)
+
+    if projection in ("zero_prefix", "conv4_prefix"):
+        # An orthogonal Conv4 query probes whether the coherence screen kept
+        # the existing fast path, whose BF16 operands erase this small output.
+        expected = torch.zeros_like(value[probe].double())
     else:
-        assert expected.abs().max() < 1e-10
+        q_norm, k_norm = _normalize_qk(query[:probe + 1], key[:probe + 1])
+        decay = torch.exp(-5. * torch.sigmoid(torch.tensor(raw_gate, dtype=torch.float64)))
+        expected, _ = _reference(q_norm, k_norm, value[:probe + 1].double(), state,
+                                 (0, probe + 1), decay, raw_beta[:probe + 1].double().sigmoid())
+        expected = expected[probe]
+        if state_dtype == torch.float32:
+            assert expected.min() > .001
+        else:
+            assert expected.abs().max() < 1e-10
 
     q, k, v = [x.cuda() for x in (query, key, value)]
-    g, beta = torch.full_like(q, -5.), torch.zeros_like(q[..., 0]).contiguous()
+    g, beta = torch.full_like(q, raw_gate), raw_beta.cuda()
     alog = torch.zeros(heads, device="cuda")
     bias = torch.zeros(heads, dim, device="cuda")
     out = torch.empty_like(v)
@@ -1014,7 +1044,7 @@ def test_orthogonal_prefix_preserves_fp32_state_projection(monkeypatch, indexed,
                      raw_cu_seqlens=(0, tokens), **kwargs)
 
     def check():
-        torch.testing.assert_close(out[:1].cpu().double(), expected, rtol=.025, atol=2e-6)
+        torch.testing.assert_close(out[probe].cpu().double(), expected, rtol=.025, atol=2e-6)
         if indexed:
             assert torch.all(pool[0] == -7.) and torch.all(pool[2] == -7.)
         else:

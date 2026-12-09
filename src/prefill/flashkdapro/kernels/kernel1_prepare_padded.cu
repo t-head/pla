@@ -115,6 +115,45 @@ CUTE_DEVICE void solve_finite_rows(float (&inverse)[256 / Threads], float const 
     }
 }
 
+#if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 150
+// All lanes agree on the set of candidate rows and vote before moving on.
+CUTE_DEVICE bool nonzero_prefix_query(const BF16* q, int64_t stride, unsigned rows, int lane) {
+    while (rows) {
+        const BF16* query = q + int64_t(__ffs(rows) - 1) * stride;
+        bool nonzero = false;
+        CUTE_UNROLL
+        for (int col = lane; col < 128; col += 32) nonzero |= float(query[col]) != 0.f;
+        if (__any_sync(0xffffffff, nonzero)) return true;
+        rows &= rows - 1;
+    }
+    return false;
+}
+
+// Keep repair for weakly decaying, coherent prefixes even if beta makes L
+// small. Gram is the existing gate-weighted key product before beta. Require
+// multiple near-unit adjacent pairs, so ordinary Conv4 keys stay eligible for
+// the fast inverse. This screens a structural state-projection risk.
+template <class Fragment>
+CUTE_DEVICE bool coherent_prefix_projection(const Fragment& gram, const float* diagonal,
+    const BF16* q, int64_t stride, int valid, float scale, int lane) {
+    const unsigned rows = __ballot_sync(0xffffffff,
+        lane < valid && fabsf(diagonal[lane]) <= fabsf(scale) * 0x1p-8f);
+    if (!rows) return false;
+
+    int adjacent = 0;
+    CUTE_UNROLL
+    for (int j = 0; j < decltype(cute::size(gram))::value; ++j) {
+        const FragCoord c = frag_coord_mn(lane, j);
+        const float magnitude = fabsf(gram(j));
+        adjacent += c.m == c.n + 1 && c.m < valid && magnitude >= 0.875f && isfinite(magnitude);
+    }
+    CUTE_UNROLL
+    for (int step = 16; step; step >>= 1)
+        adjacent += __shfl_xor_sync(0xffffffff, adjacent, step);
+    return adjacent * 4 >= 3 * (valid - 1) && nonzero_prefix_query(q, stride, rows, lane);
+}
+#endif
+
 template <bool Preswizzle = false, bool ResolveConditions = false, int Threads = 128, bool Cooperative = false,
           bool HeadFirst = false, bool ProducerPrecision = false>
 __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const *k, BF16 const *g, BF16 const *beta,
@@ -520,6 +559,12 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
                 row_pair_bound = fmaxf(row_pair_bound,
                     __shfl_xor_sync(0xffffffff, row_pair_bound, d));
             if (lane == 0) sm.gram.lower[16] = row_pair_bound;
+            if (fp32_initial && !(condition & 1) && row0 == bos && valid > KDA_DIRECT_MAX_TOKENS
+                    && scale != 0.f) {
+                const BF16* first_query = q + int64_t(row0) * qs + head * 128;
+                condition |= int(coherent_prefix_projection(acc, sm.beta + 16, first_query,
+                                                             qs, valid, scale, lane));
+            }
         }
     } else {
         if constexpr (ResolveConditions) {
@@ -557,10 +602,8 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
         // operands are narrowed for MMA. Retain the structural repair flags.
         if (valid == 16 && !(condition & 1))
             condition |= int(conditioned::weak_passive_channel(sm.factor.kr, 136, sm.gt, lane));
-        // A query nearly orthogonal to its first key exposes the initial-state
-        // projection directly to BF16 operand rounding. Preserve repair for
-        // densely correlated tiles that also failed the legacy L^2 test. One
-        // large element of L^2 suffices, so there is no second matrix product.
+        // Keep the original first-query repair for tiles outside the adjacent
+        // coherence screen when this large L^2 entry certifies legacy repair.
         if (fp32_initial && !(condition & 1) && row0 == bos && valid == 16
                 && sm.gram.lower[16] > 0.9375f && scale != 0.f
                 && fabsf(sm.beta[16]) <= fabsf(scale) * 0x1p-20f) {
@@ -572,11 +615,7 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
             // Leave margin for the FP16 accumulation used by the old test.
             if (fabsf(entry) >= 1.125f) {
                 const BF16* first_query = q + int64_t(row0) * qs + head * 128;
-                bool nonzero = false;
-                CUTE_UNROLL
-                for (int col = lane; col < 128; col += 32)
-                    nonzero |= float(first_query[col]) != 0.f;
-                condition |= int(__any_sync(0xffffffff, nonzero));
+                condition |= int(nonzero_prefix_query(first_query, qs, 1u, lane));
             }
         }
     }
