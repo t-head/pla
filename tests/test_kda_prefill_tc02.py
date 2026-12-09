@@ -72,6 +72,32 @@ def test_native_resident_precision_selector_is_removed():
                        state_accum_fp32=False)
 
 
+def test_measured_cp_plan_observes_environment_between_calls(monkeypatch):
+    from pla.prefill.flashkdapro import _C
+
+    offsets = [0, 315, 2392]
+    cu = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+
+    def plan(measured):
+        return _C.flashkda_cp_plan(2392, 4, cu, raw_cu_seqlens=offsets,
+                                   use_measured_schedule=measured)
+
+    explicit = plan(False)
+    if explicit["cu_count"] != 39:
+        pytest.skip("measured schedule requires 39 CUs")
+    automatic = plan(True)
+    assert automatic["engage"] and automatic["bv"] == 64
+
+    # Both an explicit CP default and a K2 override suppress measured routing.
+    for name, value in (("PLA_FLASHKDA_CP_BV", "32"), ("PLA_FLASHKDA_K2_NOWS", "1")):
+        with monkeypatch.context() as override:
+            override.setenv(name, value)
+            assert plan(True) == explicit
+            override.setenv(name, "")
+            assert plan(True) == automatic
+        assert plan(True) == automatic
+
+
 @pytest.mark.parametrize("storage", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("lengths", [[33, 0, 129], [1025, 0, 3072]])
 def test_untracked_graph_reclassifies_saturated_beta(storage, lengths, monkeypatch):

@@ -443,6 +443,7 @@ struct CpConfig {
     bool k1_fma_enabled = true;
     int k1_threads = 128;
     int k1_cpc = 1;
+    bool has_schedule_override = false;
     // Requested PLA_FLASHKDA_TC01_BT64_CP switch and its effective form: the
     // BT64-aligned segment schedule only exists inside the tc01 H8/N1 AUTO
     // candidate window.
@@ -463,24 +464,34 @@ struct CpConfig {
 
 CpConfig cp_config_from_env() {
     CpConfig c;
-    c.mode = cp_env_int("PLA_FLASHKDA_CP", 1);
-    c.bv = cp_env_int("PLA_FLASHKDA_CP_BV", 32);
+    const auto read_override = [&](const char* key) -> const char* {
+        const char* value = getenv(key);
+        if (!value || !*value) return nullptr;
+        c.has_schedule_override = true;
+        return value;
+    };
+    const auto read_int = [&](const char* key, int fallback) {
+        const char* value = read_override(key);
+        return value ? atoi(value) : fallback;
+    };
+    c.mode = read_int("PLA_FLASHKDA_CP", 1);
+    c.bv = read_int("PLA_FLASHKDA_CP_BV", 32);
     if (c.bv != 16 && c.bv != 32 && c.bv != 128) c.bv = 32;
-    c.min_seg_tiles = cp_env_int(
+    c.min_seg_tiles = read_int(
         "PLA_FLASHKDA_CP_SEG_TILES", CP_MIN_SEG_TILES);
-    c.max_h = cp_env_int("PLA_FLASHKDA_CP_MAX_H", CP_MAX_H);
-    c.balance = cp_env_int("PLA_FLASHKDA_CP_BALANCE", 0) != 0;
-    const char* forced_mult = getenv("PLA_FLASHKDA_CP_MULT");
-    c.mult_set = forced_mult != nullptr && forced_mult[0] != '\0';
+    c.max_h = read_int("PLA_FLASHKDA_CP_MAX_H", CP_MAX_H);
+    c.balance = read_int("PLA_FLASHKDA_CP_BALANCE", 0) != 0;
+    const char* forced_mult = read_override("PLA_FLASHKDA_CP_MULT");
+    c.mult_set = forced_mult != nullptr;
     if (c.mult_set) c.mult = atoi(forced_mult);
     const char* tc01_auto = getenv(CP_TC01_AUTO_ENV);
     c.tc01_auto_enabled = !(
         tc01_auto != nullptr && tc01_auto[0] == '0'
         && tc01_auto[1] == '\0');
-    const char* k1_fma = getenv("PLA_FLASHKDA_K1_FMA_SPLIT");
-    c.k1_fma_enabled = !(k1_fma && k1_fma[0] && atoi(k1_fma) == 0);
-    c.k1_threads = cp_env_int("PLA_FLASHKDA_K1_THREADS", 128);
-    c.k1_cpc = cp_env_int("PLA_FLASHKDA_K1_CPC", 1);
+    const char* k1_fma = read_override("PLA_FLASHKDA_K1_FMA_SPLIT");
+    c.k1_fma_enabled = !(k1_fma && atoi(k1_fma) == 0);
+    c.k1_threads = read_int("PLA_FLASHKDA_K1_THREADS", 128);
+    c.k1_cpc = read_int("PLA_FLASHKDA_K1_CPC", 1);
     // Exact "1" opts the tc01 H8/N1 BT64 pipeline into the CP-composed segment
     // schedule; PLA_FLASHKDA_CP_MULT then sweeps the segment count.
     const char* bt64_cp = getenv("PLA_FLASHKDA_TC01_BT64_CP");
@@ -839,25 +850,37 @@ int cp_cu_count() {
     return cached[device];
 }
 
-bool tc02_measured_schedule_defaults() {
-    if (cp_cu_count() != 39) return false;
-    for (const char* key : {"PLA_FLASHKDA_CP", "PLA_FLASHKDA_CP_BV", "PLA_FLASHKDA_CP_MULT",
-            "PLA_FLASHKDA_CP_MAX_H", "PLA_FLASHKDA_CP_SEG_TILES", "PLA_FLASHKDA_CP_BALANCE",
-            "PLA_FLASHKDA_CP_STATE_FP16", "PLA_FLASHKDA_TC02_CP_FULL_DV_NT256",
-            "PLA_FLASHKDA_K1_CPC", "PLA_FLASHKDA_K1_THREADS", "PLA_FLASHKDA_K1_FMA_SPLIT",
-            "PLA_FLASHKDA_K2_NOWS", "PLA_FLASHKDA_K2_DVSPLIT", "PLA_FLASHKDA_K2_DKSPLIT",
-            "PLA_FLASHKDA_K2_DKLEADER"}) {
-        const char* value = getenv(key);
-        if (value && *value) return false;
+// Share one eligibility decision across the CP and K2 selectors. Its lifetime
+// preserves per-device CU counts and environment overrides between forwards.
+struct Tc02Schedule {
+    const CpConfig requested = cp_config_from_env();
+
+    bool uses_measured_defaults() const {
+        if (!measured_defaults.has_value()) measured_defaults = check_measured_defaults();
+        return *measured_defaults;
     }
-    return true;
-}
+
+private:
+    bool check_measured_defaults() const {
+        if (requested.has_schedule_override || cp_cu_count() != 39) return false;
+        for (const char* key : {"PLA_FLASHKDA_CP_STATE_FP16", "PLA_FLASHKDA_TC02_CP_FULL_DV_NT256",
+                "PLA_FLASHKDA_K2_NOWS", "PLA_FLASHKDA_K2_DVSPLIT", "PLA_FLASHKDA_K2_DKSPLIT",
+                "PLA_FLASHKDA_K2_DKLEADER"}) {
+            const char* value = getenv(key);
+            if (value && *value) return false;
+        }
+        return true;
+    }
+
+    mutable c10::optional<bool> measured_defaults;
+};
 
 // Trusted host offsets allow tc02 to select a CP schedule before any
 // device-side metadata read.
 CpConfig tc02_measured_cp_config(CpConfig config, int T, int H, int N, bool varlen,
         flashkda::host_runtime::PpuArchitecture arch,
-        const c10::optional<std::vector<int64_t>>& raw, double lower_bound) {
+        const c10::optional<std::vector<int64_t>>& raw, double lower_bound,
+        const Tc02Schedule& schedule) {
     if (lower_bound != -5.0 || config.mode != 1 || !varlen || !raw || raw->size() != size_t(N + 1) ||
         arch != flashkda::host_runtime::PpuArchitecture::kTc02)
         return config;
@@ -1012,7 +1035,7 @@ CpConfig tc02_measured_cp_config(CpConfig config, int T, int H, int N, bool varl
         {32, 16, 31815, 16, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 31815}}
     };
     const auto apply = [&](const Entry& e) {
-        if (!tc02_measured_schedule_defaults()) return;
+        if (!schedule.uses_measured_defaults()) return;
         const bool short_merge = e.short_min_tiles != 0;
         if (short_merge) {
             const char* async_override = getenv("PLA_FLASHKDA_TC02_CP_ASYNC_MERGE");
@@ -1066,7 +1089,7 @@ CpConfig tc02_measured_cp_config(CpConfig config, int T, int H, int N, bool varl
     // independent work before that path amortizes its prescan.
     const bool long_chain = longest >= 8192;
     const bool short_chain = 4096 <= longest && longest <= 6000;
-    if ((!long_chain && !short_chain) || !tc02_measured_schedule_defaults()) return config;
+    if ((!long_chain && !short_chain) || !schedule.uses_measured_defaults()) return config;
     const char* async_override = getenv("PLA_FLASHKDA_TC02_CP_ASYNC_MERGE");
     if (async_override && *async_override) return config;
     config.mode = 2;
@@ -1342,14 +1365,15 @@ std::shared_ptr<CachedCpPlan> build_cached_cp_plan(
 std::shared_ptr<CachedCpPlan> get_or_build_cp_plan(int T_total, int H, int N, bool is_varlen, const torch::Tensor& cu_t,
                                                    const c10::optional<std::vector<int64_t>>& raw_cu_opt,
                                                    const torch::Tensor& device_ref, const c10::cuda::CUDAStream& stream,
+                                                   const Tc02Schedule& schedule,
                                                    double lower_bound, bool use_measured_schedule = false,
                                                    int preferred_min_seg_tiles = 0) {
     const int device = device_ref.get_device();
     const auto architecture = flashkda::host_runtime::current_architecture();
-    CpConfig requested = cp_config_from_env();
+    CpConfig requested = schedule.requested;
     if (use_measured_schedule)
         requested = tc02_measured_cp_config(requested, T_total, H, N, is_varlen,
-                                          architecture, raw_cu_opt, lower_bound);
+                                          architecture, raw_cu_opt, lower_bound, schedule);
     if (preferred_min_seg_tiles) requested.min_seg_tiles = preferred_min_seg_tiles;
     if (!cp_dispatch_candidate(T_total, H, N, is_varlen, architecture, requested)) {
         return std::make_shared<CachedCpPlan>();
@@ -1930,6 +1954,7 @@ void flashkda_fwd_impl(
     // layer without synchronising cu_seqlens back to the CPU.  The first miss
     // builds and uploads both descriptor tables before K1; subsequent hits
     // only establish stream ordering/lifetime on a newly seen stream.
+    const Tc02Schedule schedule;
     const bool small_stateful_grid =
         ((H == 4 && N == 1) || (N == 2 && (H == 4 || H == 6)))
         && T_total >= 896 && T_total <= 4096 && conditioned && !conditioned->value_guard
@@ -1940,7 +1965,7 @@ void flashkda_fwd_impl(
         && separate_outputs(/*allow_inplace_state=*/true)
         && flashkda::host_runtime::current_architecture()
             == flashkda::host_runtime::PpuArchitecture::kTc02
-        && tc02_measured_schedule_defaults();
+        && schedule.uses_measured_defaults();
     bool split_two_requests = false;
     if (small_stateful_grid && N == 2 && T_total <= 1920) {
         const int64_t first = (*raw_cu_seqlens_opt)[1], second = T_total - first;
@@ -1949,7 +1974,8 @@ void flashkda_fwd_impl(
     }
     // Short CP spans expose more parallel segments on low-head single requests.
     const int cp_min_tiles = small_stateful_grid && N == 1 && T_total >= 2048 ? 24 : 0;
-    auto cp_cached = get_or_build_cp_plan(T_total, H, N, is_varlen, cu_t, raw_cu_seqlens_opt, q, torch_stream, lower_bound,
+    auto cp_cached = get_or_build_cp_plan(T_total, H, N, is_varlen, cu_t, raw_cu_seqlens_opt, q, torch_stream,
+                              schedule, lower_bound,
                               indexed_state && state_is_fp32 && has_state_in && has_state_out && q.is_contiguous() &&
                                   k.is_contiguous() && v.is_contiguous() && g.is_contiguous() && beta.is_contiguous(),
                               cp_min_tiles);
@@ -2262,7 +2288,7 @@ void flashkda_fwd_impl(
                 flashkda::host_runtime::PpuArchitecture::kTc02 && cp_cu_count() == 39) {
             if (H == 8 && N == 3 && indexed_state && state_is_fp32 &&
                 has_state_in && has_state_out && !conditioned->value_guard &&
-                tc02_measured_schedule_defaults() && separate_outputs(/*allow_inplace_state=*/true)) {
+                schedule.uses_measured_defaults() && separate_outputs(/*allow_inplace_state=*/true)) {
                 const auto& offsets = *raw_cu_seqlens_opt;
                 const int64_t first_end = offsets[1], second_end = offsets[2];
                 if (offsets.front() == 0 && offsets.back() == T_total &&
@@ -2670,9 +2696,10 @@ std::vector<torch::Tensor> flashkda_cp_stages(
     }
 
     const auto torch_stream = c10::cuda::getCurrentCUDAStream(q.get_device());
+    const Tc02Schedule schedule;
     auto cp_cached = get_or_build_cp_plan(
         T_total, H, N, is_varlen, cu_t, raw_cu_seqlens_opt,
-        q, torch_stream, lower_bound);
+        q, torch_stream, schedule, lower_bound);
     const CpPlan& cp = cp_cached->plan;
     TORCH_CHECK(cp.engage,
                 "flashkda_cp_stages: CP did not engage for T=", T_total,
@@ -2798,11 +2825,12 @@ py::dict flashkda_cp_plan(int64_t T_total, int64_t H,
         TORCH_CHECK(N <= std::numeric_limits<int>::max() / H,
                     "PLA_SANITY_CHECK [flashkda_cp_plan]: N*H exceeds kernel int32 ABI");
     }
-    CpConfig config = cp_config_from_env();
+    const Tc02Schedule schedule;
+    CpConfig config = schedule.requested;
     if (use_measured_schedule)
         config = tc02_measured_cp_config(
             config, int(T_total), int(H), N, is_varlen,
-            flashkda::host_runtime::current_architecture(), raw_cu_seqlens_opt, -5.0);
+            flashkda::host_runtime::current_architecture(), raw_cu_seqlens_opt, -5.0, schedule);
     CpPlan cp = plan_cp_dispatch(
         int(T_total), int(H), N, is_varlen, config,
         [&](std::vector<int64_t>& seq_len, std::vector<int64_t>& tok_begin) {
