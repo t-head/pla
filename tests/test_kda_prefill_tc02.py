@@ -1300,3 +1300,93 @@ def test_cp_sparse_tile_local_repair(monkeypatch, tokens, storage, trigger):
     _assert_relative(out[:, check_heads].cpu().double(), expected_out, (0, 2))
     _assert_relative(pool[1:2, check_heads].cpu().double(), expected_state, (2, 3))
     torch.testing.assert_close(pool[[0, 2]], before[[0, 2]], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("storage", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("trigger", ["dense_ill_conditioned", "saturated_beta"])
+@pytest.mark.parametrize("mode", ["cp_fp16_varlen", "fixed_len"])
+def test_cp_sparse_tile_non_padded_mma_repair(monkeypatch, storage, trigger, mode):
+    """Non-padded_raw CP routes sparse risky heads through MMA repair in eager and Graph."""
+    from pla.prefill.flashkdapro import _C
+
+    monkeypatch.setenv("PLA_FLASHKDA_VALUE_GUARD", "0")
+    monkeypatch.setenv("PLA_FLASHKDA_CP", "1" if mode == "cp_fp16_varlen" else "2")
+    monkeypatch.setenv("PLA_FLASHKDA_CP_STATE_FP16", "1" if mode == "cp_fp16_varlen" else "0")
+    torch.manual_seed(20261209)
+    tokens, heads, dim = 8192, 12, 128
+    cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
+    plan = _C.flashkda_cp_plan(
+        tokens, heads, cu if mode == "cp_fp16_varlen" else None,
+        (0, tokens) if mode == "cp_fp16_varlen" else None, False,
+    )
+    assert plan["engage"], f"expected CP to engage for mode={mode}, T={tokens}, H={heads}"
+
+    q, k, v = [torch.randn(tokens, heads, dim, dtype=torch.bfloat16) * 0.1 for _ in range(3)]
+    beta = torch.zeros(tokens, heads, dtype=torch.bfloat16)
+    if trigger == "dense_ill_conditioned":
+        gen = torch.Generator().manual_seed(20261207)
+        k_tile = (torch.ones(16, dim) * 0.98 + torch.randn(16, dim, generator=gen) * 0.02).to(torch.bfloat16)
+        b_tile = torch.full((16,), -2.5, dtype=torch.bfloat16)
+        b_tile[15] = 4.5
+        for head, tile_idx in ((0, 77), (3, 120), (3, 305)):
+            sl = slice(tile_idx * 16, (tile_idx + 1) * 16)
+            k[sl, head] = k_tile
+            beta[sl, head] = b_tile
+    else:
+        for head, tile_idx in ((0, 77), (3, 120), (3, 305)):
+            sl = slice(tile_idx * 16, (tile_idx + 1) * 16)
+            beta[sl, head] = 100.0
+
+    raw_gate = -8.0 if trigger == "dense_ill_conditioned" else -2.0
+    g = torch.full((tokens, heads, dim), raw_gate, dtype=torch.bfloat16)
+    initial = (torch.randn(1, heads, dim, dim) * 0.05).to(storage)
+    check_heads = [0, 1, 3]
+    q_ref, k_ref = _normalize_qk(q[:, check_heads], k[:, check_heads])
+    decay = torch.exp(-5.0 * torch.sigmoid(torch.tensor(raw_gate, dtype=torch.float64)))
+    expected_out, expected_state = _reference(
+        q_ref, k_ref, v[:, check_heads].double(), initial[:, check_heads],
+        (0, tokens), decay, beta[:, check_heads].double().sigmoid(),
+    )
+
+    q_d, k_d, v_d, g_d, beta_d = [x.cuda() for x in (q, k, v, g, beta)]
+    alog = torch.zeros(heads, device="cuda")
+    bias = torch.zeros(heads, dim, device="cuda")
+
+    def invoke(pool_tensor, out_tensor):
+        if mode == "cp_fp16_varlen":
+            flashkda_fwd(
+                q_d, k_d, v_d, g_d, beta_d, alog, bias, out_tensor,
+                state_pool=pool_tensor, state_indices=slots, cu_seqlens=cu, raw_cu_seqlens=(0, tokens),
+            )
+        else:
+            flashkda_fwd(
+                q_d, k_d, v_d, g_d, beta_d, alog, bias, out_tensor,
+                state_pool=pool_tensor, state_indices=slots,
+            )
+
+    pool = torch.full((3, heads, dim, dim), -7.0, device="cuda", dtype=storage)
+    pool[1:2].copy_(initial.cuda())
+    before = pool.clone()
+    slots = torch.tensor([1], device="cuda", dtype=torch.int32)
+    out = torch.empty_like(v_d)
+
+    # Eager execution.
+    out.fill_(float("nan"))
+    invoke(pool, out)
+    torch.cuda.synchronize()
+    _assert_relative(out[:, check_heads].cpu().double(), expected_out, (0, 2))
+    _assert_relative(pool[1:2, check_heads].cpu().double(), expected_state, (2, 3))
+    torch.testing.assert_close(pool[[0, 2]], before[[0, 2]], atol=0, rtol=0)
+
+    # CUDA Graph capture & replay.
+    pool.copy_(before)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        invoke(pool, out)
+    pool.copy_(before)
+    out.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    _assert_relative(out[:, check_heads].cpu().double(), expected_out, (0, 2))
+    _assert_relative(pool[1:2, check_heads].cpu().double(), expected_state, (2, 3))
+    torch.testing.assert_close(pool[[0, 2]], before[[0, 2]], atol=0, rtol=0)

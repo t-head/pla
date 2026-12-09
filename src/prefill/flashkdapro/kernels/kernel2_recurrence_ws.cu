@@ -231,53 +231,55 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages, Pr
                                            Rows, tid, 32 * (Workers + 2));
             return;
         }
-        // Each CTA independently classifies its complete request. The loop
-        // also handles mutable device offsets that outgrow the host hint.
-        bool selected = Track && eos - bos <= KDA_DIRECT_MAX_TOKENS;
-        int risky_tiles = 0;
-        if constexpr (Track)
-            if (a.repair_flags) selected |= a.repair_flags[seq * a.heads + head] != 0;
-        for (int tile = warp; tile < nt && !(Track && a.repair_flags) && !(Track && eos - bos <= KDA_DIRECT_MAX_TOKENS);
-             tile += Workers + 2) {
-            const int64_t record = int64_t(head) * a.tiles + tile_base + tile;
-            const int pending = *reinterpret_cast<const int32_t*>(a.ws + record * WS_SLOT_UNITS + WS_OFF_CONDITION_U);
-            // The serial producer resolves the identical structural test
-            // before its normalized key tile is overwritten. Read one bit
-            // here instead of repeating the predicate in every value CTA.
-            selected |= (pending & 1) != 0;
-            if constexpr (!Track) risky_tiles += (pending & 1) != 0;
-        }
-        if (lane == 0) {
-            if constexpr (Track) sm.nonzero[warp] = int(selected);
-            else sm.nonzero[warp] = a.repair.defer_repair ? risky_tiles : int(selected);
-        }
-        __syncthreads();
-        if constexpr (Track) {
-            for (int i = 0; i < Workers + 2; ++i) selected |= sm.nonzero[i] != 0;
-        } else {
-            risky_tiles = 0;
-            for (int i = 0; i < Workers + 2; ++i) {
-                selected |= sm.nonzero[i] != 0;
-                risky_tiles += sm.nonzero[i];
+        if constexpr (!LocalRepair) {
+            // Each CTA independently classifies its complete request. The loop
+            // also handles mutable device offsets that outgrow the host hint.
+            bool selected = Track && eos - bos <= KDA_DIRECT_MAX_TOKENS;
+            int risky_tiles = 0;
+            if constexpr (Track)
+                if (a.repair_flags) selected |= a.repair_flags[seq * a.heads + head] != 0;
+            for (int tile = warp; tile < nt && !(Track && a.repair_flags) && !(Track && eos - bos <= KDA_DIRECT_MAX_TOKENS);
+                 tile += Workers + 2) {
+                const int64_t record = int64_t(head) * a.tiles + tile_base + tile;
+                const int pending = *reinterpret_cast<const int32_t*>(a.ws + record * WS_SLOT_UNITS + WS_OFF_CONDITION_U);
+                // The serial producer resolves the identical structural test
+                // before its normalized key tile is overwritten. Read one bit
+                // here instead of repeating the predicate in every value CTA.
+                selected |= (pending & 1) != 0;
+                if constexpr (!Track) risky_tiles += (pending & 1) != 0;
             }
-            if (a.repair.defer_repair) {
-                if (tid == 0 && value_slice == 0)
-                    a.repair.repair_counts[seq * a.heads + head] = risky_tiles;
-                if (conditioned::dense_mma_repair(int64_t(eos) - bos, risky_tiles)) return;
+            if (lane == 0) {
+                if constexpr (Track) sm.nonzero[warp] = int(selected);
+                else sm.nonzero[warp] = a.repair.defer_repair ? risky_tiles : int(selected);
             }
-        }
-        if (selected && !((Track || LocalRepair) && eos - bos > KDA_DIRECT_MAX_TOKENS)) {
-            // The ordinary classifier publishes counts before the shared
-            // local kernel runs, without another classification launch.
-            if constexpr (!Track && !LocalRepair)
-                if (a.repair.defer_repair) return;
-            // Valid mandatory short repairs are handled by recurrence() from
-            // the producer's prepared tokens. Other selected requests retain
-            // the same standalone precision arithmetic, without a second cache.
-            const int first_row = value_slice * Rows;
-            for (int row = first_row + warp; row < first_row + Rows; row += Workers + 2)
-                conditioned::repair_value<float, Track>(a.repair, seq, head, row, lane, nullptr, track);
-            return;
+            __syncthreads();
+            if constexpr (Track) {
+                for (int i = 0; i < Workers + 2; ++i) selected |= sm.nonzero[i] != 0;
+            } else {
+                risky_tiles = 0;
+                for (int i = 0; i < Workers + 2; ++i) {
+                    selected |= sm.nonzero[i] != 0;
+                    risky_tiles += sm.nonzero[i];
+                }
+                if (a.repair.defer_repair) {
+                    if (tid == 0 && value_slice == 0)
+                        a.repair.repair_counts[seq * a.heads + head] = risky_tiles;
+                    if (conditioned::dense_mma_repair(int64_t(eos) - bos, risky_tiles)) return;
+                }
+            }
+            if (selected && !(Track && eos - bos > KDA_DIRECT_MAX_TOKENS)) {
+                // The ordinary classifier publishes counts before the shared
+                // local kernel runs, without another classification launch.
+                if constexpr (!Track)
+                    if (a.repair.defer_repair) return;
+                // Valid mandatory short repairs are handled by recurrence() from
+                // the producer's prepared tokens. Other selected requests retain
+                // the same standalone precision arithmetic, without a second cache.
+                const int first_row = value_slice * Rows;
+                for (int row = first_row + warp; row < first_row + Rows; row += Workers + 2)
+                    conditioned::repair_value<float, Track>(a.repair, seq, head, row, lane, nullptr, track);
+                return;
+            }
         }
     }
     if (nt == 0) return;
@@ -866,6 +868,8 @@ void flashkda::launch_conditioned_local_recurrence(
     args.v_stride = a.v_stride;
     args.fp32 = a.state_fp32;
     args.repair = a;
+    args.repair.defer_repair = false;
+    args.repair.repair_counts = nullptr;
     args.tile_prefix = prefix;
     args.repair_flags = const_cast<int32_t*>(counts);
     constexpr int Rows = 16;
