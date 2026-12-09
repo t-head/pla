@@ -1930,7 +1930,8 @@ void flashkda_fwd_impl(
     // layer without synchronising cu_seqlens back to the CPU.  The first miss
     // builds and uploads both descriptor tables before K1; subsequent hits
     // only establish stream ordering/lifetime on a newly seen stream.
-    const bool small_stateful_grid = H == 4 && (N == 1 || N == 2)
+    const bool small_stateful_grid =
+        ((H == 4 && N == 1) || (N == 2 && (H == 4 || H == 6)))
         && T_total >= 896 && T_total <= 4096 && conditioned && !conditioned->value_guard
         && lower_bound == -5.0 && is_varlen && raw_cu_seqlens_opt
         && raw_cu_seqlens_opt->size() == size_t(N + 1)
