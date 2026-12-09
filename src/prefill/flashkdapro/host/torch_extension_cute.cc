@@ -2105,8 +2105,11 @@ void flashkda_fwd_impl(
     if (block_repair) repair_args.repair_counts = conditioned_flags.data_ptr<int32_t>();
     auto finish_conditioned = [&] {
         if (conditioned && (!repair_in_serial || block_repair)) {
-            const float *initial_snapshot = (aggregate_prepared_flags || !conditioned_state.defined() || conditioned_state.numel() == 0)
-                ? nullptr : conditioned_state.data_ptr<float>();
+            const float *initial_snapshot =
+                (aggregate_prepared_flags || !conditioned_state.defined() ||
+                 conditioned_state.numel() == 0)
+                    ? nullptr
+                    : conditioned_state.data_ptr<float>();
             static constexpr int64_t measured_offsets[] =
                 {0, 5963, 13826, 22400, 32230, 32768};
             const bool repair_cache = !repair_args.value_guard && !repair_args.fla_normalization

@@ -1218,11 +1218,11 @@ def test_cp_sparse_tile_local_repair(monkeypatch, tokens, storage, trigger):
     from pla.prefill.flashkdapro import _C
 
     monkeypatch.setenv("PLA_FLASHKDA_VALUE_GUARD", "0")
-    monkeypatch.delenv("PLA_FLASHKDA_CP", raising=False)
+    monkeypatch.setenv("PLA_FLASHKDA_CP", "1")
     torch.manual_seed(20261209)
     heads, dim = 12, 128
     cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
-    plan = _C.flashkda_cp_plan(tokens, heads, cu, (0, tokens), True)
+    plan = _C.flashkda_cp_plan(tokens, heads, cu, (0, tokens), False)
     assert plan["engage"], f"expected CP to engage for T={tokens}, H={heads}"
 
     q, k, v = [torch.randn(tokens, heads, dim, dtype=torch.bfloat16) * 0.1 for _ in range(3)]
@@ -1242,7 +1242,9 @@ def test_cp_sparse_tile_local_repair(monkeypatch, tokens, storage, trigger):
             sl = slice(tile_idx * 16, (tile_idx + 1) * 16)
             beta[sl, head] = 100.0
 
-    raw_gate = -2.0
+    # Use weak decay (-8.0) for dense_ill_conditioned so injected tiles cross K1's ||L^2||_inf >= 1 guard
+    # (||L^2||_inf ~ 7.73 vs ~0.10 on unflagged tiles).
+    raw_gate = -8.0 if trigger == "dense_ill_conditioned" else -2.0
     g = torch.full((tokens, heads, dim), raw_gate, dtype=torch.bfloat16)
     initial = (torch.randn(1, heads, dim, dim) * 0.05).to(storage)
     check_heads = [0, 1, 3]
@@ -1277,6 +1279,9 @@ def test_cp_sparse_tile_local_repair(monkeypatch, tokens, storage, trigger):
 
     run_and_check("1")
     if tokens == 8000 and storage == torch.float32:
+        monkeypatch.setenv("PLA_FLASHKDA_CP", "0")
+        serial_plan = _C.flashkda_cp_plan(tokens, heads, cu, (0, tokens), False)
+        assert not serial_plan["engage"], "expected CP=0 to use serial path"
         run_and_check("0")
 
     # Verify CUDA Graph capture & replay with in-place state_pool on CP path.
