@@ -2025,7 +2025,8 @@ void flashkda_fwd_impl(
     // Qualified long grids already amortize the extra launches. Dense risk
     // must use the existing block repair instead of serializing whole heads.
     const bool block_repair = conditioned && !conditioned->value_guard &&
-        flashkda::conditioned_mma_enabled(*conditioned, repair_in_serial && long_serial_grid ? 0 : 2);
+        flashkda::conditioned_mma_enabled(*conditioned,
+            (cp.engage || (repair_in_serial && long_serial_grid)) ? 0 : 1);
     // Serial value slices load their own initial rows before publishing them.
     // Exact in-place state therefore needs neither a snapshot nor post-repair.
     aggregate_prepared_flags |= repair_in_serial;
@@ -2042,6 +2043,7 @@ void flashkda_fwd_impl(
     auto repair_args = conditioned ? *conditioned : flashkda::ConditionedArguments{};
     repair_args.nonempty = nonempty;
     repair_args.defer_repair = block_repair;
+    repair_args.sparse_mma_repair = block_repair && !repair_in_serial && !padded_raw;
     torch::Tensor prepared_keys, prepared_conditions;
     const int32_t* prepared_tile_prefix = nullptr;
     if (padded_raw) {
@@ -2103,7 +2105,7 @@ void flashkda_fwd_impl(
     if (block_repair) repair_args.repair_counts = conditioned_flags.data_ptr<int32_t>();
     auto finish_conditioned = [&] {
         if (conditioned && (!repair_in_serial || block_repair)) {
-            const float *initial_snapshot = aggregate_prepared_flags
+            const float *initial_snapshot = (aggregate_prepared_flags || !conditioned_state.defined() || conditioned_state.numel() == 0)
                 ? nullptr : conditioned_state.data_ptr<float>();
             static constexpr int64_t measured_offsets[] =
                 {0, 5963, 13826, 22400, 32230, 32768};
@@ -2116,6 +2118,11 @@ void flashkda_fwd_impl(
                        == flashkda::host_runtime::PpuArchitecture::kTc02
                 && cp_cu_count() == 39;
             if (block_repair) {
+                if (!repair_in_serial && padded_raw)
+                    flashkda::launch_conditioned_local_recurrence(
+                        repair_args, ws.data_ptr(), total_tiles, prepared_tile_prefix,
+                        conditioned_flags.data_ptr<int32_t>(), initial_snapshot,
+                        kr_layout == flashkda::KrWorkspaceLayout::kNormalRaw, stream);
                 flashkda::launch_conditioned_mma_snapshot(repair_args, ws.data_ptr(), total_tiles,
                     conditioned_flags.data_ptr<int32_t>(), stream, true);
                 flashkda::launch_conditioned_mma_recurrence(repair_args, ws.data_ptr(), total_tiles,

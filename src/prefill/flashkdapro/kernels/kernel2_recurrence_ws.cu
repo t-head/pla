@@ -28,9 +28,10 @@ struct RawInput {
     alignas(128) float beta[16];
     int condition;
 };
-template <int Rows, int Stages> struct SharedStorage : OutputStorage<Rows, Stages> {
+template <int Rows, int Stages, bool PreswizzledKr = false> struct SharedStorage : OutputStorage<Rows, Stages> {
     struct CombinedInput {
-        AiuTile<BF16, 48, 64, 2> kq;
+        AiuTile<BF16, PreswizzledKr ? 32 : 48, 64, 2> kq;
+        alignas(128) BF16 kr[PreswizzledKr ? 16 * 128 : 1];
         AiuTile<BF16, 16, 64, (Rows + 63) / 64> v;
     };
     // Preserve the active raw FP32 stage layout and its 1 KiB TSM grouping.
@@ -54,6 +55,7 @@ struct Arguments {
     BF16 const *v, *ws;
     BF16 *out;
     void const *initial;
+    float const *initial_snapshot = nullptr;
     void *final;
     int32_t const *input_indices, *output_indices, *cu, *tile_prefix, *direct_requests;
     int tokens, heads, sequences, tiles;
@@ -181,7 +183,8 @@ __global__ void prepare_mma_repair(ConditionedArguments a, BF16* workspace,
 // Each MMA warp owns 16 value rows. State stays in A fragments; as_B() changes
 // only the register view for Q @ S^T and O @ residual^T. One dedicated warp
 // fills the next shared stages while the consumers advance the recurrence.
-template <int Rows, int Stages> using RecurrenceStorage = SharedStorage<Rows, Stages>;
+template <int Rows, int Stages, bool PreswizzledKr = false>
+using RecurrenceStorage = SharedStorage<Rows, Stages, PreswizzledKr>;
 
 CUTE_DEVICE int serial_tile_base(const Arguments& a, int seq, int bos, int eos) {
     int tile_base = 0;
@@ -196,8 +199,9 @@ CUTE_DEVICE int serial_tile_base(const Arguments& a, int seq, int bos, int eos) 
     return tile_base;
 }
 
-template <int Rows, int Stages, int PublicState = -1, bool Track = false, bool LocalRepair = false>
-CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& sm, int seq, int value_slice,
+template <int Rows, int Stages, int PublicState = -1, bool Track = false, bool LocalRepair = false,
+          bool PreswizzledKr = false>
+CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages, PreswizzledKr>& sm, int seq, int value_slice,
                                  const TrackState* track = nullptr) {
 #if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 150
     using namespace cute;
@@ -208,7 +212,7 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
     const bool has_final = PublicState >= 0 || a.final != nullptr;
     constexpr int Workers = Rows / 16;
     constexpr int KeyRows = 32;
-    constexpr int PreparedRows = KeyRows + 16;
+    constexpr int PreparedRows = PreswizzledKr ? KeyRows : (KeyRows + 16);
     static_assert(WS_OFF_KR_U == 32 * 128);
     int const tid = threadIdx.x;
     int const lane = tid % 32;
@@ -294,7 +298,7 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
     AC master[8];
     // Stage public states cooperatively before the input pipeline reuses the
     // same storage. Unaligned views keep the elementwise loading path.
-    const bool staged_initial =
+    const bool staged_initial = !a.initial_snapshot &&
         has_initial && !public_state_fp32 && input_slot >= 0 && (reinterpret_cast<uintptr_t>(a.initial) & 127) == 0;
     if (staged_initial) {
         if (warp == 0) {
@@ -313,7 +317,7 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
             for (int k = 0; k < 8; ++k)
                 TsmOps<Rows,64,2>::load_a(&state[k](0),base,k,worker*16);
         }
-    } else if (has_initial && !public_state_fp32 && input_slot >= 0 &&
+    } else if (!a.initial_snapshot && has_initial && !public_state_fp32 && input_slot >= 0 &&
                (reinterpret_cast<uintptr_t>(a.initial) & 15) == 0) {
         const int64_t base = (int64_t(input_slot) * a.heads + head) * 128 * 128
             + int64_t(dv_cta) * 128;
@@ -335,7 +339,7 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
             }
         }
     } else {
-        if (warp < Workers && has_initial && public_state_fp32 && input_slot >= 0 &&
+        if (!a.initial_snapshot && warp < Workers && has_initial && public_state_fp32 && input_slot >= 0 &&
             (reinterpret_cast<uintptr_t>(a.initial) & 7) == 0) {
             // A/C fragment value pairs occupy adjacent columns. Load aligned
             // public FP32 pairs directly and retain the same BF16 rounding.
@@ -361,7 +365,11 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                         int64_t const off =
                             (int64_t(input_slot) * a.heads + head) * 128 * 128 + int64_t(dv + c.m) * 128 + k * 16 + c.n;
                         float x = 0.f;
-                        if (has_initial && input_slot >= 0) {
+                        if (a.initial_snapshot) {
+                            const int64_t snap_off = (int64_t(seq) * a.heads + head) * 128 * 128
+                                + int64_t(dv + c.m) * 128 + k * 16 + c.n;
+                            x = a.initial_snapshot[snap_off];
+                        } else if (has_initial && input_slot >= 0) {
                             x = public_state_fp32 ? static_cast<float const*>(a.initial)[off]
                                                   : float(static_cast<BF16 const*>(a.initial)[off]);
                         }
@@ -380,8 +388,14 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                     const auto c = frag_coord_mn(lane, j);
                     const int64_t off = (int64_t(input_slot) * a.heads + head) * 128 * 128
                         + int64_t(dv + c.m) * 128 + k * 16 + c.n;
-                    master[k](j) = has_initial && public_state_fp32 && input_slot >= 0
-                        ? static_cast<const float*>(a.initial)[off] : float(state[k](j));
+                    if (a.initial_snapshot) {
+                        const int64_t snap_off = (int64_t(seq) * a.heads + head) * 128 * 128
+                            + int64_t(dv + c.m) * 128 + k * 16 + c.n;
+                        master[k](j) = a.initial_snapshot[snap_off];
+                    } else {
+                        master[k](j) = has_initial && public_state_fp32 && input_slot >= 0
+                            ? static_cast<const float*>(a.initial)[off] : float(state[k](j));
+                    }
                 }
             }
         }
@@ -431,6 +445,8 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
             } else {
                 lkq.init(slot, PreparedRows, 128, 128);
                 lkq.load(z.input.kq.data(), 0);
+                if constexpr (PreswizzledKr)
+                    cp_async_contiguous<32>(z.input.kr, slot + WS_OFF_KR_U, 16 * 128 * sizeof(BF16), lane);
             }
             { lv.load(z.input.v.data(), bos + 16 * t); }
             { cp_async_tile<16, 16, 24, 32>(z.mqk, slot + WS_OFF_MQK_U, 16, 16, lane); }
@@ -548,7 +564,20 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                 CUTE_UNROLL
                 for (int k = 0; k < 8; ++k) {
                     BF w;
-                    TsmOps<PreparedRows, 64, 2>::load_bt(&w(0), kqbase, k, KeyRows);
+                    if constexpr (PreswizzledKr) {
+                        using TsmKrBT = cute::PPU0015_TSM_LD_SWZL<
+                            BF16, 16, 32, /*Swap=*/true, /*Trans=*/true, /*InstNum=*/1>;
+                        int bfrag[4] = {0, 0, 0, 0};
+                        TsmKrBT::copy(bfrag,
+                                      reinterpret_cast<void*>(flashkda::k2_swzl_read_base(z.input.kr)),
+                                      /*coord_h=*/0, /*coord_w=*/(k & 1) * 16,
+                                      /*cube_in_stage=*/0, /*stage=*/k >> 1);
+                        auto w_words = cute::recast<int>(w);
+                        CUTE_UNROLL
+                        for (int i = 0; i < 4; ++i) w_words(i) = bfrag[i];
+                    } else {
+                        TsmOps<PreparedRows, 64, 2>::load_bt(&w(0), kqbase, k, KeyRows);
+                    }
                     AC delta;
                     clear(delta);
                     cute::gemm(thr, residual, w, delta);
@@ -742,7 +771,7 @@ __global__ __launch_bounds__(128, 4) void short_precision(Arguments const a) {
 }
 
 // Tracking and sparse repair share one local FP32 recurrence implementation.
-template <int Rows = 32, bool Split = false, bool Track = true>
+template <int Rows = 32, bool Split = false, bool Track = true, bool PreswizzledKr = false>
 __global__ void local_recurrence(Arguments a, TrackState track) {
     if constexpr (!Track) {
         const int seq = blockIdx.x;
@@ -754,8 +783,9 @@ __global__ void local_recurrence(Arguments a, TrackState track) {
     }
     if constexpr (Split)
         if (conditioned::mma_repair_selected(a.repair, a.repair_flags, blockIdx.x, blockIdx.y)) return;
-    __shared__ RecurrenceStorage<Rows, 2> sm;
-    recurrence_body<Rows, 2, -1, Track, !Track>(a, sm, blockIdx.x, blockIdx.z, Track ? &track : nullptr);
+    __shared__ RecurrenceStorage<Rows, 2, PreswizzledKr> sm;
+    recurrence_body<Rows, 2, -1, Track, !Track, PreswizzledKr>(
+        a, sm, blockIdx.x, blockIdx.z, Track ? &track : nullptr);
 }
 } // namespace flashkda_bf16
 
@@ -814,6 +844,39 @@ void flashkda::launch_conditioned_mma_recurrence(ConditionedArguments a, const v
     else if (rows == 64) launch(cute::Int<64>{});
     else if (rows == 128) launch(cute::Int<128>{});
     else launch(cute::Int<32>{});
+}
+
+void flashkda::launch_conditioned_local_recurrence(
+    ConditionedArguments a, const void* ws, int tiles, const int32_t* prefix,
+    const int32_t* counts, const float* snapshot, bool preswizzled_kr, hggcStream_t stream) {
+    flashkda_bf16::Arguments args{};
+    args.v = static_cast<const cutlass::bfloat16_t*>(a.v);
+    args.ws = static_cast<const cutlass::bfloat16_t*>(ws);
+    args.out = static_cast<cutlass::bfloat16_t*>(a.out);
+    args.initial = a.initial_state;
+    args.initial_snapshot = snapshot;
+    args.final = a.final_state;
+    args.input_indices = a.indices;
+    args.output_indices = a.indices;
+    args.cu = a.cu;
+    args.tokens = a.tokens;
+    args.heads = a.heads;
+    args.sequences = a.sequences;
+    args.tiles = tiles;
+    args.v_stride = a.v_stride;
+    args.fp32 = a.state_fp32;
+    args.repair = a;
+    args.tile_prefix = prefix;
+    args.repair_flags = const_cast<int32_t*>(counts);
+    constexpr int Rows = 16;
+    const dim3 grid(a.sequences, a.heads, 128 / Rows);
+    constexpr int Threads = 32 * (Rows / 16 + 2);
+    if (preswizzled_kr)
+        flashkda_bf16::local_recurrence<Rows, true, false, true>
+            <<<grid, Threads, 0, stream>>>(args, {});
+    else
+        flashkda_bf16::local_recurrence<Rows, true, false, false>
+            <<<grid, Threads, 0, stream>>>(args, {});
 }
 
 void launch_flashkda_tracked_serial(const flashkda::ConditionedArguments& repair, const void* ws, int tiles,
@@ -944,6 +1007,6 @@ void launch_flashkda_fp32_serial(
     a.repair_flags = repair.defer_repair ? repair.repair_counts : nullptr;
     launch_serial_pipeline<>(a, stream);
     if (repair.defer_repair)
-        flashkda_bf16::local_recurrence<32, false, false>
+        flashkda_bf16::local_recurrence<32, true, false>
             <<<dim3(sequences, heads, 4), 128, 0, stream>>>(a, {});
 }

@@ -29,7 +29,7 @@ __device__ __forceinline__ bool mma_repair_selected(
     const ConditionedArguments& a, const int32_t* counts, int seq, int head) {
     const int begin = a.cu ? a.cu[seq] : seq * (a.tokens / a.sequences);
     const int end = a.cu ? a.cu[seq + 1] : (seq + 1) * (a.tokens / a.sequences);
-    return dense_mma_repair(int64_t(end) - begin, counts[seq * a.heads + head]);
+    return mma_repair_handles(a, int64_t(end) - begin, counts[seq * a.heads + head]);
 }
 
 template <class Fragment>

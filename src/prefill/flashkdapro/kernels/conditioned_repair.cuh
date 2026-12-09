@@ -46,6 +46,13 @@ __device__ __forceinline__ bool dense_mma_repair(int64_t length, int count) {
     return length > KDA_DIRECT_MAX_TOKENS && count >= 1 + (length - 1) / (16 * 32);
 }
 
+__device__ __forceinline__ bool mma_repair_handles(
+    const ConditionedArguments& a, int64_t length, int count) {
+    return a.sparse_mma_repair
+        ? (length > KDA_DIRECT_MAX_TOKENS && count > 0)
+        : dense_mma_repair(length, count);
+}
+
 __device__ __forceinline__ double warp_sum(double value) {
     #pragma unroll
     for (int offset = 16; offset; offset >>= 1)
