@@ -1100,8 +1100,18 @@ def test_serial_mixed_batch_graph(monkeypatch, state_dtype, packed, sequences):
 @pytest.mark.parametrize("lengths", [(0, 65, 33), (257, 0, 161)])
 @pytest.mark.parametrize("indexed", [False, True])
 def test_dense_weak_gate(state_dtype, raw_gate, raw_beta, lengths, indexed):
+    _check_dense_weak_gate(state_dtype, raw_gate, raw_beta, lengths, indexed)
+
+
+def test_indexed_h6_two_request_recurrence():
+    """Check the value and key split on an uneven TC02 Kimi TP16 batch."""
+    _check_dense_weak_gate(torch.float32, -12., 0., (121, 799), True, heads=6, packed=True)
+
+
+def _check_dense_weak_gate(state_dtype, raw_gate, raw_beta, lengths, indexed,
+                           *, heads=5, packed=False):
     torch.manual_seed(231123)
-    heads, dim = 5, 128
+    dim = 128
     total = sum(lengths)
     q, k, v = [torch.randn(total, heads, dim, dtype=torch.bfloat16) * .2 for _ in range(3)]
     gate = torch.full_like(q, raw_gate)
@@ -1117,40 +1127,47 @@ def test_dense_weak_gate(state_dtype, raw_gate, raw_beta, lengths, indexed):
     expected_out, expected_state = _reference(q64, k64, v64, initial, offsets, decay, beta64)
     q, k, v, gate, beta, a_log, dt_bias, initial = [
         x.cuda() for x in (q, k, v, gate, beta, a_log, dt_bias, initial)]
+    if packed:
+        # The serving path passes views into a shared token-strided QKV buffer.
+        q, k, v = torch.stack((q, k, v), dim=1).unbind(1)
     out, final = torch.empty_like(v), torch.empty_like(initial)
     kwargs = dict(cu_seqlens=torch.tensor(offsets, device="cuda", dtype=torch.int32),
                   raw_cu_seqlens=tuple(offsets), )
+
+    def check_result(final_state):
+        actual_out, actual_state = out.cpu().double(), final_state.cpu().double()
+        for seq, (start, end) in enumerate(zip(offsets, offsets[1:])):
+            _assert_relative(actual_state[seq], expected_state[seq], (1, 2))
+            if start < end:
+                _assert_relative(actual_out[start:end], expected_out[start:end], (0, 2))
+            else:
+                torch.testing.assert_close(actual_state[seq], initial_before[seq].double(),
+                                           atol=0, rtol=0)
+
     if indexed:
         pool = torch.randn(6, heads, dim, dim, device="cuda", dtype=state_dtype)
-        indices = torch.tensor([4, 2, 3], device="cuda", dtype=torch.int32)
+        used_slots = (4, 2, 3)[:len(lengths)]
+        unused_slots = [slot for slot in range(pool.size(0)) if slot not in used_slots]
+        indices = torch.tensor(used_slots, device="cuda", dtype=torch.int32)
         pool[indices.long()] = initial
         before = pool.clone()
         kwargs.update(state_pool=pool, state_indices=indices)
         flashkda_fwd(q, k, v, gate, beta, a_log, dt_bias, out, **kwargs)
+        check_result(pool[indices.long()])
+        torch.testing.assert_close(pool[unused_slots], before[unused_slots], atol=0, rtol=0)
         pool.copy_(before)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             flashkda_fwd(q, k, v, gate, beta, a_log, dt_bias, out, **kwargs)
         pool.copy_(before)
+        out.fill_(float("nan"))
         graph.replay()
         final = pool[indices.long()]
-        torch.testing.assert_close(pool[[0, 1, 5]], before[[0, 1, 5]], atol=0, rtol=0)
+        torch.testing.assert_close(pool[unused_slots], before[unused_slots], atol=0, rtol=0)
     else:
         flashkda_fwd(q, k, v, gate, beta, a_log, dt_bias, out,
                      initial_state=initial, final_state=final, **kwargs)
-    torch.cuda.synchronize()
-    # Match the existing random-prefill 2.5% RMS criterion for each sequence/head.
-    actual_out, actual_state = out.cpu().double(), final.cpu().double()
-    for seq, length in enumerate(lengths):
-        pairs = [(actual_state[seq], expected_state[seq], (1, 2))]
-        if length:
-            sl = slice(offsets[seq], offsets[seq + 1])
-            pairs.append((actual_out[sl], expected_out[sl], (0, 2)))
-        for actual, expected, dims in pairs:
-            _assert_relative(actual, expected, dims)
-    for seq, length in enumerate(lengths):
-        if not length:
-            torch.testing.assert_close(final[seq].cpu(), initial_before[seq], atol=0, rtol=0)
+    check_result(final)
     torch.testing.assert_close(initial.cpu(), initial_before, atol=0, rtol=0)
 
 
