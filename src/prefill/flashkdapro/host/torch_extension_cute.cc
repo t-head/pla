@@ -2074,7 +2074,7 @@ void flashkda_fwd_impl(
     // must use the existing block repair instead of serializing whole heads.
     const bool block_repair = conditioned && !conditioned->value_guard &&
         flashkda::conditioned_mma_enabled(*conditioned,
-            (cp.engage || (repair_in_serial && long_serial_grid)) ? 0 : 1);
+            (repair_in_serial && long_serial_grid) ? 0 : 1);
     // Serial value slices load their own initial rows before publishing them.
     // Exact in-place state therefore needs neither a snapshot nor post-repair.
     aggregate_prepared_flags |= repair_in_serial;

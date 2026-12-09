@@ -1607,6 +1607,56 @@ def test_output_offset_view(monkeypatch, tracking, offset):
     assert torch.all(storage[:offset] == -11) and torch.all(storage[offset + v.numel():] == -11)
 
 
+def _assert_tile_flags_k1_guard(monkeypatch, k_tile, b_tile, raw_gate, dim):
+    """Deterministically assert that (k_tile, b_tile, raw_gate) triggers K1's repair guard."""
+    with monkeypatch.context() as mp:
+        mp.setenv("PLA_FLASHKDA_VALUE_GUARD", "0")
+        mp.setenv("PLA_FLASHKDA_CP", "0")
+        tokens, heads = 128, 3
+        q = torch.zeros(tokens, heads, dim, dtype=torch.bfloat16)
+        q[0, :, :64] = 1.0
+        q[0, :, 64:] = -1.0
+        k = torch.randn(tokens, heads, dim, dtype=torch.bfloat16)
+        k[16:32] = k_tile.unsqueeze(1).expand(16, heads, dim)
+        v = torch.zeros(tokens, heads, dim, dtype=torch.bfloat16)
+        beta = torch.full((tokens, heads), -100.0, dtype=torch.bfloat16)
+        beta[16:32] = b_tile.unsqueeze(1).expand(16, heads)
+        initial = torch.ones(1, heads, dim, dim, dtype=torch.float32)
+        initial[..., :64] = 1.003
+        q, k, v, beta, initial = [x.cuda() for x in (q, k, v, beta, initial)]
+        gate = torch.full_like(q, raw_gate)
+        alog = torch.zeros(heads, device="cuda")
+        bias = torch.zeros(heads, dim, device="cuda")
+        out = torch.empty_like(v)
+        final = torch.empty_like(initial)
+        cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
+        flashkda_fwd(
+            q, k, v, gate, beta, alog, bias, out,
+            initial_state=initial, final_state=final, cu_seqlens=cu, raw_cu_seqlens=(0, tokens),
+        )
+        torch.cuda.synchronize()
+        probe = out[0, :, 0].abs().cpu()
+        assert float(probe.min()) > 5e-4, (
+            f"injected tile did not trigger K1 repair guard (probe={probe.tolist()})"
+        )
+
+
+def _measure_cuda_ms(fn, warmup=1, iters=3):
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize()
+    times = []
+    for _ in range(iters):
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        fn()
+        end.record()
+        torch.cuda.synchronize()
+        times.append(start.elapsed_time(end))
+    return sorted(times)[len(times) // 2]
+
+
 @pytest.mark.parametrize("tokens", [8000, 8192])
 @pytest.mark.parametrize("storage", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("trigger", ["dense_ill_conditioned", "saturated_beta"])
@@ -1635,13 +1685,17 @@ def test_cp_sparse_tile_local_repair(monkeypatch, tokens, storage, trigger):
             k[sl, head] = k_tile
             beta[sl, head] = b_tile
     else:
+        k_tile = torch.randn(16, dim, dtype=torch.bfloat16) * 0.1
+        b_tile = torch.full((16,), 100.0, dtype=torch.bfloat16)
         for head, tile_idx in ((0, 77), (3, 120), (3, 305)):
             sl = slice(tile_idx * 16, (tile_idx + 1) * 16)
-            beta[sl, head] = 100.0
+            k[sl, head] = k_tile
+            beta[sl, head] = b_tile
 
     # Use weak decay (-8.0) for dense_ill_conditioned so injected tiles cross K1's inverse
     # conditioning guard (||inv||_inf ~ 9.95 >= 6.0, ||I+L||_inf * ||inv||_inf ~ 155.5 >= 64.0).
     raw_gate = -8.0 if trigger == "dense_ill_conditioned" else -2.0
+    _assert_tile_flags_k1_guard(monkeypatch, k_tile, b_tile, raw_gate, dim)
     g = torch.full((tokens, heads, dim), raw_gate, dtype=torch.bfloat16)
     initial = (torch.randn(1, heads, dim, dim) * 0.05).to(storage)
     check_heads = [0, 1, 3]
@@ -1698,17 +1752,39 @@ def test_cp_sparse_tile_local_repair(monkeypatch, tokens, storage, trigger):
     _assert_relative(pool[1:2, check_heads].cpu().double(), expected_state, (2, 3))
     torch.testing.assert_close(pool[[0, 2]], before[[0, 2]], atol=0, rtol=0)
 
+    # Guard against regression back to the ~34 ms scalar repair_kernel cliff.
+    if storage == torch.float32:
+        fast_ms = _measure_cuda_ms(lambda: (pool.copy_(before), graph.replay()))
+        monkeypatch.setenv("PLA_FLASHKDA_VALUE_GUARD", "1")
+        scalar_ms = _measure_cuda_ms(
+            lambda: (
+                pool.copy_(before),
+                flashkda_fwd(
+                    q_d, k_d, v_d, g_d, beta_d, alog, bias, out,
+                    state_pool=pool, state_indices=slots, cu_seqlens=cu, raw_cu_seqlens=(0, tokens),
+                ),
+            ),
+            warmup=0,
+            iters=1,
+        )
+        assert fast_ms < scalar_ms * 0.35, (
+            f"expected local_recurrence fast path (got fast={fast_ms:.2f}ms vs scalar={scalar_ms:.2f}ms)"
+        )
+
 
 @pytest.mark.parametrize("storage", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("trigger", ["dense_ill_conditioned", "saturated_beta"])
 @pytest.mark.parametrize("mode", ["cp_fp16_varlen", "fixed_len"])
 def test_cp_sparse_tile_non_padded_mma_repair(monkeypatch, storage, trigger, mode):
-    """Non-padded_raw CP routes sparse risky heads through MMA repair in eager and Graph."""
+    """Non-padded_raw routes sparse risky heads through sparse MMA repair in eager and Graph."""
     from pla.prefill.flashkdapro import _C
 
     monkeypatch.setenv("PLA_FLASHKDA_VALUE_GUARD", "0")
-    monkeypatch.setenv("PLA_FLASHKDA_CP", "1" if mode == "cp_fp16_varlen" else "2")
+    monkeypatch.setenv("PLA_FLASHKDA_CP", "1" if mode == "cp_fp16_varlen" else "0")
     monkeypatch.setenv("PLA_FLASHKDA_CP_STATE_FP16", "1" if mode == "cp_fp16_varlen" else "0")
+    for k_env in ("PLA_FLASHKDA_K1_THREADS", "PLA_FLASHKDA_K2_NOWS",
+                  "PLA_FLASHKDA_K2_DVSPLIT", "PLA_FLASHKDA_K2_DKSPLIT", "PLA_FLASHKDA_K2_DKLEADER"):
+        monkeypatch.delenv(k_env, raising=False)
     torch.manual_seed(20261209)
     tokens, heads, dim = 8192, 12, 128
     cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
@@ -1716,7 +1792,10 @@ def test_cp_sparse_tile_non_padded_mma_repair(monkeypatch, storage, trigger, mod
         tokens, heads, cu if mode == "cp_fp16_varlen" else None,
         (0, tokens) if mode == "cp_fp16_varlen" else None, False,
     )
-    assert plan["engage"], f"expected CP to engage for mode={mode}, T={tokens}, H={heads}"
+    if mode == "cp_fp16_varlen":
+        assert plan["engage"], f"expected CP to engage for mode={mode}, T={tokens}, H={heads}"
+    else:
+        assert not plan["engage"], "expected CP disabled for fixed_len kNormalAffineP route"
 
     q, k, v = [torch.randn(tokens, heads, dim, dtype=torch.bfloat16) * 0.1 for _ in range(3)]
     beta = torch.zeros(tokens, heads, dtype=torch.bfloat16)
@@ -1730,11 +1809,15 @@ def test_cp_sparse_tile_non_padded_mma_repair(monkeypatch, storage, trigger, mod
             k[sl, head] = k_tile
             beta[sl, head] = b_tile
     else:
+        k_tile = torch.randn(16, dim, dtype=torch.bfloat16) * 0.1
+        b_tile = torch.full((16,), 100.0, dtype=torch.bfloat16)
         for head, tile_idx in ((0, 77), (3, 120), (3, 305)):
             sl = slice(tile_idx * 16, (tile_idx + 1) * 16)
-            beta[sl, head] = 100.0
+            k[sl, head] = k_tile
+            beta[sl, head] = b_tile
 
     raw_gate = -8.0 if trigger == "dense_ill_conditioned" else -2.0
+    _assert_tile_flags_k1_guard(monkeypatch, k_tile, b_tile, raw_gate, dim)
     g = torch.full((tokens, heads, dim), raw_gate, dtype=torch.bfloat16)
     initial = (torch.randn(1, heads, dim, dim) * 0.05).to(storage)
     check_heads = [0, 1, 3]
@@ -1787,3 +1870,17 @@ def test_cp_sparse_tile_non_padded_mma_repair(monkeypatch, storage, trigger, mod
     _assert_relative(out[:, check_heads].cpu().double(), expected_out, (0, 2))
     _assert_relative(pool[1:2, check_heads].cpu().double(), expected_state, (2, 3))
     torch.testing.assert_close(pool[[0, 2]], before[[0, 2]], atol=0, rtol=0)
+
+    # Guard against regression back to the ~34 ms scalar repair_kernel cliff.
+    if storage == torch.float32:
+        fast_ms = _measure_cuda_ms(lambda: (pool.copy_(before), graph.replay()))
+        monkeypatch.setenv("PLA_FLASHKDA_VALUE_GUARD", "1")
+        scalar_ms = _measure_cuda_ms(
+            lambda: (pool.copy_(before), invoke(pool, out)),
+            warmup=0,
+            iters=1,
+        )
+        assert fast_ms < scalar_ms * 0.35, (
+            f"expected sparse MMA repair fast path for mode={mode} "
+            f"(got fast={fast_ms:.2f}ms vs scalar={scalar_ms:.2f}ms)"
+        )
