@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // PPU1.5 fixed-length cached update. One warp owns 16 V rows and keeps
 // its projections and forward substitution in TensorCell fragments.
+#include "pla_sdk_builtins.h"
 template <bool OperandA, int T, class Fragment>
 __device__ __forceinline__ void register_load_qk(Fragment& out, const BF* base, int lane) {
   if constexpr (T==1) {
@@ -41,7 +42,7 @@ __device__ __forceinline__ void register_load_t4_pair(A& a,B& b,const BF* qk,int
 }
 
 __device__ __forceinline__ uint32_t register_pack(BF first, BF second) {
-  return uint32_t(__bfloat16_as_ushort(first))|(uint32_t(__bfloat16_as_ushort(second))<<16);
+  return uint32_t(PLA_BF16_AS_USHORT(first))|(uint32_t(PLA_BF16_AS_USHORT(second))<<16);
 }
 
 template <class Fragment>
@@ -159,7 +160,7 @@ __global__ __launch_bounds__(2*TileV) void cached_register_tensor(Params p) {
     cached_bulk_bf16(old_k,static_cast<const BF*>(p.keys.data)+kb,K,count,K,L,0,p.keys.stride[2]);
     cached_bulk_bf16(old_u,static_cast<const BF*>(p.values.data)+ub,V,count,TileV,L,vbase,p.values.stride[2]);
   }
-  if (copies_state || copies_history) __pipeline_commit();
+  if (copies_state || copies_history) PLA_PIPE_COMMIT();
 
   if constexpr (StagedSplit) {
     #pragma unroll 2
@@ -230,7 +231,7 @@ __global__ __launch_bounds__(2*TileV) void cached_register_tensor(Params p) {
     input0=input[0];
     input1=input[8];
   }
-  if (copies_state || copies_history) __pipeline_wait_prior(0);
+  if (copies_state || copies_history) PLA_PIPE_WAIT_PRIOR(0);
   if constexpr (Warps==1) __syncwarp();
   else __syncthreads();
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // B1/H1 BF16 T4 with one checkpoint and one history slot. The consumer
 // warps prepare their operands while producer warps stage the pool.
+#include "pla_sdk_builtins.h"
 template <int TileV, int Helpers, int Unroll, bool ReuseQk, bool PrepareFold, bool Hoist, bool HvFast, bool PackedMeta, bool DelayNull, class Params>
 __global__ __launch_bounds__(2*TileV+32*Helpers) void cached_t4_broadcast(Params p) {
   constexpr int K=128,V=128,L=16,T=4,WarpV=16,Warps=TileV/WarpV;
@@ -25,8 +26,8 @@ __global__ __launch_bounds__(2*TileV+32*Helpers) void cached_t4_broadcast(Params
     register_normalize<T,Warps>(p,qk,0,0,warp,lane);
   } else if (warp==StateWarp) {
     cached_bulk_bf16(state_tile,state,K,TileV,K,TileV,0,K);
-    __pipeline_commit();
-    __pipeline_wait_prior(0);
+    PLA_PIPE_COMMIT();
+    PLA_PIPE_WAIT_PRIOR(0);
   } else {
     const int count=static_cast<const int32_t*>(p.lengths.data)[0];
     const int bank=static_cast<const int32_t*>(p.buffers.data)[0];
@@ -52,7 +53,7 @@ __global__ __launch_bounds__(2*TileV+32*Helpers) void cached_t4_broadcast(Params
                          K,count,K,L,0,p.keys.stride[2]);
         cached_bulk_bf16(old_u,static_cast<const BF*>(p.values.data)+bank*p.values.stride[1]+hv*V,
                          V,count,TileV,L,vbase,p.values.stride[2]);
-        __pipeline_commit();
+        PLA_PIPE_COMMIT();
       }
       if (warp==GateWarp) {
         const float old=lane<count ? read<float>(p.gates,bank*p.gates.stride[1]+hv*L+lane) : 0.f;
@@ -81,7 +82,7 @@ __global__ __launch_bounds__(2*TileV+32*Helpers) void cached_t4_broadcast(Params
         if (lane<T*T) new_decay[lane]=expf(target-source);
         if (lane==0) origin=start;
       }
-      if (copies) __pipeline_wait_prior(0);
+      if (copies) PLA_PIPE_WAIT_PRIOR(0);
     }
     if constexpr (DelayNull) {
       if (warp==GateWarp) {

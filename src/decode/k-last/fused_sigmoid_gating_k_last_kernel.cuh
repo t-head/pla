@@ -31,6 +31,7 @@
  */
 
 #pragma once
+#include "pla_sdk_builtins.h"
 
 #include <hggc_runtime.h>
 #include <hggc_fp16.h>
@@ -99,8 +100,8 @@ __device__ __forceinline__ void k_last_store_state4(state_t* ptr, float4 value) 
         *reinterpret_cast<float4*>(ptr) = value;
 #endif
     } else {
-        __ppu_bfloat162 lo = __float22bfloat162_rn(make_float2(value.x, value.y));
-        __ppu_bfloat162 hi = __float22bfloat162_rn(make_float2(value.z, value.w));
+        __ppu_bfloat162 lo = PLA_FLOAT22BF162_RN(make_float2(value.x, value.y));
+        __ppu_bfloat162 hi = PLA_FLOAT22BF162_RN(make_float2(value.z, value.w));
         uint2 packed = make_uint2(*reinterpret_cast<uint32_t*>(&lo),
                                  *reinterpret_cast<uint32_t*>(&hi));
 #ifdef __HGGC_ARCH__
@@ -1142,10 +1143,10 @@ __device__ __forceinline__ void store_float4_global_cg(float *ptr, float4 value)
 
 template <bool CacheGlobal = false>
 __device__ __forceinline__ void store_bf16_state8_global(BF16 *ptr, float4 lo, float4 hi) {
-    __ppu_bfloat162 x0 = __floats2bfloat162_rn(lo.x, lo.y);
-    __ppu_bfloat162 x1 = __floats2bfloat162_rn(lo.z, lo.w);
-    __ppu_bfloat162 x2 = __floats2bfloat162_rn(hi.x, hi.y);
-    __ppu_bfloat162 x3 = __floats2bfloat162_rn(hi.z, hi.w);
+    __ppu_bfloat162 x0 = PLA_FLOATS2BF162_RN(lo.x, lo.y);
+    __ppu_bfloat162 x1 = PLA_FLOATS2BF162_RN(lo.z, lo.w);
+    __ppu_bfloat162 x2 = PLA_FLOATS2BF162_RN(hi.x, hi.y);
+    __ppu_bfloat162 x3 = PLA_FLOATS2BF162_RN(hi.z, hi.w);
     uint4 raw = make_uint4(*reinterpret_cast<uint32_t *>(&x0), *reinterpret_cast<uint32_t *>(&x1),
                            *reinterpret_cast<uint32_t *>(&x2), *reinterpret_cast<uint32_t *>(&x3));
     if constexpr (CacheGlobal) __stcg(reinterpret_cast<uint4 *>(ptr), raw);
