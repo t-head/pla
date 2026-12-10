@@ -3,12 +3,15 @@ name: PLA temporary wheel upload
 # Build a wheel on each PPU board, run the functional check-in suite, then
 # publish the wheels to a temporary directory. Publishing is gated on the
 # suite and on an explicit dispatch input; a failed run keeps the wheel as a
-# build artifact only. Requires RELEASE_USERNAME / RELEASE_TOKEN secrets
+# build artifact only.
+# The build defaults to the triggering ref; target_ref builds a PR URL, a
+# branch name, a tag or a commit id instead.
+# Requires RELEASE_USERNAME / RELEASE_TOKEN secrets
 # (TEMPLATE_TOKEN for private templates).
 on:
   schedule:
-    # Staggered from the DeepGEMM temporary upload nightly to avoid fighting
-    # over the same board pool.
+    # Nightlies for the temporary wheel pipelines are staggered to avoid
+    # fighting over the same board pool.
     - cron: '30 13 * * *'
   workflow_dispatch:
     inputs:
@@ -17,6 +20,11 @@ on:
         required: false
         type: string
         default: '["ZW-M890P"]'
+      target_ref:
+        description: "PR URL, branch name, tag or commit id. Empty builds the triggering ref."
+        required: false
+        type: string
+        default: ''
       push:
         description: "Whether to trigger the temporary wheel upload job"
         required: false
@@ -27,7 +35,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: pla-ut-upload-tmp-${{ github.ref }}
+  group: pla-ut-upload-tmp-${{ inputs.target_ref || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -71,18 +79,66 @@ jobs:
           # commit, branch and any tag pointing at it.
           fetch-depth: 0
           persist-credentials: false
-      - name: Record source information used for the build
+      - name: Resolve target ref and record source information used for the build
         id: source
         shell: bash
         env:
           SOURCE_REPO: ${{ github.repository }}
+          # Passed through env so the raw input never lands in the script text.
+          TARGET_REF_INPUT: ${{ inputs.target_ref }}
         run: |
           set -euo pipefail
+          # Accepted forms: PR URL / branch / tag / commit id. Empty keeps the
+          # triggering ref, which is what the checkout holds by default.
+          raw="${TARGET_REF_INPUT//[[:space:]]/}"
+          # Drop a pasted ?query/#fragment before validating.
+          raw="${raw%%[?#]*}"
+          branch=""
+          if [[ -z "$raw" ]]; then
+            commit="$(git rev-parse --verify "HEAD^{commit}")"
+            branch="$(git symbolic-ref --quiet --short HEAD || true)"
+          else
+            # Whitelist: the value is reused as a git ref below.
+            if [[ ! "$raw" =~ ^[A-Za-z0-9][A-Za-z0-9._/@:+-]*$ ]]; then
+              echo "::error::Unsupported target_ref '$TARGET_REF_INPUT': expected a PR URL, branch name, tag or commit id"
+              exit 1
+            fi
+            case "$raw" in
+              *'/pull/'*)
+                # PR URL: keep only the number, dropping /files and any suffix.
+                num="${raw#*/pull/}"
+                num="${num%%[!0-9]*}"
+                [[ "$num" =~ ^[0-9]+$ ]] || { echo "::error::Cannot read a PR number from '$raw'"; exit 1; }
+                # PR head from any fork, matching what the PR's own checks build.
+                git fetch --no-tags origin "+refs/pull/${num}/head:refs/remotes/origin/pr/${num}"
+                commit="$(git rev-parse --verify "refs/remotes/origin/pr/${num}^{commit}")"
+                ;;
+              *)
+                if [[ "$raw" =~ ^[0-9]+$ ]] && [[ ${#raw} -ne 40 ]]; then
+                  echo "::error::Bare PR numbers are not supported: pass the PR URL, a branch name, a tag or a commit id (got '$raw')"
+                  exit 1
+                elif git rev-parse --verify --quiet "refs/remotes/origin/${raw}^{commit}" > /dev/null; then
+                  commit="$(git rev-parse --verify "refs/remotes/origin/${raw}^{commit}")"
+                elif git rev-parse --verify --quiet "${raw}^{commit}" > /dev/null; then
+                  # Commit or tag that is already present in the full-history checkout.
+                  commit="$(git rev-parse --verify "${raw}^{commit}")"
+                else
+                  git fetch --no-tags origin "$raw"
+                  commit="$(git rev-parse --verify "FETCH_HEAD^{commit}")"
+                fi
+                ;;
+            esac
+            git checkout --detach "$commit"
+            # Keep the requested branch only when it names the resolved tip.
+            if [[ "$(git rev-parse --verify --quiet "refs/remotes/origin/${raw}^{commit}" || true)" == "$commit" ]]; then
+              branch="$raw"
+            fi
+          fi
           printf 'repo=%s\n' "$SOURCE_REPO" >> "$GITHUB_OUTPUT"
-          printf 'commit=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          # Use the branch from the actual checkout; leave it empty for detached HEAD without a default.
-          printf 'branch=%s\n' "$(git symbolic-ref --quiet --short HEAD || true)" >> "$GITHUB_OUTPUT"
-          printf 'tag=%s\n' "$(git tag --points-at HEAD | paste -sd ',' -)" >> "$GITHUB_OUTPUT"
+          printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
+          printf 'branch=%s\n' "$branch" >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\n' "$(git tag --points-at "$commit" | paste -sd ',' -)" >> "$GITHUB_OUTPUT"
+          echo "Target ref: ${raw:-<triggering ref>} -> $commit"
       - name: Sync PLA submodules
         run: |
           git submodule sync --recursive
@@ -101,9 +157,12 @@ jobs:
           node_selector: board-type=${{ matrix.board }}
           namespace: ppu-sched
           timeout_minutes: 840
+          # NAS roots are read-only by cluster-run policy; the report root is
+          # outside the run working directory -> explicit rw declaration.
+          host_volumes: ${{ env.REPORT_ROOT }}:${{ env.WORKER_REPORT_ROOT }}:rw
           cleanup_policy: always
           dmesg_policy: on_failure
-          extra_env: PLA_REPORT_ROOT=${{ env.WORKER_REPORT_ROOT }},PLA_TEST_REVISION=${{ github.sha }},PLA_CI_BOARD=${{ matrix.board }}
+          extra_env: PLA_REPORT_ROOT=${{ env.WORKER_REPORT_ROOT }},PLA_TEST_REVISION=${{ steps.source.outputs.commit }},PLA_CI_BOARD=${{ matrix.board }}
           command: |
             set -Eeo pipefail
             err_trap() {
