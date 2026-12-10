@@ -30,6 +30,7 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "pla_sdk_builtins.h"
 #include "heads.h"
 // Private frozen-domain GLM-5.3 H8 FLA recurrence candidate for tc01.
 //
@@ -289,14 +290,14 @@ union Bf16Pack8 {
 
 CUTE_DEVICE uint16_t round_bf16(float value) {
   Bf16Bits result;
-  result.value=__float2bfloat16_rn(value);
+  result.value=PLA_FLOAT2BF16_RN(value);
   return result.bits;
 }
 
 CUTE_DEVICE float load_bf16(uint16_t bits) {
   Bf16Bits value;
   value.bits=bits;
-  return __bfloat162float(value.value);
+  return PLA_BF162FLOAT(value.value);
 }
 
 CUTE_DEVICE float split_exp(float x) {
@@ -1548,7 +1549,7 @@ CUTE_DEVICE uint32_t round_bf16_pair_packed(float low,float high) {
     uint32_t word;
     __ppu_bfloat162 pair;
   } result;
-  result.pair=__floats2bfloat162_rn(low,high);
+  result.pair=PLA_FLOATS2BF162_RN(low,high);
   return result.word;
 }
 

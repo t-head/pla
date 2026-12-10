@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: BSD-3-Clause AND MIT
 // Adapted from FlashKDA.
 
+#include "pla_sdk_builtins.h"
 #include "prefill/flashkdapro/common/launch_api.h"
 #include "prefill/flashkdapro/common/conditioned_api.h"
 #include "conditioned_repair.cuh"
@@ -24,7 +25,7 @@ using namespace flashkda;
 namespace fk = flashkda;
 
 CUTE_DEVICE uint32_t pack_pair(float x, float y) {
-    const auto packed = __floats2bfloat162_rn(x, y);
+    const auto packed = PLA_FLOATS2BF162_RN(x, y);
     return *reinterpret_cast<const uint32_t *>(&packed);
 }
 
@@ -340,8 +341,8 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
         const uint32_t kw[4] = {kp.x, kp.y, kp.z, kp.w};
         CUTE_UNROLL
         for (int j = 0; j < 4; ++j) {
-            const float2 q = __bfloat1622float2(*reinterpret_cast<const __ppu_bfloat162 *>(qw + j));
-            const float2 k = __bfloat1622float2(*reinterpret_cast<const __ppu_bfloat162 *>(kw + j));
+            const float2 q = PLA_BF1622FLOAT2(*reinterpret_cast<const __ppu_bfloat162 *>(qw + j));
+            const float2 k = PLA_BF1622FLOAT2(*reinterpret_cast<const __ppu_bfloat162 *>(kw + j));
             qv[2 * j] = q.x; qv[2 * j + 1] = q.y;
             kv[2 * j] = k.x; kv[2 * j + 1] = k.y;
             qsum += q.x * q.x; ksum += k.x * k.x;
@@ -367,8 +368,8 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
             float dot = 0.f;
             CUTE_UNROLL
             for (int j = 0; j < 4; ++j) {
-                const float2 q = __bfloat1622float2(*reinterpret_cast<const __ppu_bfloat162*>(qn + j));
-                const float2 k = __bfloat1622float2(*reinterpret_cast<const __ppu_bfloat162*>(kn + j));
+                const float2 q = PLA_BF1622FLOAT2(*reinterpret_cast<const __ppu_bfloat162*>(qn + j));
+                const float2 k = PLA_BF1622FLOAT2(*reinterpret_cast<const __ppu_bfloat162*>(kn + j));
                 dot += q.x * k.x;
                 dot += q.y * k.y;
             }
@@ -431,7 +432,7 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
     // retain the original eight-row accumulation order before joining halves.
     auto read_pair = [](BF16 const *p) {
         const uint32_t bits = *reinterpret_cast<uint32_t const *>(p);
-        return __bfloat1622float2(*reinterpret_cast<const __ppu_bfloat162 *>(&bits));
+        return PLA_BF1622FLOAT2(*reinterpret_cast<const __ppu_bfloat162 *>(&bits));
     };
     auto write_pair = [](BF16 *p, float x, float y) {
         *reinterpret_cast<uint32_t *>(p) = pack_pair(x, y);

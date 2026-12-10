@@ -53,6 +53,7 @@
  * from (chunk, head); this is a memory-light kernel, launch parallelism (one
  * block per chunk) is what fills the CUs.
  */
+#include "pla_sdk_builtins.h"
 #include <hggc_runtime.h>
 #include <hggc_bf16.h>
 #include <hggc_fp16.h>
@@ -65,7 +66,7 @@ __device__ __forceinline__ float qk_to_float(__half x) {
 }
 
 __device__ __forceinline__ float qk_to_float(__ppu_bfloat16 x) {
-    return __bfloat162float(x);
+    return PLA_BF162FLOAT(x);
 }
 
 template <typename Element>
@@ -78,7 +79,7 @@ __device__ __forceinline__ __half qk_from_float(float x) {
 
 template <>
 __device__ __forceinline__ __ppu_bfloat16 qk_from_float(float x) {
-    return __float2bfloat16_rn(x);
+    return PLA_FLOAT2BF16_RN(x);
 }
 
 template <typename Element>
@@ -102,11 +103,11 @@ struct QkPairOps<__ppu_bfloat16> {
     using Pair = __ppu_bfloat162;
 
     __device__ __forceinline__ static float2 to_float2(Pair value) {
-        return __bfloat1622float2(value);
+        return PLA_BF1622FLOAT2(value);
     }
 
     __device__ __forceinline__ static Pair from_float2(float2 value) {
-        return __float22bfloat162_rn(value);
+        return PLA_FLOAT22BF162_RN(value);
     }
 };
 

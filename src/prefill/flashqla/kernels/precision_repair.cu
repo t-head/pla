@@ -1,6 +1,7 @@
 // Copyright (c) 2022-2026 T-Head (Shanghai) Semiconductor Co., Ltd.
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include "pla_sdk_builtins.h"
 #include "precision_repair_api.h"
 #include <hggc_bf16.h>
 #include <hggc_fp16.h>
@@ -9,10 +10,10 @@ namespace flashqla_precision {
 namespace {
 template <typename E> __device__ __forceinline__ float load(E x);
 template <> __device__ __forceinline__ float load(__half x) { return __half2float(x); }
-template <> __device__ __forceinline__ float load(__ppu_bfloat16 x) { return __bfloat162float(x); }
+template <> __device__ __forceinline__ float load(__ppu_bfloat16 x) { return PLA_BF162FLOAT(x); }
 template <typename E> __device__ __forceinline__ E convert(float x);
 template <> __device__ __forceinline__ __half convert(float x) { return __float2half_rn(x); }
-template <> __device__ __forceinline__ __ppu_bfloat16 convert(float x) { return __float2bfloat16_rn(x); }
+template <> __device__ __forceinline__ __ppu_bfloat16 convert(float x) { return PLA_FLOAT2BF16_RN(x); }
 
 __device__ __forceinline__ double warp_sum(double x) {
     #pragma unroll

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // The supported 16x16 A and 16x8 B operands have two populated rows
 // or columns. The lane/word layout is verified by probe_operands.cu.
+#include "pla_sdk_builtins.h"
 template <bool Correlation, class Fragment>
 __device__ __forceinline__ void load_pair_operand(
     Fragment& fragment, const BF* input, int stride, int lane) {
@@ -85,7 +86,7 @@ __global__ __launch_bounds__(128) void cached_decode_t1(CachedT1 p) {
           };
           load_history(p.keys, key_base, old_keys, count);
           load_history(p.values, u_base, old_u, count);
-          __pipeline_commit();
+          PLA_PIPE_COMMIT();
         }
       } else {
         const uint4 zero{};
@@ -153,7 +154,7 @@ __global__ __launch_bounds__(128) void cached_decode_t1(CachedT1 p) {
     gates.qk_decay = expf(total-total);
   }
   if constexpr (AlignedInputs) {
-    if (warp == 1 && use_history && count != 0) __pipeline_wait_prior(0);
+    if (warp == 1 && use_history && count != 0) PLA_PIPE_WAIT_PRIOR(0);
   }
   __syncthreads();
 
@@ -178,11 +179,11 @@ __global__ __launch_bounds__(128) void cached_decode_t1(CachedT1 p) {
       const unsigned offset = global_base + slab*K;
       BF* target = shared_base + slab*StageStride;
       if (aligned)
-        __pipeline_memcpy_async(target, state + offset, 16);
+        PLA_PIPE_MEMCPY_ASYNC(target, state + offset, 16);
       else
         cached_copy_bf8(p.state, state_base + offset, 8, target);
     }
-    if (aligned) __pipeline_commit();
+    if (aligned) PLA_PIPE_COMMIT();
   };
 
   copy_stage(0, state_stages[0][warp]);
@@ -211,8 +212,8 @@ __global__ __launch_bounds__(128) void cached_decode_t1(CachedT1 p) {
     if (Phase < K/KStep - 1)
       copy_stage(Phase + 1, state_stages[1 - Phase%2][warp]);
     if (aligned) {
-      if (Phase < K/KStep - 1) __pipeline_wait_prior(1);
-      else __pipeline_wait_prior(0);
+      if (Phase < K/KStep - 1) PLA_PIPE_WAIT_PRIOR(1);
+      else PLA_PIPE_WAIT_PRIOR(0);
     }
     if constexpr (WarpStages) __syncwarp();
     else __syncthreads();

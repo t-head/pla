@@ -31,6 +31,7 @@
  */
 
 #pragma once
+#include "pla_sdk_builtins.h"
 // Device-side helpers shared by the k_last kernel family.
 //
 // Split out of common.cuh so that device translation units never see torch: the
@@ -78,7 +79,7 @@ template<> struct TypeConverter<__half> {
 };
 template<> struct TypeConverter<__ppu_bfloat16> {
     static __device__ __forceinline__ float2 convert(uint32_t val) {
-        return __bfloat1622float2(*reinterpret_cast<const __ppu_bfloat162*>(&val));
+        return PLA_BF1622FLOAT2(*reinterpret_cast<const __ppu_bfloat162*>(&val));
     }
 };
 

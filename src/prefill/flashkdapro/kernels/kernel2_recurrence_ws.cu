@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: BSD-3-Clause AND MIT
 // Adapted from FlashKDA.
 
+#include "pla_sdk_builtins.h"
 #include "prefill/flashkdapro/common/launch_api.h"
 #include <type_traits>
 #include <algorithm>
@@ -395,7 +396,7 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                         master[k](2 * j) = value.x;
                         master[k](2 * j + 1) = value.y;
                     }
-                    const auto packed = __floats2bfloat162_rn(value.x, value.y);
+                    const auto packed = PLA_FLOATS2BF162_RN(value.x, value.y);
                     *reinterpret_cast<uint32_t*>(&state[k](2 * j)) = *reinterpret_cast<const uint32_t*>(&packed);
                 }
             }
@@ -622,7 +623,7 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                             master[k](2 * j) = x;
                             master[k](2 * j + 1) = y;
                         }
-                        const auto updated = __floats2bfloat162_rn(x, y);
+                        const auto updated = PLA_FLOATS2BF162_RN(x, y);
                         const uint32_t word = *reinterpret_cast<const uint32_t *>(&updated);
                         words(j) = word;
                     }

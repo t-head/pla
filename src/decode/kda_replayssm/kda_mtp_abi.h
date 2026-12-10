@@ -41,6 +41,7 @@
 #include <cstdint>
 #include <cstdlib>
 
+#include "pla_sdk_builtins.h"
 #include <hggc_runtime.h>
 #if defined(__HGGCCC__)
 #include <hggc_bf16.h>
@@ -157,8 +158,8 @@ __device__ __forceinline__ float4 state_load4(const T* p, bool aligned = true) {
     if (aligned) return *reinterpret_cast<const float4*>(p);
     return make_float4(p[0], p[1], p[2], p[3]);
   } else {
-    return make_float4(__bfloat162float(p[0]), __bfloat162float(p[1]),
-                      __bfloat162float(p[2]), __bfloat162float(p[3]));
+    return make_float4(PLA_BF162FLOAT(p[0]), PLA_BF162FLOAT(p[1]),
+                      PLA_BF162FLOAT(p[2]), PLA_BF162FLOAT(p[3]));
   }
 }
 
@@ -168,8 +169,8 @@ __device__ __forceinline__ void state_store4(T* p, float4 v, bool aligned = true
     if (aligned) *reinterpret_cast<float4*>(p) = v;
     else { p[0] = v.x; p[1] = v.y; p[2] = v.z; p[3] = v.w; }
   } else {
-    p[0] = __float2bfloat16(v.x); p[1] = __float2bfloat16(v.y);
-    p[2] = __float2bfloat16(v.z); p[3] = __float2bfloat16(v.w);
+    p[0] = PLA_FLOAT2BF16(v.x); p[1] = PLA_FLOAT2BF16(v.y);
+    p[2] = PLA_FLOAT2BF16(v.z); p[3] = PLA_FLOAT2BF16(v.w);
   }
 }
 #endif
