@@ -116,6 +116,63 @@ CUTE_DEVICE void solve_finite_rows(float (&inverse)[256 / Threads], float const 
     }
 }
 
+#if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 150
+// All lanes agree on the set of candidate rows and vote before moving on.
+CUTE_DEVICE bool nonzero_prefix_query(const BF16* q, int64_t stride, unsigned rows, int lane) {
+    while (rows) {
+        const BF16* query = q + int64_t(__ffs(rows) - 1) * stride;
+        bool nonzero = false;
+        CUTE_UNROLL
+        for (int col = lane; col < 128; col += 32) nonzero |= float(query[col]) != 0.f;
+        if (__any_sync(0xffffffff, nonzero)) return true;
+        rows &= rows - 1;
+    }
+    return false;
+}
+
+CUTE_DEVICE bool near_unit_key_pair(float gram) {
+    const float magnitude = fabsf(gram);
+    return magnitude >= 0.875f && isfinite(magnitude);
+}
+
+// Keep repair for weakly decaying, coherent prefixes even if beta makes L
+// small. Gram is the existing gate-weighted key product before beta. Require
+// multiple near-unit adjacent pairs, so ordinary Conv4 keys stay eligible for
+// the fast inverse. This screens a structural state-projection risk.
+template <class Fragment>
+CUTE_DEVICE bool coherent_prefix_projection(const Fragment& gram, const float* diagonal,
+    const BF16* q, int64_t stride, int valid, float scale, int lane) {
+    // The 3/4 test permits at most three misses in a 16-row tile, so at
+    // least one of the first four adjacent pairs must pass. With four live
+    // rows, all three of their pairs must pass. The MMA fragment places
+    // rows 1 and 3 in slot 0 and rows 2 and 4 in slot 1 of these lanes.
+    static_assert(frag_coord_mn(4, 0).m == 1 && frag_coord_mn(4, 0).n == 0
+                  && frag_coord_mn(8, 1).m == 2 && frag_coord_mn(8, 1).n == 1
+                  && frag_coord_mn(13, 0).m == 3 && frag_coord_mn(13, 0).n == 2
+                  && frag_coord_mn(17, 1).m == 4 && frag_coord_mn(17, 1).n == 3);
+    const bool first_pair = ((lane == 4 || lane == 13) && near_unit_key_pair(gram(0)))
+        || ((lane == 8 || (lane == 17 && valid > 4)) && near_unit_key_pair(gram(1)));
+    if (!__any_sync(0xffffffff, first_pair)) return false;
+
+    const unsigned rows = __ballot_sync(0xffffffff,
+        lane < valid && fabsf(diagonal[lane]) <= fabsf(scale) * 0x1p-8f);
+    if (!rows) return false;
+
+    // A lane owns at most one adjacent pair in each eight-row half.
+    bool lower_pair = false, upper_pair = false;
+    CUTE_UNROLL
+    for (int j = 0; j < decltype(cute::size(gram))::value; ++j) {
+        const FragCoord c = frag_coord_mn(lane, j);
+        const bool adjacent = c.m == c.n + 1 && c.m < valid && near_unit_key_pair(gram(j));
+        if ((j & 2) == 0) lower_pair |= adjacent;
+        else upper_pair |= adjacent;
+    }
+    const int adjacent = __popc(__ballot_sync(0xffffffff, lower_pair))
+        + __popc(__ballot_sync(0xffffffff, upper_pair));
+    return adjacent * 4 >= 3 * (valid - 1) && nonzero_prefix_query(q, stride, rows, lane);
+}
+#endif
+
 template <bool Preswizzle = false, bool ResolveConditions = false, int Threads = 128, bool Cooperative = false,
           bool HeadFirst = false, bool ProducerPrecision = false>
 __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const *k, BF16 const *g, BF16 const *beta,
@@ -123,7 +180,8 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
                                                       float gate_scale, int tokens, int heads, int n, int tiles,
                                                       int beta_stride, int64_t qs, int64_t ks, int32_t const *cu,
                                                       int const *prefix, BF16 *ws, BF16 *keys, int32_t *aggregate_flags,
-                                                      int32_t *tile_flags, ConditionedArguments repair) {
+                                                      int32_t *tile_flags, ConditionedArguments repair,
+                                                      bool fp32_initial) {
 #if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 150
     using namespace cute;
     // Cooperative copies can scatter directly into the project's padded
@@ -132,6 +190,7 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
     static_assert(sizeof(SharedStorage<128>) == sizeof(SharedStorage<136>));
     __shared__ SharedStorage<InputPitch> sm;
     __shared__ int raw_repair;
+    __shared__ uint8_t warp_inv_flags[8];
     static_assert(Threads == 128 || Threads == 256);
     // Every launcher uses exactly Threads in a one-dimensional block.
     // Expose the same power-of-two ranges as the upstream prepare kernel.
@@ -519,6 +578,12 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
                 row_pair_bound = fmaxf(row_pair_bound,
                     __shfl_xor_sync(0xffffffff, row_pair_bound, d));
             if (lane == 0) sm.gram.lower[16] = row_pair_bound;
+            if (fp32_initial && !(condition & 1) && row0 == bos && valid > KDA_DIRECT_MAX_TOKENS
+                    && scale != 0.f) {
+                const BF16* first_query = q + int64_t(row0) * qs + head * 128;
+                condition |= int(coherent_prefix_projection(acc, sm.beta + 16, first_query,
+                                                             qs, valid, scale, lane));
+            }
         }
     } else {
         if constexpr (ResolveConditions) {
@@ -556,33 +621,27 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
         // operands are narrowed for MMA. Retain the structural repair flags.
         if (valid == 16 && !(condition & 1))
             condition |= int(conditioned::weak_passive_channel(sm.factor.kr, 136, sm.gt, lane));
-    }
-    // A rounded-L row-pair norm <=15/16 certifies the existing FP16
-    // L^2 row-norm remains below1, including accumulation/FTZ and FP32
-    // reduction errors: its conservative upper bound is less than0.972.
-    // Uncertified inputs keep the identical FP16 image and threshold. A
-    // previously selected repair also needs no second selection predicate.
-    if (warp == 0 && sm.gram.lower[16] > 0.9375f && !(condition & 1)) {
-        auto *lower = reinterpret_cast<half_t *>(sm.factor.qd);
-        auto *power = lower + 256;
-        for (int i = lane; i < 256; i += 32) lower[i] = half_t(sm.gram.lower[(i / 16) * 20 + i % 16]);
-        __syncwarp();
-        auto l = make_tensor(make_smem_ptr(lower), Layout<Shape<_16, _16>, Stride<_16, _1>>{});
-        auto lt = make_tensor(make_smem_ptr(lower), Layout<Shape<_16, _16>, Stride<_1, _16>>{});
-        auto acc = fk::make_acc16_f16acc_1warp(lane);
-        fk::gemm16_ss_1warp_f16acc(l, lt, lane, acc);
-        fk::store_acc16_f16acc_1warp(acc, reinterpret_cast<__half *>(power), 16, lane);
-        __syncwarp();
-        float norm = 0.f;
-        if (lane < 16) {
-            #pragma unroll 1
-            for (int col = 0; col < 16; ++col) norm += fabsf(float(power[lane * 16 + col]));
-            if (!isfinite(norm)) norm = INFINITY;
+        // Keep the original first-query repair for tiles outside the adjacent
+        // coherence screen when this large L^2 entry certifies legacy repair.
+        if (fp32_initial && !(condition & 1) && row0 == bos && valid == 16
+                && sm.gram.lower[16] > 0.9375f && scale != 0.f
+                && fabsf(sm.beta[16]) <= fabsf(scale) * 0x1p-20f) {
+            float entry = lane > 0 && lane < 15
+                ? sm.gram.lower[15 * 20 + lane] * sm.gram.lower[lane * 20] : 0.f;
+            CUTE_UNROLL
+            for (int step = 16; step; step >>= 1)
+                entry += __shfl_xor_sync(0xffffffff, entry, step);
+            // Leave margin for the FP16 accumulation used by the old test.
+            if (fabsf(entry) >= 1.125f) {
+                const BF16* first_query = q + int64_t(row0) * qs + head * 128;
+                condition |= int(nonzero_prefix_query(first_query, qs, 1u, lane));
+            }
         }
-        CUTE_UNROLL
-        for (int d = 16; d; d >>= 1) norm = fmaxf(norm, __shfl_xor_sync(0xffffffff, norm, d));
-        if (!(norm < 1.f)) condition |= 1;
     }
+    // This kernel solves (I + L)^-1 directly by FP32 triangular substitution
+    // rather than an FP16 Neumann series, so ||L^2||_inf >= 1 does not imply
+    // inverse instability on positively-correlated keys. Conditioning is
+    // certified directly on the solved FP32 inverse rows immediately below.
     int const first_row = tid / 16, column = tid % 16;
     constexpr int InverseRows = 256 / Threads;
     float inv[InverseRows];
@@ -619,14 +678,51 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
             }
         }
     }
+    float const l_bound = sm.gram.lower[16];
+    bool const need_cond_check = !(l_bound <= 0.9375f);
+    bool lane_finite = isfinite(l_bound);
+    bool lane_high_order = false;
+    bool lane_cond_bad = false;
     CUTE_UNROLL
     for (int r = 0; r < InverseRows; ++r) {
         int const row = first_row + r * (Threads / 16);
-        slot[WS_OFF_INV_U + row * 16 + column] = BF16(inv[r]);
+        float const v = inv[r];
+        slot[WS_OFF_INV_U + row * 16 + column] = BF16(v);
+        lane_finite &= isfinite(v);
+        if (need_cond_check) {
+            float const first_order = row == column ? 1.f : -sm.gram.lower[row * 20 + column];
+            float l_row_sum = fabsf(first_order);
+            float row_sum = fabsf(v);
+            float high_order_sum = fabsf(v - first_order);
+            CUTE_UNROLL
+            for (int d = 8; d; d >>= 1) {
+                l_row_sum += __shfl_xor_sync(0xffffffff, l_row_sum, d, 16);
+                row_sum += __shfl_xor_sync(0xffffffff, row_sum, d, 16);
+                high_order_sum += __shfl_xor_sync(0xffffffff, high_order_sum, d, 16);
+            }
+            lane_high_order |= (high_order_sum >= 1e-5f);
+            lane_cond_bad |= !(row_sum < 6.0f && l_row_sum * row_sum < 64.0f);
+        }
     }
-    // All selection predicates are uniform in warp zero. Publish once after
-    // the final predicate; consumers run only after this producer completes.
+    // Each warp leader writes its own disjoint slot (no shared-memory write race).
+    // Higher-order exemption (L^2 == 0 -> (I + L)^-1 == I - L) is reduced across
+    // the whole tile before checking the per-row norm and condition-number bounds.
+    uint8_t const w_flag =
+        (uint8_t(!__all_sync(0xffffffff, lane_finite)) << 0) |
+        (uint8_t(__any_sync(0xffffffff, lane_high_order)) << 1) |
+        (uint8_t(__any_sync(0xffffffff, lane_cond_bad)) << 2);
+    if (lane == 0) warp_inv_flags[warp] = w_flag;
+    __syncthreads();
+    // Publish once after all warps complete inverse conditioning certification;
+    // consumers run only after this producer completes.
     if (tid == 0) {
+        uint8_t tile_flags_acc = 0;
+        CUTE_UNROLL
+        for (int w = 0; w < Threads / 32; ++w) tile_flags_acc |= warp_inv_flags[w];
+        bool const tile_nonfinite = (tile_flags_acc & 1u) != 0;
+        bool const tile_high_order = (tile_flags_acc & 2u) != 0;
+        bool const tile_cond_bad = (tile_flags_acc & 4u) != 0;
+        if (tile_nonfinite || (tile_high_order && tile_cond_bad)) condition |= 1;
         *flag = condition;
         if (tile_flags) tile_flags[int64_t(head) * tiles + tile] = condition;
     }
@@ -634,27 +730,30 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
 #endif
 }
 
-// Rare FP64 geometry checks retain their independent register allocation.
-// Classification can also publish the same per-request repair flags, avoiding
-// a second scan of the private workspace when the original state is read-only.
-template <bool Snapshot = false>
-__global__ __launch_bounds__(256) void classify_prepared_keys(
-    BF16 *ws, BF16 const *keys, int tokens, int heads, int sequences, int tiles,
-    const int32_t *cu, int32_t *aggregate_flags, const int32_t* tile_flags,
-    ConditionedArguments repair = {}, float* snapshot = nullptr) {
-#if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 150
-    const int64_t record = int64_t(blockIdx.x) * 8 + threadIdx.x / 32;
-    if (record >= int64_t(heads) * tiles) return;
-    const int lane = threadIdx.x % 32;
-    auto *flag = reinterpret_cast<int32_t *>(ws + record * flashkda::WS_SLOT_UNITS
-                                            + flashkda::WS_OFF_CONDITION_U);
+CUTE_DEVICE bool classify_prepared_record(
+    BF16* ws, const BF16* keys, const int32_t* tile_flags, int64_t record, int lane) {
+    auto* flag = reinterpret_cast<int32_t*>(ws + record * flashkda::WS_SLOT_UNITS
+                                             + flashkda::WS_OFF_CONDITION_U);
     const int pending = tile_flags ? tile_flags[record] : *flag;
     bool selected = (pending & 1) != 0;
     if (!selected && (pending & 2))
         selected = flashkda::conditioned::exact_structural_pair(keys + record * 256, 2, lane);
     if (lane == 0) *flag = int(selected);
-    if constexpr (!Snapshot) if (lane != 0) return;
-    if (!selected || !aggregate_flags) return;
+    return selected;
+}
+
+// Rare FP64 geometry checks retain their independent register allocation.
+// Classification can also publish the same per-request repair flags, avoiding
+// a second scan of the private workspace when the original state is read-only.
+__global__ __launch_bounds__(256) void classify_prepared_keys(
+    BF16 *ws, BF16 const *keys, int tokens, int heads, int sequences, int tiles,
+    const int32_t *cu, int32_t *aggregate_flags, const int32_t* tile_flags) {
+#if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 150
+    const int64_t record = int64_t(blockIdx.x) * 8 + threadIdx.x / 32;
+    if (record >= int64_t(heads) * tiles) return;
+    const int lane = threadIdx.x % 32;
+    const bool selected = classify_prepared_record(ws, keys, tile_flags, record, lane);
+    if (lane != 0 || !selected || !aggregate_flags) return;
 
     // Only selected records need a request lookup. Ordinary records do no
     // atomic work; the preceding prepare launch has already cleared all flags.
@@ -680,18 +779,57 @@ __global__ __launch_bounds__(256) void classify_prepared_keys(
     } else {
         seq = tile / (((tokens / sequences) + 15) / 16);
     }
-    if (seq < sequences) {
-        int previous = lane == 0 ? atomicAdd(aggregate_flags + seq * heads + head, 1) : 0;
-        if constexpr (Snapshot) {
-            previous = __shfl_sync(0xffffffff, previous, 0);
-            if (previous == 0) {
-                // One selected warp owns this request/head snapshot. All
-                // copies finish before recurrence can publish in-place state.
-                #pragma unroll
-                for (int part = 0; part < 4; ++part)
-                    conditioned::preserve_initial_state(repair, seq, head, snapshot, lane + 32 * part);
+    if (seq < sequences) atomicAdd(aggregate_flags + seq * heads + head, 1);
+#endif
+}
+
+// A block classifies one head so all threads can preserve the initial rows
+// of the request elected by a first repair flag.
+__global__ __launch_bounds__(256) void classify_and_preserve_small_batch(
+    ConditionedArguments repair, BF16* ws, const BF16* keys, int tiles,
+    int32_t* flags, const int32_t* tile_flags, float* snapshot) {
+#if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 150
+    __shared__ int elected[8];
+    const int thread = threadIdx.x, warp = thread / 32, lane = thread % 32;
+    const int tile = int(blockIdx.x) * 8 + warp, head = blockIdx.y;
+    int save = -1;
+    if (tile < tiles) {
+        const int64_t record = int64_t(head) * tiles + tile;
+        const bool selected = classify_prepared_record(ws, keys, tile_flags, record, lane);
+        if (lane == 0 && selected) {
+            int base = 0;
+            for (int seq = 0; seq < repair.sequences; ++seq) {
+                const int length = repair.cu ? repair.cu[seq + 1] - repair.cu[seq]
+                                              : repair.tokens / repair.sequences;
+                base += (length + 15) / 16;
+                if (tile < base) {
+                    if (atomicAdd(flags + seq * repair.heads + head, 1) == 0)
+                        save = seq;
+                    break;
+                }
             }
         }
+    }
+    if (lane == 0) elected[warp] = save;
+    if (!__syncthreads_or(save >= 0)) return;
+    CUTE_UNROLL
+    for (int other = 0; other < 8; ++other) {
+        const int seq = elected[other];
+        if (seq >= 0)
+            conditioned::preserve_initial_state<256>(repair, seq, head, snapshot, thread);
+    }
+#endif
+}
+
+template <int Stripes>
+__global__ __launch_bounds__(128) void preserve_selected_initial(
+    ConditionedArguments repair, const int32_t* flags, float* snapshot) {
+#if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 150
+    const int seq = blockIdx.x, head = blockIdx.y;
+    if (flags[seq * repair.heads + head] != 0) {
+        const int copy_thread = int(blockIdx.z) * 128 + int(threadIdx.x);
+        conditioned::preserve_initial_state<Stripes * 128>(
+            repair, seq, head, snapshot, copy_thread);
     }
 #endif
 }
@@ -703,7 +841,8 @@ const int32_t *launch_flashkda_bf16_prepare(const void *q, const void *k, const 
                                             int64_t qs, int64_t ks, const int32_t *cu, void *ws, void *keys,
                                             hggcStream_t stream, bool preswizzle, int32_t *aggregate_flags,
                                             bool defer_classification, int32_t *tile_flags,
-                                            const flashkda::ConditionedArguments *serial_repair) {
+                                            const flashkda::ConditionedArguments *serial_repair,
+                                            bool fp32_initial) {
     using namespace flashkda_bf16_prepare;
     if (!tiles) return nullptr;
     // Precision consumers need live compact request IDs for every varlen
@@ -711,6 +850,9 @@ const int32_t *launch_flashkda_bf16_prepare(const void *q, const void *k, const 
     int *prefix = cu && (sequences >= 64 || (serial_repair && sequences > 1))
         ? reinterpret_cast<int *>(static_cast<BF16 *>(ws) + int64_t(heads) * tiles * WS_SLOT_UNITS) : nullptr;
     if (prefix) build_prefix<<<1, 32, 0, stream>>>(cu, prefix, sequences, tokens, serial_repair != nullptr);
+    const bool head_first_short = sequences == 1 && heads == 16 && tokens >= 32 && tokens <= 64;
+    const bool head_first_small_batch = heads == 4 && sequences >= 10 && sequences <= 16
+        && tokens >= 1024 && tokens <= 2048;
     auto run = [&](auto swizzle, auto resolve, auto cooperative) {
         auto launch = [&](auto threads, auto producer_precision) {
             constexpr int Threads = decltype(threads)::value;
@@ -727,8 +869,19 @@ const int32_t *launch_flashkda_bf16_prepare(const void *q, const void *k, const 
                     static_cast<BF16 const *>(beta), a_log, bias, scale, gate_scale,
                     tokens, heads, sequences, tiles, beta_stride, qs, ks, cu, prefix,
                     static_cast<BF16 *>(ws), static_cast<BF16 *>(keys), aggregate_flags, tile_flags,
-                    serial_repair ? *serial_repair : ConditionedArguments{});
+                    serial_repair ? *serial_repair : ConditionedArguments{}, fp32_initial);
             };
+            if constexpr (!decltype(producer_precision)::value) {
+                constexpr bool Short = decltype(resolve)::value && decltype(cooperative)::value
+                    && Threads == 256;
+                constexpr bool SmallBatch = !decltype(resolve)::value && Threads == 128;
+                if constexpr (Short || SmallBatch) {
+                    if ((Short && head_first_short) || (SmallBatch && head_first_small_batch)) {
+                        dispatch(std::true_type{});
+                        return;
+                    }
+                }
+            }
             if constexpr (decltype(resolve)::value && decltype(producer_precision)::value) {
                 // Group producer-owned precision work with its ordinary heads.
                 // Fall back to the existing grid when its transposition would
@@ -761,7 +914,7 @@ const int32_t *launch_flashkda_bf16_prepare(const void *q, const void *k, const 
     if (!defer_classification) {
         const int64_t records = int64_t(heads) * tiles;
         if (records)
-            classify_prepared_keys<><<<(records + 7) / 8, 256, 0, stream>>>(
+            classify_prepared_keys<<<(records + 7) / 8, 256, 0, stream>>>(
                 static_cast<BF16 *>(ws), static_cast<const BF16 *>(keys),
                 tokens, heads, sequences, tiles, cu, aggregate_flags, tile_flags);
     }
@@ -773,9 +926,31 @@ void launch_conditioned_classify_prepared(ConditionedArguments a, void* workspac
     const void* keys, int tiles, int32_t* flags, const int32_t* tile_flags,
     float* snapshot, hggcStream_t stream) {
     const int64_t records = int64_t(a.heads) * tiles;
-    if (records)
-        flashkda_bf16_prepare::classify_prepared_keys<true><<<(records + 7) / 8, 256, 0, stream>>>(
+    if (records) {
+        if (a.heads == 4 && a.sequences >= 10 && a.sequences <= 16
+                && a.tokens >= 1024 && a.tokens <= 2048) {
+            flashkda_bf16_prepare::classify_and_preserve_small_batch
+                <<<dim3((tiles + 7) / 8, a.heads), 256, 0, stream>>>(
+                    a, static_cast<cutlass::bfloat16_t*>(workspace),
+                    static_cast<const cutlass::bfloat16_t*>(keys), tiles, flags, tile_flags, snapshot);
+            return;
+        }
+        flashkda_bf16_prepare::classify_prepared_keys<<<(records + 7) / 8, 256, 0, stream>>>(
             static_cast<cutlass::bfloat16_t*>(workspace), static_cast<const cutlass::bfloat16_t*>(keys),
-            a.tokens, a.heads, a.sequences, tiles, a.cu, flags, tile_flags, a, snapshot);
+            a.tokens, a.heads, a.sequences, tiles, a.cu, flags, tile_flags);
+        // Use a CTA for each selected request/head before the in-place write.
+        // Classification warps can finish without copying the state.
+        // A small request/head grid leaves CUs idle during a selected copy.
+        const bool small_long_grid = a.heads <= 16
+            && int64_t(a.sequences) * a.heads <= 64 && a.tokens >= 4096;
+        if (a.heads <= 8 || small_long_grid) {
+            constexpr int Stripes = 8;
+            flashkda_bf16_prepare::preserve_selected_initial<Stripes>
+                <<<dim3(a.sequences, a.heads, Stripes), 128, 0, stream>>>(a, flags, snapshot);
+        } else {
+            flashkda_bf16_prepare::preserve_selected_initial<1>
+                <<<dim3(a.sequences, a.heads), 128, 0, stream>>>(a, flags, snapshot);
+        }
+    }
 }
 }  // namespace flashkda
