@@ -482,7 +482,7 @@ class FunctionalCITests(unittest.TestCase):
         self.assertIn("schedule:", workflow)
         self.assertIn("workflow_dispatch:", workflow)
         self.assertNotIn("pull_request:", workflow)
-        self.assertIn("group: pla-ut-upload-tmp-${{ github.ref }}", workflow)
+        self.assertIn("group: pla-ut-upload-tmp-${{ inputs.target_ref || github.ref }}", workflow)
         # Board values come from a dispatch input, so they pass a plain-token
         # whitelist before being interpolated into paths or selectors.
         self.assertIn("BOARD: ${{ matrix.board }}", workflow)
@@ -512,12 +512,18 @@ class FunctionalCITests(unittest.TestCase):
         self.assertIn("uses: t-head/ci-infra/.github/workflows/push-tmp-wheel.yml@main", workflow)
         # The template refuses to infer the wheel source from the calling
         # repository, so build-test must record it from its checkout and the
-        # merge job must forward it to the publishing call.
-        source = workflow.split("- name: Record source information used for the build", 1)[1]
+        # merge job must forward it to the publishing call. An optional
+        # target_ref input (PR URL / branch / tag / commit id) re-points the
+        # checkout before the build and must pass the ref whitelist.
+        source = workflow.split("- name: Resolve target ref and record source information used for the build", 1)[1]
         source = source.split("      - name:", 1)[0]
-        self.assertIn('printf \'commit=%s\\n\' "$(git rev-parse HEAD)"', source)
+        self.assertIn("TARGET_REF_INPUT: ${{ inputs.target_ref }}", source)
+        self.assertIn('^[A-Za-z0-9][A-Za-z0-9._/@:+-]*$', source)
+        self.assertIn("refs/pull/", source)
+        self.assertIn('git checkout --detach "$commit"', source)
         self.assertIn("git symbolic-ref --quiet --short HEAD", source)
-        self.assertIn("git tag --points-at HEAD", source)
+        self.assertIn('git tag --points-at "$commit"', source)
+        self.assertIn("PLA_TEST_REVISION=${{ steps.source.outputs.commit }}", workflow)
         for field in ("repo", "commit", "branch", "tag"):
             self.assertIn(f"{field}: ${{{{ steps.source.outputs.{field} }}}}", workflow)
             self.assertIn(f"{field}: ${{{{ needs.merge.outputs.{field} }}}}", workflow)
