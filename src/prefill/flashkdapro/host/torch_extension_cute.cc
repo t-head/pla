@@ -2507,7 +2507,7 @@ flashkda::ConditionedArguments conditioned_arguments(
 // strided views are staged first and a staged final state is published after
 // the last kernel on the same stream.
 template <bool Inspect>
-auto flashkda_fwd(
+std::conditional_t<Inspect, py::tuple, void> flashkda_fwd(
     torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g,
     torch::Tensor beta, torch::Tensor A_log, torch::Tensor dt_bias,
     torch::Tensor out,
