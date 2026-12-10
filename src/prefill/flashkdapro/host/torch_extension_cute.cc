@@ -1678,6 +1678,13 @@ void validate_fwd_sanity(
     }
 }
 
+// Private test probe. Retain the live classifier output without copying or
+// synchronizing it, so a captured Graph can expose each replay's selection.
+struct RepairSelection {
+    torch::Tensor counts;
+    bool sparse_mma = false;
+};
+
 void flashkda_fwd_impl(
     torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g,
     torch::Tensor beta, torch::Tensor A_log, torch::Tensor dt_bias,
@@ -1689,7 +1696,8 @@ void flashkda_fwd_impl(
     c10::optional<torch::Tensor> state_indices_opt,
     c10::optional<std::vector<int64_t>> raw_cu_seqlens_opt,
     const flashkda::ConditionedArguments* conditioned,
-    const flashkda::TrackState* track = nullptr) {
+    const flashkda::TrackState* track = nullptr,
+    RepairSelection* selection = nullptr) {
     if (pla::bypass::enabled()) {
         const c10::cuda::OptionalCUDAGuard guard(q.is_cuda()
             ? c10::optional<c10::Device>(q.device()) : c10::nullopt);
@@ -2151,6 +2159,10 @@ void flashkda_fwd_impl(
         }
     }
     if (block_repair) repair_args.repair_counts = conditioned_flags.data_ptr<int32_t>();
+    if (selection && block_repair) {
+        selection->counts = conditioned_flags;
+        selection->sparse_mma = repair_args.sparse_mma_repair;
+    }
     auto finish_conditioned = [&] {
         if (conditioned && (!repair_in_serial || block_repair)) {
             const float *initial_snapshot =
@@ -2494,7 +2506,8 @@ flashkda::ConditionedArguments conditioned_arguments(
 // Public entry: dense inputs/states reach flashkda_fwd_impl untouched; other
 // strided views are staged first and a staged final state is published after
 // the last kernel on the same stream.
-void flashkda_fwd(
+template <bool Inspect>
+auto flashkda_fwd(
     torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g,
     torch::Tensor beta, torch::Tensor A_log, torch::Tensor dt_bias,
     torch::Tensor out,
@@ -2508,6 +2521,7 @@ void flashkda_fwd(
     c10::optional<torch::Tensor> track_chunk_idx_opt) {
     TORCH_CHECK(track_state_opt.has_value() == track_chunk_idx_opt.has_value(),
                 "track_state and track_chunk_idx must be supplied together");
+    RepairSelection selection;
     if (pla::bypass::enabled() || !q.is_cuda()) {
         flashkda_fwd_impl(
             std::move(q), std::move(k), std::move(v), std::move(g), std::move(beta),
@@ -2515,7 +2529,8 @@ void flashkda_fwd(
             std::move(initial_state_opt), std::move(final_state_opt),
             std::move(cu_seqlens_opt), std::move(state_indices_opt),
             std::move(raw_cu_seqlens_opt), nullptr);
-        return;
+        if constexpr (Inspect) return py::make_tuple(py::none(), false);
+        else return;
     }
     const c10::cuda::CUDAGuard device_guard(q.device());
     torch::Tensor initial = initial_state_opt.value_or(torch::Tensor());
@@ -2624,7 +2639,8 @@ void flashkda_fwd(
         conditioned = conditioned_arguments(q, k, v, g, beta, A_log, dt_bias, out,
             scale, lower_bound, initial_state_opt, final_state_opt, cu_seqlens_opt,
             state_indices_opt, /*fla_normalization=*/false);
-        if (!original_repair && !flashkda::conditioned_mma_enabled(*conditioned, 2))
+        // Device-only offsets must admit the same one-pass grids as block_repair.
+        if (!original_repair && !flashkda::conditioned_mma_enabled(*conditioned))
             conditioned.reset();
     }
     flashkda_fwd_impl(
@@ -2633,10 +2649,11 @@ void flashkda_fwd(
         std::move(initial_state_opt), std::move(final_state_opt),
         std::move(cu_seqlens_opt), std::move(state_indices_opt),
         std::move(raw_cu_seqlens_opt), conditioned ? &*conditioned : nullptr,
-        track ? &*track : nullptr);
+        track ? &*track : nullptr, Inspect ? &selection : nullptr);
     if (mixed && staged.active) staged.scratch = staged.scratch.to(staged.target.scalar_type());
     staged.publish();
     if (output_target.defined()) output_target.copy_(out);
+    if constexpr (Inspect) return py::make_tuple(selection.counts, selection.sparse_mma);
 }
 
 // flashkda_cp_stages: debug view of the CP pipeline's first two passes.  Runs
@@ -2902,7 +2919,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("A_log"), py::arg("dt_bias"), py::arg("scale"),
           py::arg("lower_bound"),
           py::arg("cu_seqlens") = c10::optional<torch::Tensor>());
-    m.def("flashkda_fwd", &flashkda_fwd,
+    m.def("_flashkda_fwd_repair_selection", &flashkda_fwd<true>,
+          "Run forward and return block repair counts and sparse MMA dispatch.");
+    m.def("flashkda_fwd", &flashkda_fwd<false>,
           "FlashKDA full forward (prepare + recurrence); writes out and, "
           "when supplied, final_state",
           py::arg("q"), py::arg("k"), py::arg("v"), py::arg("g"), py::arg("beta"),
