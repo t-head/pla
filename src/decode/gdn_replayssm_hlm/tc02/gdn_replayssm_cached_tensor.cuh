@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "pla_sdk_builtins.h"
 template <int GROUP>
 __device__ __forceinline__ float cached_group_sum(float value) {
   static_assert(GROUP == 2 || GROUP == 4 || GROUP == 8, "GROUP must be 2, 4, or 8");
@@ -317,11 +318,11 @@ __global__ __launch_bounds__(128) void cached_tensor_kernel(CachedVerify p) {
       auto load_stage = [&](int phase, BF* dst) {
         #pragma unroll
         for (int i = tid * 8; i < BV * 32; i += 128 * 8) {
-          __pipeline_memcpy_async(dst + i, static_cast<const BF*>(p.state.data) +
+          PLA_PIPE_MEMCPY_ASYNC(dst + i, static_cast<const BF*>(p.state.data) +
               slot * p.state.stride[0] + (int64_t(hv) * 128 + vbase + i / 32) * K +
               phase * 32 + i % 32,16);
         }
-        __pipeline_commit();
+        PLA_PIPE_COMMIT();
       };
       load_stage(0,state_hi);
       auto consume_stage = [&](auto tag) {
@@ -329,9 +330,9 @@ __global__ __launch_bounds__(128) void cached_tensor_kernel(CachedVerify p) {
         BF* current = Phase % 2 == 0 ? state_hi : state_alt;
         if constexpr (Phase < 3) {
           load_stage(Phase + 1,Phase % 2 == 0 ? state_alt : state_hi);
-          __pipeline_wait_prior(1);
+          PLA_PIPE_WAIT_PRIOR(1);
         } else {
-          __pipeline_wait_prior(0);
+          PLA_PIPE_WAIT_PRIOR(0);
         }
         __syncthreads();
         #pragma unroll

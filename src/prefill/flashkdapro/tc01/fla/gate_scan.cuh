@@ -31,6 +31,7 @@
  */
 
 #pragma once
+#include "pla_sdk_builtins.h"
 #include <hggc_bf16.h>
 #include <hggc_runtime.h>
 #include "cute/tensor.hpp"
@@ -89,7 +90,7 @@ __device__ __forceinline__ void scan(
       packed.vector = *reinterpret_cast<const uint2*>(address);
 #pragma unroll
       for (int pair = 0; pair < 2; ++pair) {
-        const float2 converted = __bfloat1622float2(packed.pairs[pair]);
+        const float2 converted = PLA_BF1622FLOAT2(packed.pairs[pair]);
         raw[pair * 2] = converted.x;
         raw[pair * 2 + 1] = converted.y;
       }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // TC02 cached T4, with one warp for each 16 V rows and FP32 substitution.
+#include "pla_sdk_builtins.h"
 template <bool OperandA, class Fragment>
 __device__ __forceinline__ void t4_load_qk(Fragment& fragment, const BF* base, int lane) {
   const BF* pair = base + (lane/4)*128 + 2*(lane%4);
@@ -62,8 +63,8 @@ __device__ __forceinline__ void t4_normalize_grouped(const Params& p, BF* qk, in
   const float qs=p.scale/(sqrtf(q2)+p.epsilon),ks=1.f/(sqrtf(k2)+p.epsilon);
   #pragma unroll
   for (int i=0; i<Items; i+=2) {
-    const uint32_t a0=__bfloat16_as_ushort(BF(a[i]*qs)),a1=__bfloat16_as_ushort(BF(a[i+1]*qs));
-    const uint32_t b0=__bfloat16_as_ushort(BF(b[i]*ks)),b1=__bfloat16_as_ushort(BF(b[i+1]*ks));
+    const uint32_t a0=PLA_BF16_AS_USHORT(BF(a[i]*qs)),a1=PLA_BF16_AS_USHORT(BF(a[i+1]*qs));
+    const uint32_t b0=PLA_BF16_AS_USHORT(BF(b[i]*ks)),b1=PLA_BF16_AS_USHORT(BF(b[i+1]*ks));
     *reinterpret_cast<uint32_t*>(qk+(2*t+1)*K+col+i)=a0|(a1<<16);
     *reinterpret_cast<uint32_t*>(qk+(2*t)*K+col+i)=b0|(b1<<16);
   }
@@ -111,7 +112,7 @@ __global__ __launch_bounds__(2*TileV) void cached_t4_tensor(Params p) {
     cached_bulk_bf16(old_k,static_cast<const BF*>(p.keys.data)+kb,K,count,K,L,0,p.keys.stride[2]);
     cached_bulk_bf16(old_u,static_cast<const BF*>(p.values.data)+ub,V,count,TileV,L,vbase,p.values.stride[2]);
   }
-  if (copies_state || copies_history) __pipeline_commit();
+  if (copies_state || copies_history) PLA_PIPE_COMMIT();
 
   if (warp==GateWarp) {
     // The same warp provides the history gate vector and its final entry.
@@ -164,7 +165,7 @@ __global__ __launch_bounds__(2*TileV) void cached_t4_tensor(Params p) {
   const int64_t token=int64_t(row)*T+t;
   const BF* const input=static_cast<const BF*>(p.v.data)+token*p.v.stride[0]+hv*V+v;
   const BF value0=input[0],value1=input[8];
-  if (copies_state || copies_history) __pipeline_wait_prior(0);
+  if (copies_state || copies_history) PLA_PIPE_WAIT_PRIOR(0);
   if constexpr (Warps==1) __syncwarp();
   else __syncthreads();
 
@@ -213,7 +214,7 @@ __global__ __launch_bounds__(2*TileV) void cached_t4_tensor(Params p) {
       const float c1=mixed ? new_corr.x[4*i+1] : old_corr.x[4*i+1];
       const BF first=j<count ? BF(c0*expf(total_row-history_g[j])) : BF(0.f);
       const BF second=j+1<count ? BF(c1*expf(total_row-history_g[j+1])) : BF(0.f);
-      words[i]=uint32_t(__bfloat16_as_ushort(first))|(uint32_t(__bfloat16_as_ushort(second))<<16);
+      words[i]=uint32_t(PLA_BF16_AS_USHORT(first))|(uint32_t(PLA_BF16_AS_USHORT(second))<<16);
     }
     __builtin_memcpy(coefficient.x,words,sizeof(words));
     load_fold_operand<true>(u,old_u+local_v,TileV,lane);
@@ -290,8 +291,8 @@ __global__ __launch_bounds__(2*TileV) void cached_t4_tensor(Params p) {
         const int r=lane/4+(i%2)*8, c=k+(lane%4)*2+(i/2)*8;
         const uint32_t old=*reinterpret_cast<const uint32_t*>(staged_state+r*K+c);
         const float s0=__uint_as_float(old<<16),s1=__uint_as_float(old&0xffff0000u);
-        const uint32_t x0=__bfloat16_as_ushort(BF(s0*state_decay+(hi.x[2*i]+lo.x[2*i])));
-        const uint32_t x1=__bfloat16_as_ushort(BF(s1*state_decay+(hi.x[2*i+1]+lo.x[2*i+1])));
+        const uint32_t x0=PLA_BF16_AS_USHORT(BF(s0*state_decay+(hi.x[2*i]+lo.x[2*i])));
+        const uint32_t x1=PLA_BF16_AS_USHORT(BF(s1*state_decay+(hi.x[2*i+1]+lo.x[2*i+1])));
         *reinterpret_cast<uint32_t*>(state+(local_v+r)*K+c)=x0|(x1<<16);
       }
     }
