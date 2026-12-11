@@ -181,7 +181,7 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
                                                       int beta_stride, int64_t qs, int64_t ks, int32_t const *cu,
                                                       int const *prefix, BF16 *ws, BF16 *keys, int32_t *aggregate_flags,
                                                       int32_t *tile_flags, ConditionedArguments repair,
-                                                      bool fp32_initial) {
+                                                      bool fp32_initial, bool repair_finite_inverse, bool repair_fp32_prefix) {
 #if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 150
     using namespace cute;
     // Cooperative copies can scatter directly into the project's padded
@@ -578,8 +578,8 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
                 row_pair_bound = fmaxf(row_pair_bound,
                     __shfl_xor_sync(0xffffffff, row_pair_bound, d));
             if (lane == 0) sm.gram.lower[16] = row_pair_bound;
-            if (fp32_initial && !(condition & 1) && row0 == bos && valid > KDA_DIRECT_MAX_TOKENS
-                    && scale != 0.f) {
+            if (repair_fp32_prefix && fp32_initial && !(condition & 1) && row0 == bos
+                    && valid > KDA_DIRECT_MAX_TOKENS && scale != 0.f) {
                 const BF16* first_query = q + int64_t(row0) * qs + head * 128;
                 condition |= int(coherent_prefix_projection(acc, sm.beta + 16, first_query,
                                                              qs, valid, scale, lane));
@@ -623,8 +623,8 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
             condition |= int(conditioned::weak_passive_channel(sm.factor.kr, 136, sm.gt, lane));
         // Keep the original first-query repair for tiles outside the adjacent
         // coherence screen when this large L^2 entry certifies legacy repair.
-        if (fp32_initial && !(condition & 1) && row0 == bos && valid == 16
-                && sm.gram.lower[16] > 0.9375f && scale != 0.f
+        if (repair_fp32_prefix && fp32_initial && !(condition & 1) && row0 == bos
+                && valid == 16 && sm.gram.lower[16] > 0.9375f && scale != 0.f
                 && fabsf(sm.beta[16]) <= fabsf(scale) * 0x1p-20f) {
             float entry = lane > 0 && lane < 15
                 ? sm.gram.lower[15 * 20 + lane] * sm.gram.lower[lane * 20] : 0.f;
@@ -679,7 +679,9 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
         }
     }
     float const l_bound = sm.gram.lower[16];
-    bool const need_cond_check = !(l_bound <= 0.9375f);
+    // Nonfinite inverses still require repair even when finite conditioning
+    // is disabled for the ordinary forward path.
+    bool const need_cond_check = repair_finite_inverse && !(l_bound <= 0.9375f);
     bool lane_finite = isfinite(l_bound);
     bool lane_high_order = false;
     bool lane_cond_bad = false;
@@ -842,7 +844,7 @@ const int32_t *launch_flashkda_bf16_prepare(const void *q, const void *k, const 
                                             hggcStream_t stream, bool preswizzle, int32_t *aggregate_flags,
                                             bool defer_classification, int32_t *tile_flags,
                                             const flashkda::ConditionedArguments *serial_repair,
-                                            bool fp32_initial) {
+                                            bool fp32_initial, bool repair_finite_inverse, bool repair_fp32_prefix) {
     using namespace flashkda_bf16_prepare;
     if (!tiles) return nullptr;
     // Precision consumers need live compact request IDs for every varlen
@@ -869,7 +871,8 @@ const int32_t *launch_flashkda_bf16_prepare(const void *q, const void *k, const 
                     static_cast<BF16 const *>(beta), a_log, bias, scale, gate_scale,
                     tokens, heads, sequences, tiles, beta_stride, qs, ks, cu, prefix,
                     static_cast<BF16 *>(ws), static_cast<BF16 *>(keys), aggregate_flags, tile_flags,
-                    serial_repair ? *serial_repair : ConditionedArguments{}, fp32_initial);
+                    serial_repair ? *serial_repair : ConditionedArguments{}, fp32_initial,
+                    repair_finite_inverse, repair_fp32_prefix);
             };
             if constexpr (!decltype(producer_precision)::value) {
                 constexpr bool Short = decltype(resolve)::value && decltype(cooperative)::value
