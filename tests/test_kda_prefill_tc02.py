@@ -19,6 +19,12 @@ requires_finite_inverse_repair = pytest.mark.skipif(
 )
 
 
+requires_fp32_prefix_repair = pytest.mark.skipif(
+    os.environ.get("PLA_FLASHKDA_TC02_PREFIX_REPAIR") != "1",
+    reason="requires PLA_FLASHKDA_TC02_PREFIX_REPAIR=1",
+)
+
+
 @pytest.fixture(scope="module", autouse=True)
 def _single_thread_reference():
     """Small FP64 token updates avoid per-operation thread-pool overhead."""
@@ -968,11 +974,17 @@ def test_inverse_conditioning_guard_selection(monkeypatch, pattern, expect_repai
 
 @pytest.mark.parametrize(
     "indexed,variant,state_dtype,projection",
-    [(False, "halves", torch.float32, "first"), (True, "halves", torch.float32, "first"),
-     (True, "permuted", torch.float32, "first"), (True, "permuted", torch.bfloat16, "first"),
-     (False, "halves", torch.float32, "last_beta_zero"), (True, "halves", torch.float32, "weak_beta"),
-     (True, "permuted", torch.float32, "later_approximate"), (True, "halves", torch.float32, "zero_prefix"),
-     (True, "halves", torch.float32, "conv4_prefix")],
+    [
+        pytest.param(False, "halves", torch.float32, "first", marks=requires_fp32_prefix_repair),
+        pytest.param(True, "halves", torch.float32, "first", marks=requires_fp32_prefix_repair),
+        pytest.param(True, "permuted", torch.float32, "first", marks=requires_fp32_prefix_repair),
+        (True, "permuted", torch.bfloat16, "first"),
+        pytest.param(False, "halves", torch.float32, "last_beta_zero", marks=requires_fp32_prefix_repair),
+        pytest.param(True, "halves", torch.float32, "weak_beta", marks=requires_fp32_prefix_repair),
+        pytest.param(True, "permuted", torch.float32, "later_approximate", marks=requires_fp32_prefix_repair),
+        (True, "halves", torch.float32, "zero_prefix"),
+        (True, "halves", torch.float32, "conv4_prefix"),
+    ],
 )
 def test_orthogonal_prefix_preserves_fp32_state_projection(monkeypatch, indexed, variant, state_dtype, projection):
     """Check live coherent prefix queries in both eager and Graph execution."""
@@ -1074,6 +1086,63 @@ def test_orthogonal_prefix_preserves_fp32_state_projection(monkeypatch, indexed,
     out.fill_(float("nan"))
     graph.replay()
     check()
+
+
+@pytest.mark.parametrize("setting", [None, "0", "1"])
+def test_fp32_prefix_repair_configuration(monkeypatch, setting):
+    monkeypatch.setenv("PLA_FLASHKDA_VALUE_GUARD", "0")
+    monkeypatch.setenv("PLA_FLASHKDA_TC02_INVERSE_REPAIR", "1")
+    if setting is None:
+        monkeypatch.delenv("PLA_FLASHKDA_TC02_PREFIX_REPAIR", raising=False)
+    else:
+        monkeypatch.setenv("PLA_FLASHKDA_TC02_PREFIX_REPAIR", setting)
+    tokens, heads, dim = 128, 3, 128
+    query_cpu = torch.ones(tokens, heads, dim, dtype=torch.bfloat16)
+    query_cpu[..., 64:] = -1.
+    half = torch.ones(16, 64, dtype=torch.bfloat16)
+    delta = (torch.arange(16) - 7.5) / 32
+    half[:, 0], half[:, 1] = 1. + delta, 1. - delta
+    key_cpu = torch.cat((half, half), 1)[:, None].repeat(tokens // 16, heads, 1)
+    value_cpu = torch.zeros_like(query_cpu)
+    initial_cpu = torch.ones(1, heads, dim, dim, dtype=torch.float32)
+    initial_cpu[..., :64] = 1.003
+    q_norm, k_norm = _normalize_qk(query_cpu[:1], key_cpu[:1])
+    decay = torch.exp(-5. * torch.sigmoid(torch.tensor(-5., dtype=torch.float64)))
+    expected, _ = _reference(q_norm, k_norm, value_cpu[:1].double(), initial_cpu,
+                              (0, 1), decay, torch.full((1, heads), -6., dtype=torch.float64).sigmoid())
+    assert expected.min() > .001
+    query, key, value, initial = [tensor.cuda() for tensor in (query_cpu, key_cpu, value_cpu, initial_cpu)]
+    gate = torch.full_like(query, -5.)
+    beta = torch.full((tokens, heads), -6., device="cuda", dtype=torch.bfloat16)
+    alog = torch.zeros(heads, device="cuda")
+    bias = torch.zeros(heads, dim, device="cuda")
+    output, final = torch.empty_like(value), torch.empty_like(initial)
+    cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
+
+    def call():
+        flashkda_fwd(query, key, value, gate, beta, alog, bias, output,
+                     initial_state=initial, final_state=final,
+                     cu_seqlens=cu, raw_cu_seqlens=(0, tokens))
+
+    def check(enabled):
+        reference = expected[0] if enabled else torch.zeros_like(expected[0])
+        torch.testing.assert_close(output[0].cpu().double(), reference, rtol=.025, atol=2e-6)
+        torch.testing.assert_close(initial.cpu(), initial_cpu, rtol=0, atol=0)
+        assert torch.isfinite(final).all()
+
+    enabled = setting == "1"
+    call()
+    check(enabled)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        call()
+    monkeypatch.setenv("PLA_FLASHKDA_TC02_PREFIX_REPAIR", "0" if enabled else "1")
+    output.fill_(float("nan"))
+    final.fill_(float("nan"))
+    graph.replay()
+    check(enabled)
+    call()
+    check(not enabled)
 
 
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
