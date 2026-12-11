@@ -68,6 +68,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -2096,6 +2097,7 @@ void flashkda_fwd_impl(
         // Resolved serial conditions consume normalized keys inside K1.
         prepared_keys = torch::empty({repair_in_serial ? int64_t(0) : nht, 256}, opt_bf16);
         prepared_conditions = torch::empty({nht}, q.options().dtype(torch::kInt));
+        const char* inverse_repair = std::getenv("PLA_FLASHKDA_TC02_INVERSE_REPAIR");
         prepared_tile_prefix = launch_flashkda_bf16_prepare(
             q.data_ptr(), k.data_ptr(), g.data_ptr(), beta.data_ptr(), A_log.data_ptr<float>(),
             dt_bias.data_ptr<float>(), float(scale), gate_scale, T_total, H, N, total_tiles, int(beta.stride(0)),
@@ -2103,7 +2105,8 @@ void flashkda_fwd_impl(
             kr_layout == flashkda::KrWorkspaceLayout::kNormalRaw,
             aggregate_prepared_flags || snapshot_in_classify ? conditioned_flags.data_ptr<int32_t>() : nullptr,
             repair_in_serial || snapshot_in_classify, prepared_conditions.data_ptr<int32_t>(),
-            repair_in_serial ? &repair_args : nullptr, conditioned && has_state_in && state_is_fp32);
+            repair_in_serial ? &repair_args : nullptr, conditioned && has_state_in && state_is_fp32,
+            inverse_repair && std::string_view(inverse_repair) == "1");
         if (snapshot_in_classify)
             flashkda::launch_conditioned_classify_prepared(repair_args, ws.data_ptr(), prepared_keys.data_ptr(),
                 total_tiles, conditioned_flags.data_ptr<int32_t>(), prepared_conditions.data_ptr<int32_t>(),

@@ -101,6 +101,13 @@ TC02 KDA prefill retains an FP32 master state. BF16 inputs and BF16 MMA operands
 remain supported, and external initial/final state may use BF16 or FP32 storage.
 External state dtype does not select internal residency.
 
+Set `PLA_FLASHKDA_TC02_INVERSE_REPAIR=1` to enable finite inverse-conditioning
+repair in ordinary TC02 KDA prefill. This check is off by default to avoid
+routing an entire head through FP32 repair when a finite tile exceeds the
+conditioning thresholds. Nonfinite inverses, other repair triggers, and
+checkpoint tracking keep their existing protection. Set the variable before
+capturing a CUDA Graph to enable this check in the captured launches.
+
 ### vLLM KDA ReplaySSM
 
 `kda_replay_verify` reads paged checkpoints, returns BF16 attention output,
