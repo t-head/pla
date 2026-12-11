@@ -39,4 +39,17 @@ The k-last GDN kernels keep their historical home directly under
 built into a separate shared object.
 """
 
-__all__ = []
+from .mega_fusion import (
+    GDN_MEGA_FUSION_API_VERSION,
+    GdnMegaFusionMode,
+    GdnMegaFusionProjectionLayout,
+    GdnMegaFusionTokenLayout,
+    GdnMegaFusionLaunchResult,
+    gdn_mega_fusion_forward_out,
+    gdn_mega_fusion_is_available,
+)
+
+__all__ = [
+    "GDN_MEGA_FUSION_API_VERSION", "GdnMegaFusionMode", "GdnMegaFusionProjectionLayout", "GdnMegaFusionTokenLayout",
+    "GdnMegaFusionLaunchResult", "gdn_mega_fusion_forward_out", "gdn_mega_fusion_is_available",
+]
