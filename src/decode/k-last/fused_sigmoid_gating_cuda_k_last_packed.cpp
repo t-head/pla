@@ -52,6 +52,20 @@
 #define CHECK_DTYPE(x, dataType) TORCH_CHECK(x.dtype() == dataType, #x "'s data type should be " #dataType)
 
 
+static void check_packed_dtypes(
+    const torch::Tensor& mixed_qkv, const torch::Tensor& a, const torch::Tensor& b,
+    const torch::Tensor& dt_bias, const torch::Tensor& out
+) {
+    const auto dtype = mixed_qkv.scalar_type();
+    for (const auto& item : {std::make_pair(&a, "a"), {&b, "b"},
+                            {&dt_bias, "dt_bias"}, {&out, "out"}}) {
+        TORCH_CHECK(item.first->scalar_type() == dtype,
+                    item.second, " dtype must match mixed_qkv (", dtype,
+                    "), got ", item.first->scalar_type());
+    }
+}
+
+
 static void launch_k_last_packed_impl(
     k_last_packed_launcher_t launcher, int shared_mem_size, dim3 grid, hggcStream_t stream,
     torch::Tensor& A_log, torch::Tensor& a, torch::Tensor& dt_bias,
@@ -118,6 +132,7 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last_packed(
         }
         return out;
     }
+    check_packed_dtypes(mixed_qkv, a, b, dt_bias, out);
     sanity_packed_inputs(mixed_qkv, a, b, A_log, dt_bias, softplus_beta, softplus_threshold,
         scale, initial_state_source, initial_state_indices, out, cu_seqlens, is_kda,
         is_sglang.value_or(true));
@@ -273,6 +288,7 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last_packed_tunable(
         }
         return out;
     }
+    check_packed_dtypes(mixed_qkv, a, b, dt_bias, out);
     sanity_packed_inputs(mixed_qkv, a, b, A_log, dt_bias, softplus_beta, softplus_threshold,
         scale, initial_state_source, initial_state_indices, out, cu_seqlens, is_kda,
         is_sglang.value_or(true));
