@@ -2272,7 +2272,7 @@ void launch_flashkda_cp_segment(
 }
 
 void launch_flashkda_cp_prescan_zero_flags(
-    const void* v, const void* beta, const void* ws, void* chain, int32_t* zero_slices,
+    const void* v, int64_t v_stride, const void* beta, const void* ws, void* chain, int32_t* zero_slices,
     int tokens, int heads, int segments, int tiles, const int* table, hggcStream_t stream) {
     namespace fkn = flashkda_cute_nows;
     constexpr int threads = 128, value_rows = 64;
@@ -2285,7 +2285,7 @@ void launch_flashkda_cp_prescan_zero_flags(
     auto output = fkn::make_k2n_state_out_accessor<true>(chain, nullptr, false);
     hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, S::SMEM_BYTES);
     kernel<<<dim3(segments, heads, 2 * (fkn::DV / value_rows)), threads, S::SMEM_BYTES, stream>>>(
-        nullptr, static_cast<const fkn::BF16*>(v), int64_t(heads) * fkn::DV,
+        nullptr, static_cast<const fkn::BF16*>(v), v_stride,
         static_cast<const fkn::BF16*>(beta),
         static_cast<const fkn::BF16*>(ws), input, output, tokens, heads, segments, tiles,
         nullptr, nullptr, table, zero_slices);

@@ -1252,14 +1252,19 @@ def test_indexed_h6_two_request_recurrence():
     _check_dense_weak_gate(torch.float32, -12., 0., (121, 799), True, heads=6, packed=True)
 
 
-@pytest.mark.parametrize("heads,lengths", [
-    pytest.param(8, (3976, 26215, 2577), id="h8-long-ragged"),
+@pytest.mark.parametrize("heads,lengths,expect_cp", [
+    pytest.param(8, (3976, 26215, 2577), False, id="h8-long-ragged"),
     pytest.param(4, (48, 160, 174, 200, 196, 125, 173, 146, 147, 160, 153),
-                 id="h4-small-batch"),
+                 False, id="h4-small-batch"),
+    pytest.param(6, (509, 3356, 3659, 668), True, id="h6-packed-long-tail"),
+    pytest.param(6, (945, 2077, 2265, 2597, 308), False, id="h6-packed-short-tail"),
+    pytest.param(6, (652, 830, 1257, 1200, 4253), True, id="h6-packed-b5-cp"),
 ])
 @pytest.mark.parametrize("forced_repair", [False, True], ids=["ordinary", "forced-repair"])
-def test_indexed_tc02_prefill_overrides(monkeypatch, heads, lengths, forced_repair):
+def test_indexed_tc02_prefill_overrides(monkeypatch, heads, lengths, expect_cp, forced_repair):
     """Cover indexed state updates on the tuned recurrence and repair paths."""
+    from pla.prefill.flashkdapro import _C
+
     if torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count != 39:
         pytest.skip("requires the measured 39-CU TC02 schedules")
     for name in tuple(os.environ):
@@ -1271,6 +1276,9 @@ def test_indexed_tc02_prefill_overrides(monkeypatch, heads, lengths, forced_repa
     rng = torch.Generator().manual_seed(61209)
     packed = (torch.randn(tokens, 3, heads, dim, generator=rng) * .12).bfloat16()
     gate_cpu = (-2. + .1 * torch.randn(tokens, heads, dim, generator=rng)).bfloat16()
+    if expect_cp:
+        # Retain a nonzero carry across segment boundaries on one head.
+        gate_cpu[:, -1].fill_(-5.)
     beta_cpu = (.2 * torch.randn(tokens, heads, generator=rng)).bfloat16()
     slots = list(range(2 * len(lengths) - 1, 0, -2))
     untouched = list(range(0, 2 * len(lengths) + 1, 2))
@@ -1287,9 +1295,7 @@ def test_indexed_tc02_prefill_overrides(monkeypatch, heads, lengths, forced_repa
         original[slots[0], 0].fill_(1.)
         original[slots[0], 0, :, :64] = 1.003
 
-    if heads == 4:
-        # A request exceeds the fused recurrence scan window, so the in-place
-        # indexed state uses the small-batch classifier and striped repair.
+    if heads in (4, 6):
         query, key = _normalize_qk(packed[:, 0], packed[:, 1])
         decay = (-5. * gate_cpu.double().sigmoid()).exp()
         expected_out, expected_state = _reference(
@@ -1300,10 +1306,13 @@ def test_indexed_tc02_prefill_overrides(monkeypatch, heads, lengths, forced_repa
         first_decay = (-5. * gate_cpu[0, 0, 0].double().sigmoid()).exp()
         probe = (original[slots[0], 0, 0, 0].double() - 1.) * 64 * first_decay * scale
 
-    # Keep the ordinary token stride, which bypasses the contiguous-only CP schedule.
+    # Serving splits the packed projection into token-strided Q/K/V views.
     q, k, v = packed.cuda().unbind(1)
     assert q.stride() == k.stride() == v.stride() == (3 * heads * dim, dim, 1)
     gate, beta, initial = gate_cpu.cuda(), beta_cpu.cuda(), original.cuda()
+    if heads == 6 and forced_repair:
+        beta = torch.empty_strided(beta.shape, (3216, 1), device=beta.device,
+                                   dtype=beta.dtype).copy_(beta)
     pool = initial.clone()
     output = torch.empty(v.shape, device=v.device, dtype=v.dtype)
     alog, bias = torch.zeros(heads, device="cuda"), torch.zeros(heads, dim, device="cuda")
@@ -1325,15 +1334,19 @@ def test_indexed_tc02_prefill_overrides(monkeypatch, heads, lengths, forced_repa
         assert (state[slots] != original[slots]).flatten(1).any(1).all()
         if forced_repair:
             torch.testing.assert_close(out[0, 0].double(), probe.expand(dim), rtol=.025, atol=2e-6)
-        if heads == 4:
+        if heads in (4, 6):
             for seq, (begin, end) in enumerate(zip(offsets, offsets[1:])):
                 _assert_relative(out[begin:end].double(), expected_out[begin:end], (0, 2))
                 _assert_relative(state[slots[seq]].double(), expected_state[seq], (1, 2))
         return out, state
 
     reset()
+    _C.flashkda_cp_plan_cache_clear()
     call()
     eager = collect()
+    stats = _C.flashkda_cp_plan_cache_stats()
+    assert stats["d2h_reads"] == 0
+    assert stats["h2d_tables"] == (2 if expect_cp else 0)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         call()

@@ -167,7 +167,7 @@ bool flashkda_kr_is_preswizzled(hggcStream_t stream);
 
 // Short tc02 CP publishes one exact-zero flag per 64-row transition slice.
 void launch_flashkda_cp_prescan_zero_flags(
-    const void* v, const void* beta, const void* ws, void* chain, int32_t* zero_slices,
+    const void* v, int64_t v_stride, const void* beta, const void* ws, void* chain, int32_t* zero_slices,
     int tokens, int heads, int segments, int tiles, const int* table, hggcStream_t stream);
 void launch_flashkda_cp_merge_zero_flags(
     const void* chain, const void* initial, void* carries, const int32_t* indices,
