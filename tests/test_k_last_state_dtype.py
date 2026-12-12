@@ -382,6 +382,209 @@ def packed_args(args):
     )
 
 
+@pytest.mark.parametrize("sanity_value", [None, "0"], ids=["unset", "zero"])
+@pytest.mark.parametrize("activation_dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+@pytest.mark.parametrize("is_kda", [False, True], ids=["gdn", "kda"])
+@pytest.mark.parametrize("tunable", [False, True], ids=["default", "tunable"])
+@pytest.mark.parametrize("parameter,mismatch", [
+    (parameter, mismatch) for parameter in ("a", "b", "out") for mismatch in ("fp32", "other16")
+] + [("dt_bias", "fp64"), ("dt_bias", "other16")])
+def test_packed_rejects_mismatched_dtypes(
+    native, monkeypatch, sanity_value, activation_dtype, is_kda, tunable, parameter, mismatch,
+):
+    if sanity_value is None:
+        monkeypatch.delenv("PLA_SANITY_CHECK", raising=False)
+    else:
+        monkeypatch.setenv("PLA_SANITY_CHECK", sanity_value)
+    args, backing, _, _, _ = make_case(
+        torch.float32, activation_dtype, is_kda, "decode",
+        H=16, HV=16 if is_kda else 48, B=1, padded=False,
+    )
+    kwargs = packed_args(args)
+    kwargs["out"].fill_(3)
+    bad_dtype = {"fp32": torch.float32, "fp64": torch.float64, "other16": (
+        torch.bfloat16 if activation_dtype == torch.float16 else torch.float16)}[mismatch]
+    kwargs[parameter] = kwargs[parameter].to(bad_dtype)
+    call = fused_sigmoid_gating_delta_rule_forward_k_last_packed_tunable if tunable else packed_forward
+    if tunable:
+        kwargs.update(tunable_config())
+    before = backing.clone()
+    out_before = kwargs["out"].clone()
+    with pytest.raises(RuntimeError, match=rf"{parameter} dtype must match mixed_qkv"):
+        call(**kwargs)
+    torch.cuda.synchronize()
+    assert torch.equal(backing, before)
+    assert torch.equal(kwargs["out"], out_before)
+
+
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("activation_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("is_kda", [False, True])
+@pytest.mark.parametrize("tunable", [False, True])
+@pytest.mark.parametrize("graph", [False, True])
+def test_packed_valid_dtypes_without_sanity(
+    native, monkeypatch, state_dtype, activation_dtype, is_kda, tunable, graph,
+):
+    monkeypatch.delenv("PLA_SANITY_CHECK", raising=False)
+    args, backing, lengths, state_ids, cache_ids = make_case(
+        state_dtype, activation_dtype, is_kda, "decode",
+        H=16, HV=16 if is_kda else 48, B=2, padded=False,
+    )
+    expected_out, expected_state, _ = reference(
+        args, lengths, state_ids, cache_ids, dtype=torch.float64, device="cpu")
+    kwargs = packed_args(args)
+    call = fused_sigmoid_gating_delta_rule_forward_k_last_packed_tunable if tunable else packed_forward
+    if tunable:
+        kwargs.update(tunable_config())
+    before = backing.clone()
+    state_ptr = args["initial_state_source"].data_ptr()
+    out_ptr = kwargs["out"].data_ptr()
+    if graph:
+        call(**kwargs)
+        torch.cuda.synchronize()
+        backing.copy_(before)
+        capture = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(capture):
+            actual = call(**kwargs)
+        backing.copy_(before)
+        capture.replay()
+    else:
+        actual = call(**kwargs)
+    torch.cuda.synchronize()
+    assert actual.data_ptr() == out_ptr
+    assert args["initial_state_source"].data_ptr() == state_ptr
+    torch.testing.assert_close(actual.cpu(), expected_out, atol=1e-3, rtol=1e-2)
+    torch.testing.assert_close(args["initial_state_source"].cpu(), expected_state, atol=2e-3, rtol=8e-3)
+    assert torch.equal(backing[:, -256:], before[:, -256:])
+
+
+@pytest.mark.parametrize("sanity_enabled", [False, True])
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("activation_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("is_kda", [False, True])
+@pytest.mark.parametrize("tunable", [False, True])
+@pytest.mark.parametrize("graph", [False, True])
+def test_packed_fp32_dt_bias(
+    native, monkeypatch, sanity_enabled, state_dtype, activation_dtype, is_kda, tunable, graph,
+):
+    monkeypatch.setenv("PLA_SANITY_CHECK", "1" if sanity_enabled else "0")
+    args, backing, lengths, state_ids, cache_ids = make_case(
+        state_dtype, activation_dtype, is_kda, "decode",
+        H=16, HV=16 if is_kda else 48, B=2, padded=False,
+    )
+    args["dt_bias"] = torch.linspace(
+        -1.37123, 1.61357, args["dt_bias"].numel(), device="cuda", dtype=torch.float32,
+    ).reshape_as(args["dt_bias"])
+    expected_out, expected_state, _ = reference(
+        args, lengths, state_ids, cache_ids, dtype=torch.float64, device="cpu")
+    kwargs = packed_args(args)
+    call = fused_sigmoid_gating_delta_rule_forward_k_last_packed_tunable if tunable else packed_forward
+    if tunable:
+        kwargs.update(tunable_config())
+    before = backing.clone()
+    state_ptr, out_ptr = args["initial_state_source"].data_ptr(), kwargs["out"].data_ptr()
+    if graph:
+        call(**kwargs)
+        torch.cuda.synchronize()
+        backing.copy_(before)
+        capture = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(capture):
+            actual = call(**kwargs)
+        backing.copy_(before)
+        capture.replay()
+    else:
+        actual = call(**kwargs)
+    torch.cuda.synchronize()
+    assert actual.data_ptr() == out_ptr
+    assert args["initial_state_source"].data_ptr() == state_ptr
+    torch.testing.assert_close(actual.cpu(), expected_out, atol=1e-3, rtol=1e-2)
+    torch.testing.assert_close(args["initial_state_source"].cpu(), expected_state, atol=2e-3, rtol=8e-3)
+    assert torch.equal(backing[:, -256:], before[:, -256:])
+
+
+@pytest.mark.parametrize("activation_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("alog_dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("is_kda", [False, True])
+@pytest.mark.parametrize("tunable", [False, True])
+@pytest.mark.parametrize("graph", [False, True])
+def test_packed_fp32_dt_bias_preserves_precision(
+    native, monkeypatch, activation_dtype, alog_dtype, is_kda, tunable, graph,
+):
+    monkeypatch.delenv("PLA_SANITY_CHECK", raising=False)
+    args, backing, lengths, state_ids, cache_ids = make_case(
+        torch.float32, activation_dtype, is_kda, "decode",
+        H=16, HV=16 if is_kda else 48, B=1, padded=False,
+    )
+    args["initial_state_source"].fill_(1)
+    args["A_log"] = torch.zeros_like(args["A_log"], dtype=alog_dtype)
+    args["a"].zero_()
+    args["b"].fill_(-100)
+    args["dt_bias"] = torch.linspace(
+        0.713123, 1.317891, args["dt_bias"].numel(), device="cuda", dtype=torch.float32,
+    ).reshape_as(args["dt_bias"])
+    expected_out, expected_state, _ = reference(
+        args, lengths, state_ids, cache_ids, dtype=torch.float64, device="cpu")
+    rounded = dict(args, dt_bias=args["dt_bias"].to(activation_dtype))
+    _, rounded_state, _ = reference(
+        rounded, lengths, state_ids, cache_ids, dtype=torch.float64, device="cpu")
+    assert (expected_state[0] - rounded_state[0]).abs().max().item() > 1e-5
+    kwargs = packed_args(args)
+    call = fused_sigmoid_gating_delta_rule_forward_k_last_packed_tunable if tunable else packed_forward
+    if tunable:
+        kwargs.update(tunable_config())
+    before = backing.clone()
+    if graph:
+        call(**kwargs)
+        torch.cuda.synchronize()
+        backing.copy_(before)
+        capture = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(capture):
+            actual = call(**kwargs)
+        backing.copy_(before)
+        capture.replay()
+    else:
+        actual = call(**kwargs)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(actual.cpu(), expected_out, atol=1e-3, rtol=1e-2)
+    torch.testing.assert_close(args["initial_state_source"].cpu(), expected_state, atol=2e-7, rtol=2e-6)
+    assert torch.equal(backing[:, -256:], before[:, -256:])
+
+
+@pytest.mark.parametrize("B", [1, 16])
+@pytest.mark.parametrize("pure_decay", [False, True])
+@pytest.mark.parametrize("is_kda", [False, True])
+@pytest.mark.parametrize("tunable", [False, True])
+def test_packed_fp32_dt_bias_sequence(native, monkeypatch, B, pure_decay, is_kda, tunable):
+    monkeypatch.delenv("PLA_SANITY_CHECK", raising=False)
+    args, backing, lengths, state_ids, cache_ids = make_case(
+        torch.float32, torch.bfloat16, is_kda, "decode",
+        H=16, HV=16 if is_kda else 48, B=B, seed=20261212, padded=False,
+    )
+    args["dt_bias"] = torch.randn(args["dt_bias"].shape, dtype=torch.float32, device="cuda")
+    kwargs = packed_args(args)
+    call = fused_sigmoid_gating_delta_rule_forward_k_last_packed_tunable if tunable else packed_forward
+    if tunable:
+        kwargs.update(tunable_config())
+    golden_state = args["initial_state_source"].cpu().double()
+    before = backing.clone()
+    for _ in range(16):
+        for name in ("q", "k", "v", "a", "b"):
+            args[name].normal_()
+        if pure_decay:
+            args["a"].zero_()
+            args["b"].fill_(-100)
+        packed = packed_args(args)
+        kwargs.update(mixed_qkv=packed["mixed_qkv"], a=packed["a"], b=packed["b"])
+        golden_args = dict(args, initial_state_source=golden_state)
+        expected_out, golden_state, _ = reference(
+            golden_args, lengths, state_ids, cache_ids, dtype=torch.float64, device="cpu")
+        actual = call(**kwargs)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(actual.cpu(), expected_out, atol=1e-3, rtol=1e-2)
+        torch.testing.assert_close(args["initial_state_source"].cpu().double(), golden_state, atol=2e-6, rtol=2e-5)
+    assert torch.equal(backing[:, -256:], before[:, -256:])
+
+
 def check_head_case(kernel, H, HV, B=2, seed=2026, state_dtype=torch.float32,
                     activation_dtype=torch.bfloat16, is_kda=True, norm=True, T=4,
                     mode=None, lower_bound=None, tunable=False, graph=False, gate_layout=None,
