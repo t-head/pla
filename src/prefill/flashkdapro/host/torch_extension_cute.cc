@@ -855,6 +855,7 @@ int cp_cu_count() {
 // preserves per-device CU counts and environment overrides between forwards.
 struct Tc02Schedule {
     const CpConfig requested = cp_config_from_env();
+    bool packed_h6 = false;
 
     bool uses_measured_defaults() const {
         if (!measured_defaults.has_value()) measured_defaults = check_measured_defaults();
@@ -1053,6 +1054,18 @@ CpConfig tc02_measured_cp_config(CpConfig config, int T, int H, int N, bool varl
         config.mult_set = true;
         config.automatic_nt256 = !short_merge;
     };
+    if (schedule.packed_h6) {
+        int64_t longest = 0;
+        for (int i = 0; i < N; ++i)
+            longest = std::max(longest, (*raw)[i + 1] - (*raw)[i]);
+        // Target about four waves of BV64 segments (12 CTAs each on 39 CUs).
+        // Shorter tails do not amortize the prescan and merge. Without a
+        // cache, the segment tables cannot be warmed for graph capture.
+        const int mult = int(12 * longest / T);
+        if (mult >= 5 && cp_plan_cache_capacity() > 0)
+            apply({H, N, T, mult, {}, 8, false, 64});
+        return config;
+    }
     const auto matches = [&](const Entry& e) {
         return H == e.h && N == e.n && T == e.t &&
                std::equal(raw->begin(), raw->end(), e.ends);
@@ -1956,14 +1969,15 @@ void flashkda_fwd_impl(
     // layer without synchronising cu_seqlens back to the CPU.  The first miss
     // builds and uploads both descriptor tables before K1; subsequent hits
     // only establish stream ordering/lifetime on a newly seen stream.
-    const Tc02Schedule schedule;
-    const bool small_stateful_grid =
-        ((H == 4 && N == 1) || (N == 2 && (H == 4 || H == 6)))
-        && T_total >= 896 && T_total <= 4096 && conditioned && !conditioned->value_guard
-        && lower_bound == -5.0 && is_varlen && raw_cu_seqlens_opt
+    Tc02Schedule schedule;
+    const bool indexed_fp32 = indexed_state && state_is_fp32 && has_state_in && has_state_out;
+    const bool indexed_varlen = indexed_fp32 && is_varlen && raw_cu_seqlens_opt
         && raw_cu_seqlens_opt->size() == size_t(N + 1)
         && raw_cu_seqlens_opt->front() == 0 && raw_cu_seqlens_opt->back() == T_total
-        && indexed_state && state_is_fp32 && has_state_in && has_state_out
+        && lower_bound == -5.0 && conditioned && !conditioned->value_guard;
+    const bool small_stateful_grid =
+        ((H == 4 && N == 1) || (N == 2 && (H == 4 || H == 6)))
+        && T_total >= 896 && T_total <= 4096 && indexed_varlen
         && separate_outputs(/*allow_inplace_state=*/true)
         && flashkda::host_runtime::current_architecture()
             == flashkda::host_runtime::PpuArchitecture::kTc02
@@ -1976,11 +1990,21 @@ void flashkda_fwd_impl(
     }
     // Short CP spans expose more parallel segments on low-head single requests.
     const int cp_min_tiles = small_stateful_grid && N == 1 && T_total >= 2048 ? 24 : 0;
+    const bool nonempty = (!is_varlen && T_total > 0) || (raw_cu_seqlens_opt &&
+        std::adjacent_find(raw_cu_seqlens_opt->begin(), raw_cu_seqlens_opt->end(),
+            [](int64_t first, int64_t next) { return first >= next; }) == raw_cu_seqlens_opt->end());
+    // A packed H6 batch leaves only 24 BV32 CTAs on the longest request.
+    // Use BV16 for more independent value slices unless a long tail pays
+    // for the extra CP passes.
+    schedule.packed_h6 = H == 6 && (N == 4 || N == 5) && T_total >= 6144 && T_total <= 8192
+        && indexed_varlen && nonempty && q.stride(0) == 3 * H * Dd
+        && k.stride(0) == q.stride(0) && v.stride(0) == q.stride(0)
+        && flashkda::host_runtime::current_architecture() == flashkda::host_runtime::PpuArchitecture::kTc02
+        && schedule.uses_measured_defaults();
+    const bool dense_cp = indexed_fp32 && q.is_contiguous() && k.is_contiguous() &&
+        v.is_contiguous() && g.is_contiguous() && beta.is_contiguous();
     auto cp_cached = get_or_build_cp_plan(T_total, H, N, is_varlen, cu_t, raw_cu_seqlens_opt, q, torch_stream,
-                              schedule, lower_bound,
-                              indexed_state && state_is_fp32 && has_state_in && has_state_out && q.is_contiguous() &&
-                                  k.is_contiguous() && v.is_contiguous() && g.is_contiguous() && beta.is_contiguous(),
-                              cp_min_tiles);
+                              schedule, lower_bound, dense_cp || schedule.packed_h6, cp_min_tiles);
     const CpPlan& cp = cp_cached->plan;
     const torch::Tensor& seg_tbl_d = cp_cached->seg_tbl_d;
     const torch::Tensor& seq_seg_d = cp_cached->seq_seg_d;
@@ -2079,9 +2103,6 @@ void flashkda_fwd_impl(
     // Serial value slices load their own initial rows before publishing them.
     // Exact in-place state therefore needs neither a snapshot nor post-repair.
     aggregate_prepared_flags |= repair_in_serial;
-    const bool nonempty = (!is_varlen && T_total > 0) || (raw_cu_seqlens_opt &&
-        std::adjacent_find(raw_cu_seqlens_opt->begin(), raw_cu_seqlens_opt->end(),
-            [](int64_t first, int64_t next) { return first >= next; }) == raw_cu_seqlens_opt->end());
     const bool snapshot_in_classify = padded_raw && conditioned
         && conditioned->preserve_initial && !conditioned->value_guard && !repair_in_serial && nonempty;
     if (aggregate_prepared_flags || snapshot_in_classify)
@@ -2286,7 +2307,7 @@ void flashkda_fwd_impl(
     }
 
     if (!cp.engage) {
-        int preferred_dv = split_two_requests ? 16 : 0;
+        int preferred_dv = (split_two_requests || schedule.packed_h6) ? 16 : 0;
         int preferred_dk = split_two_requests ? 4 : 0;
         if (conditioned && lower_bound == -5.0 && raw_cu_seqlens_opt &&
             raw_cu_seqlens_opt->size() == size_t(N + 1) &&
@@ -2362,7 +2383,7 @@ void flashkda_fwd_impl(
     const bool use_zero_flags = !fp16_state && cp.automatic_short_merge && cp.bv == 64;
     if (use_zero_flags) {
         zero_slices = torch::empty({cp.n_seg, H, 2}, q.options().dtype(torch::kInt));
-        launch_flashkda_cp_prescan_zero_flags(v.data_ptr(), beta.data_ptr(), ws.data_ptr(), chain_state.data_ptr(),
+        launch_flashkda_cp_prescan_zero_flags(v.data_ptr(), v_stride, beta.data_ptr(), ws.data_ptr(), chain_state.data_ptr(),
                                               zero_slices.data_ptr<int32_t>(), T_total, H, cp.n_seg, total_tiles,
                                               seg_tbl_d.data_ptr<int32_t>(), stream);
         cp_check("pre_scan");
