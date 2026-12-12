@@ -783,6 +783,19 @@ void launch_verify(const Verify& p, hggcStream_t stream) {
 
 void launch_materialize(const Materialize& p, hggcStream_t stream) {
   if (p.batch == 0 || p.layers == 0) return;
+  if (p.format == CachedUKG && p.items.data && !p.targets.data && p.values.dtype == BF16 &&
+      (p.state.dtype == BF16 || p.state.dtype == F32) && p.capacity <= 16 &&
+      p.key_dim == 128 && p.value_dim == 128) {
+    const unsigned heads = unsigned(p.batch) * p.layers * p.value_heads;
+    if (p.state.dtype == BF16)
+      launch_cached_tiles<BF, 32>(p, heads, stream);
+    else if (heads <= 48)
+      // Narrow FP32 tiles expose more parallelism on small grids.
+      launch_cached_tiles<float, 16>(p, heads, stream);
+    else
+      launch_cached_tiles<float, 32>(p, heads, stream);
+    return;
+  }
   if (p.format == CompactDKG && !p.items.data && !p.n_items.data && !p.targets.data &&
       !p.descriptors.data && p.starts.data && p.metadata_indices.data &&
       p.metadata_slots >= p.replay_slots &&

@@ -12,13 +12,15 @@ __device__ __forceinline__ int64_t work_item(const Tensor& t, int row, int colum
                           static_cast<const int32_t*>(t.data)[offset];
 }
 
+__device__ __forceinline__ int materialize_rows(const Materialize& p) {
+  if (!p.n_items.data) return p.batch;
+  const int64_t count = index(p.n_items, 0);
+  assert(count >= 0 && count <= p.batch);
+  return count >= 0 && count <= p.batch ? int(count) : 0;
+}
+
 __device__ __forceinline__ MaterializeRange materialize_range(const Materialize& p, int row) {
   MaterializeRange w{};
-  if (p.n_items.data) {
-    const int64_t count = index(p.n_items, 0);
-    assert(count >= 0 && count <= p.batch);
-    if (row >= count) return w;
-  }
   if (p.items.data) {
     w.source = w.replay = work_item(p.items, row, 1);
     w.count = work_item(p.items, row, 2);
@@ -81,9 +83,108 @@ __device__ __forceinline__ S* materialize_state(const Materialize& p, int layer,
   return static_cast<S*>(p.state.data) + layer * p.state.stride[0] + slot * p.state.stride[1];
 }
 
+// Cached work lists carry a device-side prefix length that can change on every graph replay.
+// A bounded grid walks only that prefix. Each CTA owns a disjoint [V tile, K] state slice.
+template <class S, int V>
+__global__ __launch_bounds__(128) void materialize_cached_kernel(Materialize p) {
+  constexpr int K = 128, T = 16;
+  const int tid = threadIdx.x, warp = tid / 32, vbase = blockIdx.x * V;
+  // The host limits both factors to 65535. The product and final grid stride fit in uint32.
+  const unsigned heads = p.layers * p.value_heads;
+  const unsigned work = materialize_rows(p) * heads;
+  __shared__ __align__(32) BF keys[T * K], hi[T * V], lo[T * V];
+  __shared__ __align__(32) float delta[V * K];
+
+  for (unsigned i = blockIdx.y; i < work; i += gridDim.y) {
+    const int row = i / heads, head = i % heads;
+    const MaterializeRange w = materialize_range(p, row);
+    if (!w.active) continue;
+    const int layer = head / p.value_heads, hv = head % p.value_heads;
+    const int h = hv / (p.value_heads / p.heads);
+    S* state = materialize_state<S>(p, layer, w.source) + (hv * p.value_dim + vbase) * K;
+    const int64_t gate = history_gate_offset(p, p.gates, layer, w, hv, 0);
+    const float last = read<float>(p.gates, gate + w.count - 1);
+    // A layer descriptor or sliced slot need not be aligned for 16-byte transfers.
+    constexpr int E = sizeof(uint4) / sizeof(S);
+    const bool aligned = (reinterpret_cast<uintptr_t>(state) & 15) == 0;
+    uint4 old[V / E];
+    #pragma unroll
+    for (int j = 0; j < V / E; ++j) {
+      const int x = j * K + tid;
+      if (aligned) old[j] = reinterpret_cast<const uint4*>(state)[x];
+      else __builtin_memcpy(&old[j], state + x * E, sizeof(uint4));
+    }
+
+    // Mask both operands before the matrix product. Unused history may contain NaNs.
+    #pragma unroll
+    for (int x = tid; x < T * K / 8; x += 128) {
+      const int t = x / (K / 8), k = x % (K / 8) * 8;
+      uint4 key = make_uint4(0, 0, 0, 0);
+      if (t < w.count) {
+        const auto offset = history_vector_offset(p, p.keys, layer, w, h, t, k);
+        const BF* src = static_cast<const BF*>(p.keys.data) + offset;
+        if ((reinterpret_cast<uintptr_t>(src) & 15) == 0) key = *reinterpret_cast<const uint4*>(src);
+        else __builtin_memcpy(&key, src, sizeof(uint4));
+      }
+      reinterpret_cast<uint4*>(keys)[x] = key;
+    }
+    #pragma unroll
+    for (int x = tid; x < T * V; x += 128) {
+      const int t = x / V, v = vbase + x % V;
+      float scaled = 0.f;
+      if (t < w.count) {
+        const float value = read<BF>(p.values, history_vector_offset(p, p.values, layer, w, hv, t, v));
+        scaled = value * expf(last - read<float>(p.gates, gate + t));
+      }
+      hi[x] = BF(scaled);
+      lo[x] = BF(scaled - float(hi[x]));
+    }
+    __syncthreads();
+
+    // Accumulate both BF16 parts of the weighted update in FP32.
+    #pragma unroll
+    for (int tile = warp; tile < (V / 16) * (K / 16); tile += 4) {
+      const int v = tile / (K / 16) * 16, k = tile % (K / 16) * 16;
+      awmma::fragment<awmma::matrix_a, 16, 16, 16, BF, awmma::col_major> a;
+      awmma::fragment<awmma::matrix_b, 16, 16, 16, BF, awmma::row_major> b;
+      awmma::fragment<awmma::accumulator, 16, 16, 16, float> acc;
+      awmma::fill_fragment(acc, 0.f);
+      awmma::load_matrix_sync(b, keys + k, K);
+      awmma::load_matrix_sync(a, hi + v, V);
+      awmma::mma_sync(acc, a, b, acc);
+      awmma::load_matrix_sync(a, lo + v, V);
+      awmma::mma_sync(acc, a, b, acc);
+      awmma::store_matrix_sync(delta + v * K + k, acc, K, awmma::mem_row_major);
+    }
+    __syncthreads();
+
+    const float decay = expf(last);
+    #pragma unroll
+    for (int j = 0; j < V / E; ++j) {
+      const int x = j * K + tid;
+      S* elements = reinterpret_cast<S*>(&old[j]);
+      #pragma unroll
+      for (int e = 0; e < E; ++e)
+        elements[e] = S(float(elements[e]) * decay + delta[x * E + e]);
+      if (aligned) reinterpret_cast<uint4*>(state)[x] = old[j];
+      else __builtin_memcpy(state + x * E, &old[j], sizeof(uint4));
+    }
+    __syncthreads();
+  }
+}
+
+template <class S, int V>
+void launch_cached_tiles(const Materialize& p, unsigned heads, hggcStream_t stream) {
+  // Bound launch overhead on empty steps while keeping dense updates parallel.
+  constexpr unsigned max_head_blocks = 512;
+  const dim3 grid(p.value_dim / V, heads < max_head_blocks ? heads : max_head_blocks);
+  materialize_cached_kernel<S, V><<<grid, 128, 0, stream>>>(p);
+}
+
 template <class S, class C>
 __global__ __launch_bounds__(128) void materialize_compact_kernel(Materialize p) {
   const int row = blockIdx.y, layer = blockIdx.z / p.value_heads;
+  if (row >= materialize_rows(p)) return;
   const int hv = blockIdx.z % p.value_heads, h = hv / (p.value_heads / p.heads);
   const MaterializeRange w = materialize_range(p, row);
   if (!w.active) return;
@@ -178,6 +279,7 @@ __global__ __launch_bounds__(128) void materialize_compact_kernel(Materialize p)
 template <class S, class C>
 __global__ __launch_bounds__(128) void materialize_raw_kernel(Materialize p) {
   const int row = blockIdx.y, layer = blockIdx.z / p.value_heads;
+  if (row >= materialize_rows(p)) return;
   const int hv = blockIdx.z % p.value_heads, h = hv / (p.value_heads / p.heads);
   const MaterializeRange w = materialize_range(p, row);
   if (!w.active) return;
