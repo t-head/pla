@@ -1144,6 +1144,65 @@ class LifecycleTests(DeviceBase):
                 self.bits(actual, before)
             self.assertEqual(int(n), active)
 
+    def test_layered_commit_graph_sparse_and_full_batches(self):
+        # Signed keys and zero gates give exact BF16 updates even after graph replay.
+        t, batch = self.t, 67
+        # Odd slot stride exercises aligned and unaligned checkpoint transfers.
+        pool = t.full((2, batch, 4 * 128 * 128 + 1), 19, dtype=t.bfloat16, device=self.device)
+        state = pool[..., :-1].view(2, batch, 4, 128, 128)
+        scale = t.arange(1, 9).reshape(2, 1, 4)
+        u = scale.reshape(2, 1, 1, 1, 4, 1).expand(2, batch, 2, 16, 4, 128)
+        k = t.ones((2, batch, 2, 16, 2, 128), dtype=state.dtype, device=self.device)
+        k[:, :, 1].neg_()
+        k[..., 1, 1::2] = 0
+        k[:, 0, 0, 1:] = float("nan")
+        gates = t.zeros((2, batch, 2, 4, 16), dtype=t.float32, device=self.device)
+        rows = [[i, batch - 1 - i, 16 - i % 16, i % 2] for i in range(batch)]
+        rows[1][2] = 0  # An empty prefix must not suppress later work.
+        rows[-1][2] = 1  # The rest of this slot's history is poisoned.
+        n = t.zeros(1, dtype=t.int32, device=self.device)
+        kwargs = dict(ssm_states=state, old_u=u.to(state).contiguous(), old_k=k, old_G=gates,
+                      replay_work_items=t.tensor(rows, dtype=t.int32, device=self.device),
+                      n_writes=n, history_size=16)
+        commit = getattr(self.adapter, COMMIT)
+        commit(**kwargs)
+        graph = t.cuda.CUDAGraph()
+        with t.cuda.graph(graph):
+            commit(**kwargs)
+        for active in (1, 0, batch, 17):
+            state.fill_(1)
+            n.fill_(active)
+            graph.replay()
+            signed_count = t.zeros(batch, dtype=t.int32)
+            for _, slot, count, bank in rows[:active]:
+                signed_count[slot] = -count if bank else count
+            expected = (1 + scale * signed_count[:, None]).to(state.dtype)
+            expected = expected[..., None, None].expand(state.shape).clone()
+            expected[:, :, 2:, :, 1::2] = 1
+            self.bits(state, expected)
+            self.bits(pool[..., -1], t.full((2, batch), 19, dtype=state.dtype))
+
+    def test_layered_commit_unaligned_fp32_state_and_keys(self):
+        t, device = self.t, self.device
+        decay = 1 - 2**-10  # Rounds to one in BF16, so the update needs its low part.
+        pool = t.ones(128 * 128 + 2, dtype=t.float32, device=device)
+        state = pool[1:-1].view(1, 1, 1, 128, 128)
+        k = t.ones(4 * 128 + 1, dtype=t.bfloat16, device=device)[1:].view(1, 1, 2, 2, 1, 128)
+        k[..., 1::3] = 0
+        u = t.zeros_like(k)
+        u[..., 0, 0, ::2] = 1
+        gates = t.zeros((1, 1, 2, 1, 2), dtype=t.float32, device=device)
+        gates[..., 1] = math.log(decay)
+        getattr(self.adapter, COMMIT)(
+            ssm_states=state, old_u=u, old_k=k, old_G=gates,
+            replay_work_items=t.tensor([[0, 0, 2, 0]], dtype=t.int32, device=device),
+            n_writes=t.tensor(1, dtype=t.int32, device=device), history_size=2)
+        expected = t.full(state.shape, decay, dtype=t.float32)
+        expected[..., ::2, :] *= 2
+        expected[..., 1::3] = decay
+        t.testing.assert_close(self.cpu(state), expected, atol=1e-6, rtol=1e-6)
+        self.bits(pool[[0, -1]], t.ones(2, dtype=t.float32))
+
     def test_layered_descriptors_and_sliced_slot_views(self):
         c = CachedCase(B=2, H=1, HV=2)
         layers = [make_cached_case(c, shared_mapping=True, counts=[3, 7], seed=811 + i, device=self.device) for i in range(2)]
