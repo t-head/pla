@@ -270,10 +270,18 @@ def run_split_case(batch, heads, dtype=torch.float32, steps=4, ring_len=16,
     written = [f"replayssm_{name}" for name in ("rawv", "rawk", "g", "beta")]
     written += [f"intermediate_conv_{name}" for name in "qkv"]
     guarded = []
-    if layout == "packed_qkv":
+    if layout in ("packed_qkv", "fused_projection"):
         # Production Q/K/V share a token stride. Both convolution buffers
         # store the window before the packed channel dimension.
         tokens = torch.cat([vi["x_" + part] for part in "qkv"], dim=-2)
+        if layout == "fused_projection":
+            # Kimi-K3 projects [Q, K, V, output gate, f_a, beta, padding].
+            sizes = (3 * cfg.dim, cfg.dim, 128, heads, 4)
+            projection = tokens.new_zeros((1, cfg.T, sum(sizes)))
+            qkv, gate, _, beta, _ = projection.split(sizes, dim=-1)
+            tokens = qkv.view_as(tokens).copy_(tokens)
+            vi["onorm_gate"] = gate.view_as(vi["onorm_gate"]).copy_(vi["onorm_gate"])
+            vi["beta"] = beta.copy_(vi["beta"])
         for part, view in zip("qkv", tokens.chunk(3, dim=-2)):
             vi["x_" + part] = view
         for prefix in ("cs_", "intermediate_conv_"):
