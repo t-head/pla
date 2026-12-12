@@ -487,6 +487,16 @@ class FunctionalCITests(unittest.TestCase):
         # whitelist before being interpolated into paths or selectors.
         self.assertIn("BOARD: ${{ matrix.board }}", workflow)
         self.assertIn("'^[A-Za-z0-9._-]+$'", workflow)
+        # Torch versions come from a dispatch input too, so every board x torch
+        # pair builds its own wheel on a whitelisted preinstalled image.
+        self.assertIn("torch: ${{ fromJson(inputs.torch_versions || '[\"2.10.0\"]') }}", workflow)
+        resolve = workflow.split("- name: Resolve Torch image", 1)[1].split("      - ", 1)[0]
+        self.assertIn("shell: bash", resolve)
+        self.assertIn("TORCH: ${{ matrix.torch }}", resolve)
+        self.assertIn('*) echo "::error::Unsupported torch version', resolve)
+        for version in ("2.10.0", "2.13.0"):
+            self.assertEqual(resolve.count(f"{version}) image="), 1)
+        self.assertNotIn("env.SAIL_IMAGE", workflow)
         # The k8s self-hosted runner runs default-shell steps with /bin/sh,
         # which rejects bash-only options such as pipefail.
         validate = workflow.split("- name: Validate board selection", 1)[1].split("      - ", 1)[0]
@@ -497,6 +507,14 @@ class FunctionalCITests(unittest.TestCase):
         # failed board skips merge and publishing.
         self.assertLess(worker.index('mkdir -p "$PLA_REPORT_ROOT/wheels"'),
                         worker.index("for phase in decode prefill"))
+        # Each torch leg owns a report directory, and the staged wheel carries
+        # its Torch version in a local version tag: legs of one run produce
+        # identically named wheels and the publisher keeps the file name.
+        self.assertIn("torch-${{ matrix.torch }}", workflow)
+        self.assertIn(
+            '"$PLA_REPORT_ROOT/wheels/${wheel_name%%-cp*}${PLA_WHEEL_SUFFIX}-cp${wheel_name#*-cp}"',
+            worker)
+        self.assertIn("PLA_WHEEL_SUFFIX=${{ steps.torch.outputs.suffix }}", workflow)
         # The installed wheel's compiled extensions must be staged back into
         # the source tree between install and the suite, mirroring the
         # per-board PR workflow; repo-root `import pla` groups fail otherwise.
