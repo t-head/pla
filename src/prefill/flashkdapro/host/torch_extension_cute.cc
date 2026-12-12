@@ -2054,8 +2054,10 @@ void flashkda_fwd_impl(
     // work per request, without a separate launch. Larger requests retain the independently scheduled classifier.
     bool repair_in_serial = padded_raw && !cp.engage && !bt64_ready && conditioned &&
                             !conditioned->value_guard && (raw_cu_seqlens_opt || !is_varlen);
+    const int cu_count = cp_cu_count();
+    const int64_t chains = int64_t(N) * H;
     // Retain the established 64-C16 amortization floor for long small grids.
-    const bool long_serial_grid = N > 1 && 2 * int64_t(N) * H <= cp_cu_count()
+    const bool long_serial_grid = N > 1 && 2 * chains <= cu_count
         && int64_t(T_total) >= int64_t(N) * CHUNK * 64;
     if (repair_in_serial) {
         // A single logical request has no batch prefix or precision queue.
@@ -2288,43 +2290,20 @@ void flashkda_fwd_impl(
     if (!cp.engage) {
         int preferred_dv = split_two_requests ? 16 : 0;
         int preferred_dk = split_two_requests ? 4 : 0;
-        if (conditioned && lower_bound == -5.0 && raw_cu_seqlens_opt &&
+        if (N > 1 && 2 * chains > cu_count && nonempty && conditioned &&
+            lower_bound == -5.0 && raw_cu_seqlens_opt &&
             raw_cu_seqlens_opt->size() == size_t(N + 1) &&
             flashkda::host_runtime::current_architecture() ==
-                flashkda::host_runtime::PpuArchitecture::kTc02 && cp_cu_count() == 39) {
-            if (H == 8 && N == 3 && indexed_state && state_is_fp32 &&
-                has_state_in && has_state_out && !conditioned->value_guard &&
-                schedule.uses_measured_defaults() && separate_outputs(/*allow_inplace_state=*/true)) {
-                const auto& offsets = *raw_cu_seqlens_opt;
-                const int64_t first_end = offsets[1], second_end = offsets[2];
-                if (offsets.front() == 0 && offsets.back() == T_total &&
-                    first_end > 0 && second_end > first_end && second_end < T_total) {
-                    const auto longest = std::max({first_end, second_end - first_end,
-                                                   int64_t(T_total) - second_end});
-                    // A dominant long request leaves only 32 BV32 CTAs on 39 CUs.
-                    // Split the value lanes without changing its DK reduction.
-                    if (longest >= 24576 && longest < 32768 && 4 * longest >= 3LL * T_total) {
-                        preferred_dv = 16;
-                        preferred_dk = 1;
-                    }
-                }
-            }
-            struct ValueSplitShape { int heads, batch, tokens, offsets[6]; };
-            static constexpr ValueSplitShape known[] = {
-                {16, 1, 508, {0, 508}},
-                {32, 2, 920, {0, 121, 920}},
-                {32, 2, 1041, {0, 242, 1041}},
-                {32, 2, 1874, {0, 436, 1874}},
-                {12, 3, 3224, {0, 218, 1656, 3224}},
-                {16, 2, 1874, {0, 436, 1874}},
-                {48, 5, 32768, {0, 5963, 13826, 22400, 32230, 32768}},
-            };
-            for (const auto& shape : known) {
-                if (H == shape.heads && N == shape.batch && T_total == shape.tokens &&
-                    std::equal(raw_cu_seqlens_opt->begin(), raw_cu_seqlens_opt->end(), shape.offsets)) {
-                    preferred_dv = 32;
-                    break;
-                }
+                flashkda::host_runtime::PpuArchitecture::kTc02 && cu_count == 39) {
+            if (chains <= cu_count) {
+                // BV16 launches eight CTAs per chain. Leave one slot per CU
+                // spare for balanced batches near the residency limit.
+                preferred_dk = 1;
+                if (8 * chains <= 7LL * cu_count) preferred_dv = 16;
+            } else if (raw_cu_seqlens_opt->back() >= int64_t(N) * Dd) {
+                // For wider grids, split only when the token matrix per head
+                // is at least as large as the N recurrent states.
+                preferred_dv = 32;
             }
         }
         launch_flashkda_recurrence(

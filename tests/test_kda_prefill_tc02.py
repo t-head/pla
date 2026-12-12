@@ -1252,19 +1252,70 @@ def test_indexed_h6_two_request_recurrence():
     _check_dense_weak_gate(torch.float32, -12., 0., (121, 799), True, heads=6, packed=True)
 
 
-@pytest.mark.parametrize("heads,lengths", [
-    pytest.param(8, (3976, 26215, 2577), id="h8-long-ragged"),
-    pytest.param(4, (48, 160, 174, 200, 196, 125, 173, 146, 147, 160, 153),
-                 id="h4-small-batch"),
-])
-@pytest.mark.parametrize("forced_repair", [False, True], ids=["ordinary", "forced-repair"])
-def test_indexed_tc02_prefill_overrides(monkeypatch, heads, lengths, forced_repair):
-    """Cover indexed state updates on the tuned recurrence and repair paths."""
+def _use_tc02_defaults(monkeypatch):
     if torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count != 39:
         pytest.skip("requires the measured 39-CU TC02 schedules")
     for name in tuple(os.environ):
         if name.startswith("PLA_FLASHKDA_"):
             monkeypatch.delenv(name)
+
+
+@pytest.mark.parametrize("heads,lengths,bv,override", [
+    (1, (192,) * 19, 32, None), (1, (192,) * 20, 16, None),  # Small serial grid.
+    (17, (192,) * 2, 16, None), (7, (192,) * 5, 32, None),  # BV16 residency budget.
+    (12, (219, 1437, 1568), 16, None),  # Preserve K2's tile and select DK1.
+    (32, (122, 798), 32, None),
+    (32, (122, 798), 32, ("CP", "0")),
+    (32, (122, 798), 32, ("K2_DKSPLIT", "1")),
+    (32, (122, 798), 128, ("K2_DVSPLIT", "0")),
+    (32, (508,) + (1,) * 3, 128, None), (32, (509,) + (1,) * 3, 32, None),  # T = N * D.
+    (48, (1024,) * 7, 32, None),  # More than eight chains per CU.
+])
+def test_tc02_packed_value_grid(monkeypatch, heads, lengths, bv, override):
+    """Check the launched value tile and DK split on the serial path."""
+    _use_tc02_defaults(monkeypatch)
+    if override:
+        monkeypatch.setenv("PLA_FLASHKDA_" + override[0], override[1])
+    cuda = torch.profiler.ProfilerActivity.CUDA
+    if not torch.autograd.kineto_available() or cuda not in torch.profiler.supported_activities():
+        pytest.skip("requires CUDA kernel profiling")
+
+    offsets = tuple(_offsets(lengths))
+    with torch.device("cuda"):
+        q, k, v = torch.zeros(offsets[-1], 3, heads, 128, dtype=torch.bfloat16).unbind(1)
+        gate = torch.zeros_like(q)
+        beta = torch.zeros(offsets[-1], heads, dtype=torch.bfloat16)
+        alog, bias = torch.zeros(heads), torch.zeros(heads, 128)
+        state = torch.zeros(len(lengths), heads, 128, 128)
+        slots = torch.arange(len(lengths), dtype=torch.int32)
+        cu = torch.tensor(offsets, dtype=torch.int32)
+        out = torch.empty_like(v)
+
+    with torch.profiler.profile(activities=[cuda]) as prof:
+        flashkda_fwd(q, k, v, gate, beta, alog, bias, out, state_pool=state,
+                     state_indices=slots, cu_seqlens=cu, raw_cu_seqlens=offsets)
+        torch.cuda.synchronize()
+    kernels = [e.name for e in prof.events() if "flashkda_recurrence_nows_kernel" in e.name]
+    assert len(kernels) == 1 and f",{bv},1," in kernels[0].replace(" ", ""), kernels
+
+
+@pytest.mark.parametrize("heads,lengths", [
+    pytest.param(8, (3976, 26215, 2577), id="h8-long-ragged"),
+    pytest.param(4, (48, 160, 174, 200, 196, 125, 173, 146, 147, 160, 153),
+                 id="h4-small-batch"),
+    pytest.param(6, (509, 3356, 3659, 668), id="h6-packed-long-tail"),
+    pytest.param(4, (200, 160, 174, 1, 1), id="h4-packed-short-pnd"),
+    pytest.param(4, (352, 281, 307, 1, 1), id="h4-packed-pnd"),
+    pytest.param(6, (1800, 1900, 1700, 2000, 1816), id="h6-packed-balanced"),
+    pytest.param(8, (512,) * 4, id="h8-packed-bv16"),
+    pytest.param(8, (512,) * 5, id="h8-packed-bv32"),
+])
+@pytest.mark.parametrize("forced_repair", [False, True], ids=["ordinary", "forced-repair"])
+def test_indexed_tc02_prefill_overrides(monkeypatch, heads, lengths, forced_repair):
+    """Cover indexed state updates on the tuned recurrence and repair paths."""
+    from pla.prefill.flashkdapro import _C
+
+    _use_tc02_defaults(monkeypatch)
 
     offsets = tuple(_offsets(lengths))
     tokens, dim = offsets[-1], 128
@@ -1276,6 +1327,13 @@ def test_indexed_tc02_prefill_overrides(monkeypatch, heads, lengths, forced_repa
     untouched = list(range(0, 2 * len(lengths) + 1, 2))
     original = .05 * torch.randn(len(slots) + len(untouched), heads, dim, dim,
                                  generator=rng, dtype=torch.float32)
+    if heads == 6 and not forced_repair:
+        # At unit decay, equal halves of K preserve the FP32 state difference.
+        packed[:, 1, -1, 64:] = packed[:, 1, -1, :64]
+        packed[:, 2, -1].zero_()
+        gate_cpu[:, -1].fill_(-100.)
+        original[:, -1].fill_(1.)
+        original[:, -1, :, :64] = 1.003
     if forced_repair:
         # One saturated, duplicate-key tile selects a short request/head for repair.
         packed[0, 0, 0, :64] = 1.
@@ -1287,9 +1345,7 @@ def test_indexed_tc02_prefill_overrides(monkeypatch, heads, lengths, forced_repa
         original[slots[0], 0].fill_(1.)
         original[slots[0], 0, :, :64] = 1.003
 
-    if heads == 4:
-        # A request exceeds the fused recurrence scan window, so the in-place
-        # indexed state uses the small-batch classifier and striped repair.
+    if heads in (4, 6):
         query, key = _normalize_qk(packed[:, 0], packed[:, 1])
         decay = (-5. * gate_cpu.double().sigmoid()).exp()
         expected_out, expected_state = _reference(
@@ -1300,10 +1356,13 @@ def test_indexed_tc02_prefill_overrides(monkeypatch, heads, lengths, forced_repa
         first_decay = (-5. * gate_cpu[0, 0, 0].double().sigmoid()).exp()
         probe = (original[slots[0], 0, 0, 0].double() - 1.) * 64 * first_decay * scale
 
-    # Keep the ordinary token stride, which bypasses the contiguous-only CP schedule.
+    # Serving splits the packed projection into token-strided Q/K/V views.
     q, k, v = packed.cuda().unbind(1)
     assert q.stride() == k.stride() == v.stride() == (3 * heads * dim, dim, 1)
     gate, beta, initial = gate_cpu.cuda(), beta_cpu.cuda(), original.cuda()
+    if heads == 6 and forced_repair:
+        beta = torch.empty_strided(beta.shape, (3 * heads * dim, 1), device=beta.device,
+                                   dtype=beta.dtype).copy_(beta)
     pool = initial.clone()
     output = torch.empty(v.shape, device=v.device, dtype=v.dtype)
     alog, bias = torch.zeros(heads, device="cuda"), torch.zeros(heads, dim, device="cuda")
@@ -1325,15 +1384,18 @@ def test_indexed_tc02_prefill_overrides(monkeypatch, heads, lengths, forced_repa
         assert (state[slots] != original[slots]).flatten(1).any(1).all()
         if forced_repair:
             torch.testing.assert_close(out[0, 0].double(), probe.expand(dim), rtol=.025, atol=2e-6)
-        if heads == 4:
+        if heads in (4, 6):
             for seq, (begin, end) in enumerate(zip(offsets, offsets[1:])):
                 _assert_relative(out[begin:end].double(), expected_out[begin:end], (0, 2))
                 _assert_relative(state[slots[seq]].double(), expected_state[seq], (1, 2))
         return out, state
 
     reset()
+    _C.flashkda_cp_plan_cache_clear()
     call()
     eager = collect()
+    stats = _C.flashkda_cp_plan_cache_stats()
+    assert stats["h2d_tables"] == stats["d2h_reads"] == 0
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         call()
@@ -1341,12 +1403,11 @@ def test_indexed_tc02_prefill_overrides(monkeypatch, heads, lengths, forced_repa
     graph.replay()
     assert all(torch.equal(a, b) for a, b in zip(eager, collect()))
 
-    if heads == 8:
-        # Compare the automatic BV16 path with the established BV32/DK1 path.
-        monkeypatch.setenv("PLA_FLASHKDA_K2_DVSPLIT", "32")
-        reset()
-        call()
-        assert all(torch.equal(a, b) for a, b in zip(eager, collect()))
+    # Value tiling must preserve the FP32 recurrence on both sides of the grid limit.
+    monkeypatch.setenv("PLA_FLASHKDA_K2_DVSPLIT", "32")
+    reset()
+    call()
+    assert all(torch.equal(a, b) for a, b in zip(eager, collect()))
 
 
 def _check_dense_weak_gate(state_dtype, raw_gate, raw_beta, lengths, indexed,
