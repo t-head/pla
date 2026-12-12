@@ -57,12 +57,13 @@ static void check_packed_dtypes(
     const torch::Tensor& dt_bias, const torch::Tensor& out
 ) {
     const auto dtype = mixed_qkv.scalar_type();
-    for (const auto& item : {std::make_pair(&a, "a"), {&b, "b"},
-                            {&dt_bias, "dt_bias"}, {&out, "out"}}) {
+    for (const auto& item : {std::make_pair(&a, "a"), {&b, "b"}, {&out, "out"}}) {
         TORCH_CHECK(item.first->scalar_type() == dtype,
                     item.second, " dtype must match mixed_qkv (", dtype,
                     "), got ", item.first->scalar_type());
     }
+    TORCH_CHECK(dt_bias.scalar_type() == dtype || dt_bias.scalar_type() == at::kFloat,
+                "dt_bias dtype must match mixed_qkv or be float32, got ", dt_bias.scalar_type());
 }
 
 
@@ -236,7 +237,7 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last_packed(
 
     k_last_packed_launcher_t launcher = get_k_last_packed_launcher_dispatch(
         tp.bv, tp.wn, tp.sn, tp.hv_per_cta,
-        mixed_qkv.scalar_type(), A_log.scalar_type(), state_dtype);
+        mixed_qkv.scalar_type(), A_log.scalar_type(), dt_bias.scalar_type(), state_dtype);
     TORCH_CHECK(launcher != nullptr, "No kernel instantiation for BV=", tp.bv, " WN=", tp.wn, " SN=", tp.sn, " HV_PER_CTA=", tp.hv_per_cta, " state_dtype=", state_dtype);
 
     launch_k_last_packed_impl(launcher, shared_mem_size, grid, pla::current_stream(),
@@ -347,7 +348,7 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last_packed_tunable(
     const int shared_mem_size = static_cast<int>(shared_layout.total_bytes);
 
     k_last_packed_launcher_t launcher = get_k_last_packed_launcher_dispatch(
-        bv, wn, sn, hv_per_cta, mixed_qkv.scalar_type(), A_log.scalar_type(), state_dtype);
+        bv, wn, sn, hv_per_cta, mixed_qkv.scalar_type(), A_log.scalar_type(), dt_bias.scalar_type(), state_dtype);
     TORCH_CHECK(launcher != nullptr, "No kernel instantiation for BV=", bv, " WN=", wn, " SN=", sn, " HV_PER_CTA=", hv_per_cta, " state_dtype=", state_dtype);
 
     launch_k_last_packed_impl(launcher, shared_mem_size, grid, pla::current_stream(),

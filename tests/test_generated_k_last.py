@@ -93,6 +93,22 @@ class GeneratedKLastTest(unittest.TestCase):
                 self.assert_generated(name, codegen.generate_k_last_packed_cu(bv, wn, sn, hv))
         self.assertEqual(expected_names, {p.name for p in GEN_DIR.glob("k_last_packed_bv*.cu")})
 
+    def test_packed_fp32_bias_instantiations(self):
+        header = codegen.generate_dispatch_header_k_last_packed(self.combos)
+        self.assertIn("at::ScalarType dt_bias_type", header)
+        for bv, wn, sn, hv in self.combos:
+            source = codegen.generate_k_last_packed_cu(bv, wn, sn, hv)
+            for (_, state_short), (_, _, alog_short), (_, _, scalar_short) in (
+                (state, alog, scalar) for state in codegen.STATE_TYPES
+                for alog in codegen.ALOG_TYPES for scalar in codegen.SCALAR_TYPES
+            ):
+                name = codegen.wrapper_name_k_last_packed(
+                    bv, wn, sn, hv, alog_short, scalar_short, state_short, "f32")
+                body = source.split(f"void {name}(", 1)[1].split("\n}", 1)[0]
+                self.assertEqual(body.count("reinterpret_cast<const float*>(dt_bias)"), 2)
+                self.assertIn(f"return {name};", header)
+                self.assertIn("dt_bias_type == at::ScalarType::Float", header)
+
     def test_dispatch_headers(self):
         for suffix, generator in (
             ("k_last", codegen.generate_dispatch_header_k_last),

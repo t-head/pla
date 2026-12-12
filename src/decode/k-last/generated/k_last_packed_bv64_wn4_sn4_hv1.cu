@@ -51,7 +51,7 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_f32_fp16(
     constexpr int WARP_SIZE = 32;
     auto block = dim3(WARP_SIZE, 4);
     if (is_kda) {
-    fused_sigmoid_gating_delta_kernel_packed<float, __half, 4, 64, 1, 4, true, true, float>
+    fused_sigmoid_gating_delta_kernel_packed<float, __half, 4, 64, 1, 4, true, true, float, __half>
         <<<grid, block, shared_mem_size, stream>>>(
         reinterpret_cast<const float*>(A_log),
         reinterpret_cast<const __half*>(a),
@@ -68,11 +68,64 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_f32_fp16(
         use_qk_l2norm, is_sglang
     );
     } else {
-    fused_sigmoid_gating_delta_kernel_packed<float, __half, 4, 64, 1, 4, false, true, float>
+    fused_sigmoid_gating_delta_kernel_packed<float, __half, 4, 64, 1, 4, false, true, float, __half>
         <<<grid, block, shared_mem_size, stream>>>(
         reinterpret_cast<const float*>(A_log),
         reinterpret_cast<const __half*>(a),
         reinterpret_cast<const __half*>(dt_bias),
+        softplus_beta, softplus_threshold,
+        reinterpret_cast<const __half*>(mixed_qkv),
+        reinterpret_cast<const __half*>(b),
+        reinterpret_cast<__half*>(o),
+        reinterpret_cast<float*>(h0_source), cu_seqlens, h0_indices,
+        scale, T_max,
+        stride_a, stride_qkv, stride_b,
+        h0_slot_stride,
+        B, H, HV, K, V,
+        use_qk_l2norm, is_sglang
+    );
+    }
+}
+
+void launch_k_last_packed_bv64_wn4_sn4_hv1_f32_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream
+) {
+    constexpr int WARP_SIZE = 32;
+    auto block = dim3(WARP_SIZE, 4);
+    if (is_kda) {
+    fused_sigmoid_gating_delta_kernel_packed<float, __half, 4, 64, 1, 4, true, true, float, float>
+        <<<grid, block, shared_mem_size, stream>>>(
+        reinterpret_cast<const float*>(A_log),
+        reinterpret_cast<const __half*>(a),
+        reinterpret_cast<const float*>(dt_bias),
+        softplus_beta, softplus_threshold,
+        reinterpret_cast<const __half*>(mixed_qkv),
+        reinterpret_cast<const __half*>(b),
+        reinterpret_cast<__half*>(o),
+        reinterpret_cast<float*>(h0_source), cu_seqlens, h0_indices,
+        scale, T_max,
+        stride_a, stride_qkv, stride_b,
+        h0_slot_stride,
+        B, H, HV, K, V,
+        use_qk_l2norm, is_sglang
+    );
+    } else {
+    fused_sigmoid_gating_delta_kernel_packed<float, __half, 4, 64, 1, 4, false, true, float, float>
+        <<<grid, block, shared_mem_size, stream>>>(
+        reinterpret_cast<const float*>(A_log),
+        reinterpret_cast<const __half*>(a),
+        reinterpret_cast<const float*>(dt_bias),
         softplus_beta, softplus_threshold,
         reinterpret_cast<const __half*>(mixed_qkv),
         reinterpret_cast<const __half*>(b),
@@ -104,7 +157,7 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_f32_bf16(
     constexpr int WARP_SIZE = 32;
     auto block = dim3(WARP_SIZE, 4);
     if (is_kda) {
-    fused_sigmoid_gating_delta_kernel_packed<float, __ppu_bfloat16, 4, 64, 1, 4, true, true, float>
+    fused_sigmoid_gating_delta_kernel_packed<float, __ppu_bfloat16, 4, 64, 1, 4, true, true, float, __ppu_bfloat16>
         <<<grid, block, shared_mem_size, stream>>>(
         reinterpret_cast<const float*>(A_log),
         reinterpret_cast<const __ppu_bfloat16*>(a),
@@ -121,11 +174,64 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_f32_bf16(
         use_qk_l2norm, is_sglang
     );
     } else {
-    fused_sigmoid_gating_delta_kernel_packed<float, __ppu_bfloat16, 4, 64, 1, 4, false, true, float>
+    fused_sigmoid_gating_delta_kernel_packed<float, __ppu_bfloat16, 4, 64, 1, 4, false, true, float, __ppu_bfloat16>
         <<<grid, block, shared_mem_size, stream>>>(
         reinterpret_cast<const float*>(A_log),
         reinterpret_cast<const __ppu_bfloat16*>(a),
         reinterpret_cast<const __ppu_bfloat16*>(dt_bias),
+        softplus_beta, softplus_threshold,
+        reinterpret_cast<const __ppu_bfloat16*>(mixed_qkv),
+        reinterpret_cast<const __ppu_bfloat16*>(b),
+        reinterpret_cast<__ppu_bfloat16*>(o),
+        reinterpret_cast<float*>(h0_source), cu_seqlens, h0_indices,
+        scale, T_max,
+        stride_a, stride_qkv, stride_b,
+        h0_slot_stride,
+        B, H, HV, K, V,
+        use_qk_l2norm, is_sglang
+    );
+    }
+}
+
+void launch_k_last_packed_bv64_wn4_sn4_hv1_f32_bf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream
+) {
+    constexpr int WARP_SIZE = 32;
+    auto block = dim3(WARP_SIZE, 4);
+    if (is_kda) {
+    fused_sigmoid_gating_delta_kernel_packed<float, __ppu_bfloat16, 4, 64, 1, 4, true, true, float, float>
+        <<<grid, block, shared_mem_size, stream>>>(
+        reinterpret_cast<const float*>(A_log),
+        reinterpret_cast<const __ppu_bfloat16*>(a),
+        reinterpret_cast<const float*>(dt_bias),
+        softplus_beta, softplus_threshold,
+        reinterpret_cast<const __ppu_bfloat16*>(mixed_qkv),
+        reinterpret_cast<const __ppu_bfloat16*>(b),
+        reinterpret_cast<__ppu_bfloat16*>(o),
+        reinterpret_cast<float*>(h0_source), cu_seqlens, h0_indices,
+        scale, T_max,
+        stride_a, stride_qkv, stride_b,
+        h0_slot_stride,
+        B, H, HV, K, V,
+        use_qk_l2norm, is_sglang
+    );
+    } else {
+    fused_sigmoid_gating_delta_kernel_packed<float, __ppu_bfloat16, 4, 64, 1, 4, false, true, float, float>
+        <<<grid, block, shared_mem_size, stream>>>(
+        reinterpret_cast<const float*>(A_log),
+        reinterpret_cast<const __ppu_bfloat16*>(a),
+        reinterpret_cast<const float*>(dt_bias),
         softplus_beta, softplus_threshold,
         reinterpret_cast<const __ppu_bfloat16*>(mixed_qkv),
         reinterpret_cast<const __ppu_bfloat16*>(b),
@@ -157,7 +263,7 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_fp16(
     constexpr int WARP_SIZE = 32;
     auto block = dim3(WARP_SIZE, 4);
     if (is_kda) {
-    fused_sigmoid_gating_delta_kernel_packed<__half, __half, 4, 64, 1, 4, true, true, float>
+    fused_sigmoid_gating_delta_kernel_packed<__half, __half, 4, 64, 1, 4, true, true, float, __half>
         <<<grid, block, shared_mem_size, stream>>>(
         reinterpret_cast<const __half*>(A_log),
         reinterpret_cast<const __half*>(a),
@@ -174,11 +280,64 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_fp16(
         use_qk_l2norm, is_sglang
     );
     } else {
-    fused_sigmoid_gating_delta_kernel_packed<__half, __half, 4, 64, 1, 4, false, true, float>
+    fused_sigmoid_gating_delta_kernel_packed<__half, __half, 4, 64, 1, 4, false, true, float, __half>
         <<<grid, block, shared_mem_size, stream>>>(
         reinterpret_cast<const __half*>(A_log),
         reinterpret_cast<const __half*>(a),
         reinterpret_cast<const __half*>(dt_bias),
+        softplus_beta, softplus_threshold,
+        reinterpret_cast<const __half*>(mixed_qkv),
+        reinterpret_cast<const __half*>(b),
+        reinterpret_cast<__half*>(o),
+        reinterpret_cast<float*>(h0_source), cu_seqlens, h0_indices,
+        scale, T_max,
+        stride_a, stride_qkv, stride_b,
+        h0_slot_stride,
+        B, H, HV, K, V,
+        use_qk_l2norm, is_sglang
+    );
+    }
+}
+
+void launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream
+) {
+    constexpr int WARP_SIZE = 32;
+    auto block = dim3(WARP_SIZE, 4);
+    if (is_kda) {
+    fused_sigmoid_gating_delta_kernel_packed<__half, __half, 4, 64, 1, 4, true, true, float, float>
+        <<<grid, block, shared_mem_size, stream>>>(
+        reinterpret_cast<const __half*>(A_log),
+        reinterpret_cast<const __half*>(a),
+        reinterpret_cast<const float*>(dt_bias),
+        softplus_beta, softplus_threshold,
+        reinterpret_cast<const __half*>(mixed_qkv),
+        reinterpret_cast<const __half*>(b),
+        reinterpret_cast<__half*>(o),
+        reinterpret_cast<float*>(h0_source), cu_seqlens, h0_indices,
+        scale, T_max,
+        stride_a, stride_qkv, stride_b,
+        h0_slot_stride,
+        B, H, HV, K, V,
+        use_qk_l2norm, is_sglang
+    );
+    } else {
+    fused_sigmoid_gating_delta_kernel_packed<__half, __half, 4, 64, 1, 4, false, true, float, float>
+        <<<grid, block, shared_mem_size, stream>>>(
+        reinterpret_cast<const __half*>(A_log),
+        reinterpret_cast<const __half*>(a),
+        reinterpret_cast<const float*>(dt_bias),
         softplus_beta, softplus_threshold,
         reinterpret_cast<const __half*>(mixed_qkv),
         reinterpret_cast<const __half*>(b),
@@ -210,7 +369,7 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_bf16(
     constexpr int WARP_SIZE = 32;
     auto block = dim3(WARP_SIZE, 4);
     if (is_kda) {
-    fused_sigmoid_gating_delta_kernel_packed<__half, __ppu_bfloat16, 4, 64, 1, 4, true, true, float>
+    fused_sigmoid_gating_delta_kernel_packed<__half, __ppu_bfloat16, 4, 64, 1, 4, true, true, float, __ppu_bfloat16>
         <<<grid, block, shared_mem_size, stream>>>(
         reinterpret_cast<const __half*>(A_log),
         reinterpret_cast<const __ppu_bfloat16*>(a),
@@ -227,11 +386,64 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_bf16(
         use_qk_l2norm, is_sglang
     );
     } else {
-    fused_sigmoid_gating_delta_kernel_packed<__half, __ppu_bfloat16, 4, 64, 1, 4, false, true, float>
+    fused_sigmoid_gating_delta_kernel_packed<__half, __ppu_bfloat16, 4, 64, 1, 4, false, true, float, __ppu_bfloat16>
         <<<grid, block, shared_mem_size, stream>>>(
         reinterpret_cast<const __half*>(A_log),
         reinterpret_cast<const __ppu_bfloat16*>(a),
         reinterpret_cast<const __ppu_bfloat16*>(dt_bias),
+        softplus_beta, softplus_threshold,
+        reinterpret_cast<const __ppu_bfloat16*>(mixed_qkv),
+        reinterpret_cast<const __ppu_bfloat16*>(b),
+        reinterpret_cast<__ppu_bfloat16*>(o),
+        reinterpret_cast<float*>(h0_source), cu_seqlens, h0_indices,
+        scale, T_max,
+        stride_a, stride_qkv, stride_b,
+        h0_slot_stride,
+        B, H, HV, K, V,
+        use_qk_l2norm, is_sglang
+    );
+    }
+}
+
+void launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_bf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream
+) {
+    constexpr int WARP_SIZE = 32;
+    auto block = dim3(WARP_SIZE, 4);
+    if (is_kda) {
+    fused_sigmoid_gating_delta_kernel_packed<__half, __ppu_bfloat16, 4, 64, 1, 4, true, true, float, float>
+        <<<grid, block, shared_mem_size, stream>>>(
+        reinterpret_cast<const __half*>(A_log),
+        reinterpret_cast<const __ppu_bfloat16*>(a),
+        reinterpret_cast<const float*>(dt_bias),
+        softplus_beta, softplus_threshold,
+        reinterpret_cast<const __ppu_bfloat16*>(mixed_qkv),
+        reinterpret_cast<const __ppu_bfloat16*>(b),
+        reinterpret_cast<__ppu_bfloat16*>(o),
+        reinterpret_cast<float*>(h0_source), cu_seqlens, h0_indices,
+        scale, T_max,
+        stride_a, stride_qkv, stride_b,
+        h0_slot_stride,
+        B, H, HV, K, V,
+        use_qk_l2norm, is_sglang
+    );
+    } else {
+    fused_sigmoid_gating_delta_kernel_packed<__half, __ppu_bfloat16, 4, 64, 1, 4, false, true, float, float>
+        <<<grid, block, shared_mem_size, stream>>>(
+        reinterpret_cast<const __half*>(A_log),
+        reinterpret_cast<const __ppu_bfloat16*>(a),
+        reinterpret_cast<const float*>(dt_bias),
         softplus_beta, softplus_threshold,
         reinterpret_cast<const __ppu_bfloat16*>(mixed_qkv),
         reinterpret_cast<const __ppu_bfloat16*>(b),
@@ -263,7 +475,7 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_fp16(
     constexpr int WARP_SIZE = 32;
     auto block = dim3(WARP_SIZE, 4);
     if (is_kda) {
-    fused_sigmoid_gating_delta_kernel_packed<__ppu_bfloat16, __half, 4, 64, 1, 4, true, true, float>
+    fused_sigmoid_gating_delta_kernel_packed<__ppu_bfloat16, __half, 4, 64, 1, 4, true, true, float, __half>
         <<<grid, block, shared_mem_size, stream>>>(
         reinterpret_cast<const __ppu_bfloat16*>(A_log),
         reinterpret_cast<const __half*>(a),
@@ -280,11 +492,64 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_fp16(
         use_qk_l2norm, is_sglang
     );
     } else {
-    fused_sigmoid_gating_delta_kernel_packed<__ppu_bfloat16, __half, 4, 64, 1, 4, false, true, float>
+    fused_sigmoid_gating_delta_kernel_packed<__ppu_bfloat16, __half, 4, 64, 1, 4, false, true, float, __half>
         <<<grid, block, shared_mem_size, stream>>>(
         reinterpret_cast<const __ppu_bfloat16*>(A_log),
         reinterpret_cast<const __half*>(a),
         reinterpret_cast<const __half*>(dt_bias),
+        softplus_beta, softplus_threshold,
+        reinterpret_cast<const __half*>(mixed_qkv),
+        reinterpret_cast<const __half*>(b),
+        reinterpret_cast<__half*>(o),
+        reinterpret_cast<float*>(h0_source), cu_seqlens, h0_indices,
+        scale, T_max,
+        stride_a, stride_qkv, stride_b,
+        h0_slot_stride,
+        B, H, HV, K, V,
+        use_qk_l2norm, is_sglang
+    );
+    }
+}
+
+void launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream
+) {
+    constexpr int WARP_SIZE = 32;
+    auto block = dim3(WARP_SIZE, 4);
+    if (is_kda) {
+    fused_sigmoid_gating_delta_kernel_packed<__ppu_bfloat16, __half, 4, 64, 1, 4, true, true, float, float>
+        <<<grid, block, shared_mem_size, stream>>>(
+        reinterpret_cast<const __ppu_bfloat16*>(A_log),
+        reinterpret_cast<const __half*>(a),
+        reinterpret_cast<const float*>(dt_bias),
+        softplus_beta, softplus_threshold,
+        reinterpret_cast<const __half*>(mixed_qkv),
+        reinterpret_cast<const __half*>(b),
+        reinterpret_cast<__half*>(o),
+        reinterpret_cast<float*>(h0_source), cu_seqlens, h0_indices,
+        scale, T_max,
+        stride_a, stride_qkv, stride_b,
+        h0_slot_stride,
+        B, H, HV, K, V,
+        use_qk_l2norm, is_sglang
+    );
+    } else {
+    fused_sigmoid_gating_delta_kernel_packed<__ppu_bfloat16, __half, 4, 64, 1, 4, false, true, float, float>
+        <<<grid, block, shared_mem_size, stream>>>(
+        reinterpret_cast<const __ppu_bfloat16*>(A_log),
+        reinterpret_cast<const __half*>(a),
+        reinterpret_cast<const float*>(dt_bias),
         softplus_beta, softplus_threshold,
         reinterpret_cast<const __half*>(mixed_qkv),
         reinterpret_cast<const __half*>(b),
@@ -316,7 +581,7 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_bf16(
     constexpr int WARP_SIZE = 32;
     auto block = dim3(WARP_SIZE, 4);
     if (is_kda) {
-    fused_sigmoid_gating_delta_kernel_packed<__ppu_bfloat16, __ppu_bfloat16, 4, 64, 1, 4, true, true, float>
+    fused_sigmoid_gating_delta_kernel_packed<__ppu_bfloat16, __ppu_bfloat16, 4, 64, 1, 4, true, true, float, __ppu_bfloat16>
         <<<grid, block, shared_mem_size, stream>>>(
         reinterpret_cast<const __ppu_bfloat16*>(A_log),
         reinterpret_cast<const __ppu_bfloat16*>(a),
@@ -333,11 +598,64 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_bf16(
         use_qk_l2norm, is_sglang
     );
     } else {
-    fused_sigmoid_gating_delta_kernel_packed<__ppu_bfloat16, __ppu_bfloat16, 4, 64, 1, 4, false, true, float>
+    fused_sigmoid_gating_delta_kernel_packed<__ppu_bfloat16, __ppu_bfloat16, 4, 64, 1, 4, false, true, float, __ppu_bfloat16>
         <<<grid, block, shared_mem_size, stream>>>(
         reinterpret_cast<const __ppu_bfloat16*>(A_log),
         reinterpret_cast<const __ppu_bfloat16*>(a),
         reinterpret_cast<const __ppu_bfloat16*>(dt_bias),
+        softplus_beta, softplus_threshold,
+        reinterpret_cast<const __ppu_bfloat16*>(mixed_qkv),
+        reinterpret_cast<const __ppu_bfloat16*>(b),
+        reinterpret_cast<__ppu_bfloat16*>(o),
+        reinterpret_cast<float*>(h0_source), cu_seqlens, h0_indices,
+        scale, T_max,
+        stride_a, stride_qkv, stride_b,
+        h0_slot_stride,
+        B, H, HV, K, V,
+        use_qk_l2norm, is_sglang
+    );
+    }
+}
+
+void launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_bf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream
+) {
+    constexpr int WARP_SIZE = 32;
+    auto block = dim3(WARP_SIZE, 4);
+    if (is_kda) {
+    fused_sigmoid_gating_delta_kernel_packed<__ppu_bfloat16, __ppu_bfloat16, 4, 64, 1, 4, true, true, float, float>
+        <<<grid, block, shared_mem_size, stream>>>(
+        reinterpret_cast<const __ppu_bfloat16*>(A_log),
+        reinterpret_cast<const __ppu_bfloat16*>(a),
+        reinterpret_cast<const float*>(dt_bias),
+        softplus_beta, softplus_threshold,
+        reinterpret_cast<const __ppu_bfloat16*>(mixed_qkv),
+        reinterpret_cast<const __ppu_bfloat16*>(b),
+        reinterpret_cast<__ppu_bfloat16*>(o),
+        reinterpret_cast<float*>(h0_source), cu_seqlens, h0_indices,
+        scale, T_max,
+        stride_a, stride_qkv, stride_b,
+        h0_slot_stride,
+        B, H, HV, K, V,
+        use_qk_l2norm, is_sglang
+    );
+    } else {
+    fused_sigmoid_gating_delta_kernel_packed<__ppu_bfloat16, __ppu_bfloat16, 4, 64, 1, 4, false, true, float, float>
+        <<<grid, block, shared_mem_size, stream>>>(
+        reinterpret_cast<const __ppu_bfloat16*>(A_log),
+        reinterpret_cast<const __ppu_bfloat16*>(a),
+        reinterpret_cast<const float*>(dt_bias),
         softplus_beta, softplus_threshold,
         reinterpret_cast<const __ppu_bfloat16*>(mixed_qkv),
         reinterpret_cast<const __ppu_bfloat16*>(b),
@@ -369,7 +687,7 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_f32_fp16_statebf16(
     constexpr int WARP_SIZE = 32;
     auto block = dim3(WARP_SIZE, 4);
     if (is_kda) {
-    fused_sigmoid_gating_delta_kernel_packed<float, __half, 4, 64, 1, 4, true, true, __ppu_bfloat16>
+    fused_sigmoid_gating_delta_kernel_packed<float, __half, 4, 64, 1, 4, true, true, __ppu_bfloat16, __half>
         <<<grid, block, shared_mem_size, stream>>>(
         reinterpret_cast<const float*>(A_log),
         reinterpret_cast<const __half*>(a),
@@ -386,11 +704,64 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_f32_fp16_statebf16(
         use_qk_l2norm, is_sglang
     );
     } else {
-    fused_sigmoid_gating_delta_kernel_packed<float, __half, 4, 64, 1, 4, false, true, __ppu_bfloat16>
+    fused_sigmoid_gating_delta_kernel_packed<float, __half, 4, 64, 1, 4, false, true, __ppu_bfloat16, __half>
         <<<grid, block, shared_mem_size, stream>>>(
         reinterpret_cast<const float*>(A_log),
         reinterpret_cast<const __half*>(a),
         reinterpret_cast<const __half*>(dt_bias),
+        softplus_beta, softplus_threshold,
+        reinterpret_cast<const __half*>(mixed_qkv),
+        reinterpret_cast<const __half*>(b),
+        reinterpret_cast<__half*>(o),
+        reinterpret_cast<__ppu_bfloat16*>(h0_source), cu_seqlens, h0_indices,
+        scale, T_max,
+        stride_a, stride_qkv, stride_b,
+        h0_slot_stride,
+        B, H, HV, K, V,
+        use_qk_l2norm, is_sglang
+    );
+    }
+}
+
+void launch_k_last_packed_bv64_wn4_sn4_hv1_f32_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream
+) {
+    constexpr int WARP_SIZE = 32;
+    auto block = dim3(WARP_SIZE, 4);
+    if (is_kda) {
+    fused_sigmoid_gating_delta_kernel_packed<float, __half, 4, 64, 1, 4, true, true, __ppu_bfloat16, float>
+        <<<grid, block, shared_mem_size, stream>>>(
+        reinterpret_cast<const float*>(A_log),
+        reinterpret_cast<const __half*>(a),
+        reinterpret_cast<const float*>(dt_bias),
+        softplus_beta, softplus_threshold,
+        reinterpret_cast<const __half*>(mixed_qkv),
+        reinterpret_cast<const __half*>(b),
+        reinterpret_cast<__half*>(o),
+        reinterpret_cast<__ppu_bfloat16*>(h0_source), cu_seqlens, h0_indices,
+        scale, T_max,
+        stride_a, stride_qkv, stride_b,
+        h0_slot_stride,
+        B, H, HV, K, V,
+        use_qk_l2norm, is_sglang
+    );
+    } else {
+    fused_sigmoid_gating_delta_kernel_packed<float, __half, 4, 64, 1, 4, false, true, __ppu_bfloat16, float>
+        <<<grid, block, shared_mem_size, stream>>>(
+        reinterpret_cast<const float*>(A_log),
+        reinterpret_cast<const __half*>(a),
+        reinterpret_cast<const float*>(dt_bias),
         softplus_beta, softplus_threshold,
         reinterpret_cast<const __half*>(mixed_qkv),
         reinterpret_cast<const __half*>(b),
@@ -422,7 +793,7 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_f32_bf16_statebf16(
     constexpr int WARP_SIZE = 32;
     auto block = dim3(WARP_SIZE, 4);
     if (is_kda) {
-    fused_sigmoid_gating_delta_kernel_packed<float, __ppu_bfloat16, 4, 64, 1, 4, true, true, __ppu_bfloat16>
+    fused_sigmoid_gating_delta_kernel_packed<float, __ppu_bfloat16, 4, 64, 1, 4, true, true, __ppu_bfloat16, __ppu_bfloat16>
         <<<grid, block, shared_mem_size, stream>>>(
         reinterpret_cast<const float*>(A_log),
         reinterpret_cast<const __ppu_bfloat16*>(a),
@@ -439,11 +810,64 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_f32_bf16_statebf16(
         use_qk_l2norm, is_sglang
     );
     } else {
-    fused_sigmoid_gating_delta_kernel_packed<float, __ppu_bfloat16, 4, 64, 1, 4, false, true, __ppu_bfloat16>
+    fused_sigmoid_gating_delta_kernel_packed<float, __ppu_bfloat16, 4, 64, 1, 4, false, true, __ppu_bfloat16, __ppu_bfloat16>
         <<<grid, block, shared_mem_size, stream>>>(
         reinterpret_cast<const float*>(A_log),
         reinterpret_cast<const __ppu_bfloat16*>(a),
         reinterpret_cast<const __ppu_bfloat16*>(dt_bias),
+        softplus_beta, softplus_threshold,
+        reinterpret_cast<const __ppu_bfloat16*>(mixed_qkv),
+        reinterpret_cast<const __ppu_bfloat16*>(b),
+        reinterpret_cast<__ppu_bfloat16*>(o),
+        reinterpret_cast<__ppu_bfloat16*>(h0_source), cu_seqlens, h0_indices,
+        scale, T_max,
+        stride_a, stride_qkv, stride_b,
+        h0_slot_stride,
+        B, H, HV, K, V,
+        use_qk_l2norm, is_sglang
+    );
+    }
+}
+
+void launch_k_last_packed_bv64_wn4_sn4_hv1_f32_bf16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream
+) {
+    constexpr int WARP_SIZE = 32;
+    auto block = dim3(WARP_SIZE, 4);
+    if (is_kda) {
+    fused_sigmoid_gating_delta_kernel_packed<float, __ppu_bfloat16, 4, 64, 1, 4, true, true, __ppu_bfloat16, float>
+        <<<grid, block, shared_mem_size, stream>>>(
+        reinterpret_cast<const float*>(A_log),
+        reinterpret_cast<const __ppu_bfloat16*>(a),
+        reinterpret_cast<const float*>(dt_bias),
+        softplus_beta, softplus_threshold,
+        reinterpret_cast<const __ppu_bfloat16*>(mixed_qkv),
+        reinterpret_cast<const __ppu_bfloat16*>(b),
+        reinterpret_cast<__ppu_bfloat16*>(o),
+        reinterpret_cast<__ppu_bfloat16*>(h0_source), cu_seqlens, h0_indices,
+        scale, T_max,
+        stride_a, stride_qkv, stride_b,
+        h0_slot_stride,
+        B, H, HV, K, V,
+        use_qk_l2norm, is_sglang
+    );
+    } else {
+    fused_sigmoid_gating_delta_kernel_packed<float, __ppu_bfloat16, 4, 64, 1, 4, false, true, __ppu_bfloat16, float>
+        <<<grid, block, shared_mem_size, stream>>>(
+        reinterpret_cast<const float*>(A_log),
+        reinterpret_cast<const __ppu_bfloat16*>(a),
+        reinterpret_cast<const float*>(dt_bias),
         softplus_beta, softplus_threshold,
         reinterpret_cast<const __ppu_bfloat16*>(mixed_qkv),
         reinterpret_cast<const __ppu_bfloat16*>(b),
@@ -475,7 +899,7 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_fp16_statebf16(
     constexpr int WARP_SIZE = 32;
     auto block = dim3(WARP_SIZE, 4);
     if (is_kda) {
-    fused_sigmoid_gating_delta_kernel_packed<__half, __half, 4, 64, 1, 4, true, true, __ppu_bfloat16>
+    fused_sigmoid_gating_delta_kernel_packed<__half, __half, 4, 64, 1, 4, true, true, __ppu_bfloat16, __half>
         <<<grid, block, shared_mem_size, stream>>>(
         reinterpret_cast<const __half*>(A_log),
         reinterpret_cast<const __half*>(a),
@@ -492,11 +916,64 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_fp16_statebf16(
         use_qk_l2norm, is_sglang
     );
     } else {
-    fused_sigmoid_gating_delta_kernel_packed<__half, __half, 4, 64, 1, 4, false, true, __ppu_bfloat16>
+    fused_sigmoid_gating_delta_kernel_packed<__half, __half, 4, 64, 1, 4, false, true, __ppu_bfloat16, __half>
         <<<grid, block, shared_mem_size, stream>>>(
         reinterpret_cast<const __half*>(A_log),
         reinterpret_cast<const __half*>(a),
         reinterpret_cast<const __half*>(dt_bias),
+        softplus_beta, softplus_threshold,
+        reinterpret_cast<const __half*>(mixed_qkv),
+        reinterpret_cast<const __half*>(b),
+        reinterpret_cast<__half*>(o),
+        reinterpret_cast<__ppu_bfloat16*>(h0_source), cu_seqlens, h0_indices,
+        scale, T_max,
+        stride_a, stride_qkv, stride_b,
+        h0_slot_stride,
+        B, H, HV, K, V,
+        use_qk_l2norm, is_sglang
+    );
+    }
+}
+
+void launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream
+) {
+    constexpr int WARP_SIZE = 32;
+    auto block = dim3(WARP_SIZE, 4);
+    if (is_kda) {
+    fused_sigmoid_gating_delta_kernel_packed<__half, __half, 4, 64, 1, 4, true, true, __ppu_bfloat16, float>
+        <<<grid, block, shared_mem_size, stream>>>(
+        reinterpret_cast<const __half*>(A_log),
+        reinterpret_cast<const __half*>(a),
+        reinterpret_cast<const float*>(dt_bias),
+        softplus_beta, softplus_threshold,
+        reinterpret_cast<const __half*>(mixed_qkv),
+        reinterpret_cast<const __half*>(b),
+        reinterpret_cast<__half*>(o),
+        reinterpret_cast<__ppu_bfloat16*>(h0_source), cu_seqlens, h0_indices,
+        scale, T_max,
+        stride_a, stride_qkv, stride_b,
+        h0_slot_stride,
+        B, H, HV, K, V,
+        use_qk_l2norm, is_sglang
+    );
+    } else {
+    fused_sigmoid_gating_delta_kernel_packed<__half, __half, 4, 64, 1, 4, false, true, __ppu_bfloat16, float>
+        <<<grid, block, shared_mem_size, stream>>>(
+        reinterpret_cast<const __half*>(A_log),
+        reinterpret_cast<const __half*>(a),
+        reinterpret_cast<const float*>(dt_bias),
         softplus_beta, softplus_threshold,
         reinterpret_cast<const __half*>(mixed_qkv),
         reinterpret_cast<const __half*>(b),
@@ -528,7 +1005,7 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_bf16_statebf16(
     constexpr int WARP_SIZE = 32;
     auto block = dim3(WARP_SIZE, 4);
     if (is_kda) {
-    fused_sigmoid_gating_delta_kernel_packed<__half, __ppu_bfloat16, 4, 64, 1, 4, true, true, __ppu_bfloat16>
+    fused_sigmoid_gating_delta_kernel_packed<__half, __ppu_bfloat16, 4, 64, 1, 4, true, true, __ppu_bfloat16, __ppu_bfloat16>
         <<<grid, block, shared_mem_size, stream>>>(
         reinterpret_cast<const __half*>(A_log),
         reinterpret_cast<const __ppu_bfloat16*>(a),
@@ -545,11 +1022,64 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_bf16_statebf16(
         use_qk_l2norm, is_sglang
     );
     } else {
-    fused_sigmoid_gating_delta_kernel_packed<__half, __ppu_bfloat16, 4, 64, 1, 4, false, true, __ppu_bfloat16>
+    fused_sigmoid_gating_delta_kernel_packed<__half, __ppu_bfloat16, 4, 64, 1, 4, false, true, __ppu_bfloat16, __ppu_bfloat16>
         <<<grid, block, shared_mem_size, stream>>>(
         reinterpret_cast<const __half*>(A_log),
         reinterpret_cast<const __ppu_bfloat16*>(a),
         reinterpret_cast<const __ppu_bfloat16*>(dt_bias),
+        softplus_beta, softplus_threshold,
+        reinterpret_cast<const __ppu_bfloat16*>(mixed_qkv),
+        reinterpret_cast<const __ppu_bfloat16*>(b),
+        reinterpret_cast<__ppu_bfloat16*>(o),
+        reinterpret_cast<__ppu_bfloat16*>(h0_source), cu_seqlens, h0_indices,
+        scale, T_max,
+        stride_a, stride_qkv, stride_b,
+        h0_slot_stride,
+        B, H, HV, K, V,
+        use_qk_l2norm, is_sglang
+    );
+    }
+}
+
+void launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_bf16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream
+) {
+    constexpr int WARP_SIZE = 32;
+    auto block = dim3(WARP_SIZE, 4);
+    if (is_kda) {
+    fused_sigmoid_gating_delta_kernel_packed<__half, __ppu_bfloat16, 4, 64, 1, 4, true, true, __ppu_bfloat16, float>
+        <<<grid, block, shared_mem_size, stream>>>(
+        reinterpret_cast<const __half*>(A_log),
+        reinterpret_cast<const __ppu_bfloat16*>(a),
+        reinterpret_cast<const float*>(dt_bias),
+        softplus_beta, softplus_threshold,
+        reinterpret_cast<const __ppu_bfloat16*>(mixed_qkv),
+        reinterpret_cast<const __ppu_bfloat16*>(b),
+        reinterpret_cast<__ppu_bfloat16*>(o),
+        reinterpret_cast<__ppu_bfloat16*>(h0_source), cu_seqlens, h0_indices,
+        scale, T_max,
+        stride_a, stride_qkv, stride_b,
+        h0_slot_stride,
+        B, H, HV, K, V,
+        use_qk_l2norm, is_sglang
+    );
+    } else {
+    fused_sigmoid_gating_delta_kernel_packed<__half, __ppu_bfloat16, 4, 64, 1, 4, false, true, __ppu_bfloat16, float>
+        <<<grid, block, shared_mem_size, stream>>>(
+        reinterpret_cast<const __half*>(A_log),
+        reinterpret_cast<const __ppu_bfloat16*>(a),
+        reinterpret_cast<const float*>(dt_bias),
         softplus_beta, softplus_threshold,
         reinterpret_cast<const __ppu_bfloat16*>(mixed_qkv),
         reinterpret_cast<const __ppu_bfloat16*>(b),
@@ -581,7 +1111,7 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_fp16_statebf16(
     constexpr int WARP_SIZE = 32;
     auto block = dim3(WARP_SIZE, 4);
     if (is_kda) {
-    fused_sigmoid_gating_delta_kernel_packed<__ppu_bfloat16, __half, 4, 64, 1, 4, true, true, __ppu_bfloat16>
+    fused_sigmoid_gating_delta_kernel_packed<__ppu_bfloat16, __half, 4, 64, 1, 4, true, true, __ppu_bfloat16, __half>
         <<<grid, block, shared_mem_size, stream>>>(
         reinterpret_cast<const __ppu_bfloat16*>(A_log),
         reinterpret_cast<const __half*>(a),
@@ -598,11 +1128,64 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_fp16_statebf16(
         use_qk_l2norm, is_sglang
     );
     } else {
-    fused_sigmoid_gating_delta_kernel_packed<__ppu_bfloat16, __half, 4, 64, 1, 4, false, true, __ppu_bfloat16>
+    fused_sigmoid_gating_delta_kernel_packed<__ppu_bfloat16, __half, 4, 64, 1, 4, false, true, __ppu_bfloat16, __half>
         <<<grid, block, shared_mem_size, stream>>>(
         reinterpret_cast<const __ppu_bfloat16*>(A_log),
         reinterpret_cast<const __half*>(a),
         reinterpret_cast<const __half*>(dt_bias),
+        softplus_beta, softplus_threshold,
+        reinterpret_cast<const __half*>(mixed_qkv),
+        reinterpret_cast<const __half*>(b),
+        reinterpret_cast<__half*>(o),
+        reinterpret_cast<__ppu_bfloat16*>(h0_source), cu_seqlens, h0_indices,
+        scale, T_max,
+        stride_a, stride_qkv, stride_b,
+        h0_slot_stride,
+        B, H, HV, K, V,
+        use_qk_l2norm, is_sglang
+    );
+    }
+}
+
+void launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream
+) {
+    constexpr int WARP_SIZE = 32;
+    auto block = dim3(WARP_SIZE, 4);
+    if (is_kda) {
+    fused_sigmoid_gating_delta_kernel_packed<__ppu_bfloat16, __half, 4, 64, 1, 4, true, true, __ppu_bfloat16, float>
+        <<<grid, block, shared_mem_size, stream>>>(
+        reinterpret_cast<const __ppu_bfloat16*>(A_log),
+        reinterpret_cast<const __half*>(a),
+        reinterpret_cast<const float*>(dt_bias),
+        softplus_beta, softplus_threshold,
+        reinterpret_cast<const __half*>(mixed_qkv),
+        reinterpret_cast<const __half*>(b),
+        reinterpret_cast<__half*>(o),
+        reinterpret_cast<__ppu_bfloat16*>(h0_source), cu_seqlens, h0_indices,
+        scale, T_max,
+        stride_a, stride_qkv, stride_b,
+        h0_slot_stride,
+        B, H, HV, K, V,
+        use_qk_l2norm, is_sglang
+    );
+    } else {
+    fused_sigmoid_gating_delta_kernel_packed<__ppu_bfloat16, __half, 4, 64, 1, 4, false, true, __ppu_bfloat16, float>
+        <<<grid, block, shared_mem_size, stream>>>(
+        reinterpret_cast<const __ppu_bfloat16*>(A_log),
+        reinterpret_cast<const __half*>(a),
+        reinterpret_cast<const float*>(dt_bias),
         softplus_beta, softplus_threshold,
         reinterpret_cast<const __half*>(mixed_qkv),
         reinterpret_cast<const __half*>(b),
@@ -634,7 +1217,7 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_bf16_statebf16(
     constexpr int WARP_SIZE = 32;
     auto block = dim3(WARP_SIZE, 4);
     if (is_kda) {
-    fused_sigmoid_gating_delta_kernel_packed<__ppu_bfloat16, __ppu_bfloat16, 4, 64, 1, 4, true, true, __ppu_bfloat16>
+    fused_sigmoid_gating_delta_kernel_packed<__ppu_bfloat16, __ppu_bfloat16, 4, 64, 1, 4, true, true, __ppu_bfloat16, __ppu_bfloat16>
         <<<grid, block, shared_mem_size, stream>>>(
         reinterpret_cast<const __ppu_bfloat16*>(A_log),
         reinterpret_cast<const __ppu_bfloat16*>(a),
@@ -651,11 +1234,64 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_bf16_statebf16(
         use_qk_l2norm, is_sglang
     );
     } else {
-    fused_sigmoid_gating_delta_kernel_packed<__ppu_bfloat16, __ppu_bfloat16, 4, 64, 1, 4, false, true, __ppu_bfloat16>
+    fused_sigmoid_gating_delta_kernel_packed<__ppu_bfloat16, __ppu_bfloat16, 4, 64, 1, 4, false, true, __ppu_bfloat16, __ppu_bfloat16>
         <<<grid, block, shared_mem_size, stream>>>(
         reinterpret_cast<const __ppu_bfloat16*>(A_log),
         reinterpret_cast<const __ppu_bfloat16*>(a),
         reinterpret_cast<const __ppu_bfloat16*>(dt_bias),
+        softplus_beta, softplus_threshold,
+        reinterpret_cast<const __ppu_bfloat16*>(mixed_qkv),
+        reinterpret_cast<const __ppu_bfloat16*>(b),
+        reinterpret_cast<__ppu_bfloat16*>(o),
+        reinterpret_cast<__ppu_bfloat16*>(h0_source), cu_seqlens, h0_indices,
+        scale, T_max,
+        stride_a, stride_qkv, stride_b,
+        h0_slot_stride,
+        B, H, HV, K, V,
+        use_qk_l2norm, is_sglang
+    );
+    }
+}
+
+void launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_bf16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream
+) {
+    constexpr int WARP_SIZE = 32;
+    auto block = dim3(WARP_SIZE, 4);
+    if (is_kda) {
+    fused_sigmoid_gating_delta_kernel_packed<__ppu_bfloat16, __ppu_bfloat16, 4, 64, 1, 4, true, true, __ppu_bfloat16, float>
+        <<<grid, block, shared_mem_size, stream>>>(
+        reinterpret_cast<const __ppu_bfloat16*>(A_log),
+        reinterpret_cast<const __ppu_bfloat16*>(a),
+        reinterpret_cast<const float*>(dt_bias),
+        softplus_beta, softplus_threshold,
+        reinterpret_cast<const __ppu_bfloat16*>(mixed_qkv),
+        reinterpret_cast<const __ppu_bfloat16*>(b),
+        reinterpret_cast<__ppu_bfloat16*>(o),
+        reinterpret_cast<__ppu_bfloat16*>(h0_source), cu_seqlens, h0_indices,
+        scale, T_max,
+        stride_a, stride_qkv, stride_b,
+        h0_slot_stride,
+        B, H, HV, K, V,
+        use_qk_l2norm, is_sglang
+    );
+    } else {
+    fused_sigmoid_gating_delta_kernel_packed<__ppu_bfloat16, __ppu_bfloat16, 4, 64, 1, 4, false, true, __ppu_bfloat16, float>
+        <<<grid, block, shared_mem_size, stream>>>(
+        reinterpret_cast<const __ppu_bfloat16*>(A_log),
+        reinterpret_cast<const __ppu_bfloat16*>(a),
+        reinterpret_cast<const float*>(dt_bias),
         softplus_beta, softplus_threshold,
         reinterpret_cast<const __ppu_bfloat16*>(mixed_qkv),
         reinterpret_cast<const __ppu_bfloat16*>(b),
