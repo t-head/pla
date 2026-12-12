@@ -6,6 +6,7 @@ name: PLA temporary wheel upload
 # build artifact only.
 # The build defaults to the triggering ref; target_ref builds a PR URL, a
 # branch name, a tag or a commit id instead.
+# torch_versions builds one wheel per Torch version, each on the board matrix.
 # Requires RELEASE_USERNAME / RELEASE_TOKEN secrets
 # (TEMPLATE_TOKEN for private templates).
 on:
@@ -20,6 +21,11 @@ on:
         required: false
         type: string
         default: '["ZW-M890P"]'
+      torch_versions:
+        description: 'JSON array; allowed values: 2.10.0, 2.13.0'
+        required: false
+        type: string
+        default: '["2.10.0"]'
       target_ref:
         description: "PR URL, branch name, tag or commit id. Empty builds the triggering ref."
         required: false
@@ -38,12 +44,9 @@ concurrency:
   group: pla-ut-upload-tmp-${{ inputs.target_ref || github.ref }}
   cancel-in-progress: true
 
-env:
-  SAIL_IMAGE: download.t-head.cn/docker_release/pytorch:sdk2.2.1-2.10.0-ubuntu24.04-hggcrt3-py312-20261123
-
 jobs:
   build-test:
-    name: Build & Test (${{ matrix.board }})
+    name: Build & Test (${{ matrix.board }}, torch ${{ matrix.torch }})
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
@@ -57,9 +60,10 @@ jobs:
       fail-fast: false
       matrix:
         board: ${{ fromJson(inputs.matrix || '["ZW-M890P"]') }}
+        torch: ${{ fromJson(inputs.torch_versions || '["2.10.0"]') }}
     env:
-      REPORT_ROOT: /wl_nas/devops/pla-ci-tmp/${{ github.run_id }}/${{ github.run_attempt }}/${{ matrix.board }}
-      WORKER_REPORT_ROOT: /mnt/wl_nas/devops/pla-ci-tmp/${{ github.run_id }}/${{ github.run_attempt }}/${{ matrix.board }}
+      REPORT_ROOT: /wl_nas/devops/pla-ci-tmp/${{ github.run_id }}/${{ github.run_attempt }}/${{ matrix.board }}/torch-${{ matrix.torch }}
+      WORKER_REPORT_ROOT: /mnt/wl_nas/devops/pla-ci-tmp/${{ github.run_id }}/${{ github.run_attempt }}/${{ matrix.board }}/torch-${{ matrix.torch }}
     steps:
       - name: Validate board selection
         # The k8s self-hosted runner executes default-shell steps with /bin/sh,
@@ -73,6 +77,29 @@ jobs:
             echo "invalid board value: $BOARD" >&2
             exit 1
           fi
+      - name: Resolve Torch image
+        # One preinstalled image per Torch version. The whitelist also keeps
+        # the matrix value safe before it is interpolated into NAS paths.
+        id: torch
+        shell: bash
+        env:
+          TORCH: ${{ matrix.torch }}
+          TORCH_VERSIONS: ${{ inputs.torch_versions || '["2.10.0"]' }}
+        run: |
+          set -euo pipefail
+          case "$TORCH" in
+            2.10.0) image='download.t-head.cn/docker_release/pytorch:sdk2.2.1-2.10.0-ubuntu24.04-hggcrt3-py312-20261123' ;;
+            2.13.0) image='download.t-head.cn/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-hggcrt3-py312-20261123' ;;
+            *) echo "::error::Unsupported torch version '$TORCH': expected 2.10.0 or 2.13.0"; exit 1 ;;
+          esac
+          # Wheels of different Torch versions share one file name, so the
+          # published copies carry the version only when one run builds several.
+          suffix=""
+          if [ "$(printf '%s' "$TORCH_VERSIONS" | tr -cd ',' | wc -c)" -gt 0 ]; then
+            suffix="+torch$TORCH"
+          fi
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "suffix=$suffix" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           # Full history and tags so the source step can report the exact
@@ -151,7 +178,7 @@ jobs:
         id: ppu-test
         uses: t-head/ci-infra/cluster-run@main
         with:
-          image: ${{ env.SAIL_IMAGE }}
+          image: ${{ steps.torch.outputs.image }}
           nnodes: 0
           nproc_per_node: 1
           node_selector: board-type=${{ matrix.board }}
@@ -162,7 +189,7 @@ jobs:
           host_volumes: ${{ env.REPORT_ROOT }}:${{ env.WORKER_REPORT_ROOT }}:rw
           cleanup_policy: always
           dmesg_policy: on_failure
-          extra_env: PLA_REPORT_ROOT=${{ env.WORKER_REPORT_ROOT }},PLA_TEST_REVISION=${{ steps.source.outputs.commit }},PLA_CI_BOARD=${{ matrix.board }}
+          extra_env: PLA_REPORT_ROOT=${{ env.WORKER_REPORT_ROOT }},PLA_TEST_REVISION=${{ steps.source.outputs.commit }},PLA_CI_BOARD=${{ matrix.board }},PLA_WHEEL_SUFFIX=${{ steps.torch.outputs.suffix }}
           command: |
             set -Eeo pipefail
             err_trap() {
@@ -204,7 +231,8 @@ jobs:
             # Stage the wheel on NAS before the suite so a failed run still
             # leaves an uploadable artifact behind.
             mkdir -p "$PLA_REPORT_ROOT/wheels"
-            cp "${wheels[0]}" "$PLA_REPORT_ROOT/wheels/"
+            wheel_name=$(basename "${wheels[0]}")
+            cp "${wheels[0]}" "$PLA_REPORT_ROOT/wheels/${wheel_name%%-cp*}${PLA_WHEEL_SUFFIX}-cp${wheel_name#*-cp}"
 
             python -m pip install --force-reinstall --no-deps "${wheels[0]}"
             # Stage the wheel's compiled extensions back into the source tree
@@ -219,12 +247,12 @@ jobs:
                 --budget-seconds 18000 || result=1
             done
             exit "$result"
-      - name: Upload wheel (${{ matrix.board }})
+      - name: Upload wheel (${{ matrix.board }}, torch ${{ matrix.torch }})
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: pla-wheel-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.board }}
-          path: /wl_nas/devops/pla-ci-tmp/${{ github.run_id }}/${{ github.run_attempt }}/${{ matrix.board }}/wheels/*.whl
+          name: pla-wheel-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.board }}-torch${{ matrix.torch }}
+          path: /wl_nas/devops/pla-ci-tmp/${{ github.run_id }}/${{ github.run_attempt }}/${{ matrix.board }}/torch-${{ matrix.torch }}/wheels/*.whl
           if-no-files-found: error
           compression-level: 0
           overwrite: true
