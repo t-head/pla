@@ -180,7 +180,7 @@ using pla::kda_mtp::OnormArgs;
 // The trailing pack carries only the active mode argument. SGLang plain
 // takes no extra argument, SGLang norm modes take OnormArgs, and native
 // replay takes NativeVerify with plain output.
-enum class Out { kPlain, kNorm, kStage, kStageWindow16, kNormPrefetch4, kNormWide256, kNormWide256Prefetch4, kNormSinglePass4, kPlainSinglePass4, kPlainPacked6, kPlainTile6, kPlainTc02S4, kNormTc02S4, kNormTc02S2, kNormTc02S8Eager, kPlainTc02S3, kStageTc02S8 };
+enum class Out { kPlain, kNorm, kStage, kStageWindow16, kNormPrefetch4, kNormWide256, kNormWide256Prefetch4, kNormSinglePass4, kPlainSinglePass4, kPlainPacked6, kPlainTile6, kPlainTc02S4, kNormTc02S4, kNormTc02S2, kNormTc02S8Eager, kPlainTc02S3, kStageTc02S8, kNormTc02S8Strided };
 
 template <typename T, bool ENABLED, typename... Args>
 __device__ __forceinline__ T verify_arg(const Args&... args) {
@@ -797,7 +797,8 @@ __global__ __launch_bounds__(verify_step_threads(MODE, EAGER)) void verify_steps
   constexpr bool tc02_s2 = MODE == Out::kNormTc02S2;
   constexpr bool wide_s2 = tc02_s2 && EAGER;
   constexpr bool tc02_s3 = MODE == Out::kPlainTc02S3;
-  constexpr bool tc02_s8 = MODE == Out::kNormTc02S8Eager;
+  constexpr bool strided_s8 = MODE == Out::kNormTc02S8Strided;
+  constexpr bool tc02_s8 = MODE == Out::kNormTc02S8Eager || strided_s8;
   constexpr bool tc02_s8_stage = MODE == Out::kStageTc02S8;
   constexpr bool tc02_packed = tc02_s2 || tc02_s3 || tc02_s8 || tc02_s8_stage;
   constexpr bool tc02_fast = tc02_s4 || tc02_packed;
@@ -806,9 +807,12 @@ __global__ __launch_bounds__(verify_step_threads(MODE, EAGER)) void verify_steps
     const long channels = static_cast<long>(H) * DIM;
     const long qkv = 3 * channels;
     const long window = 3 * qkv;
-    // Fused input projections can share a wider token stride across QKV,
-    // beta and the output gate. Only the cache layout is fixed for wide S2.
-    if constexpr (!wide_s2) {
+    // Fused projections keep their input pitches. S8 additionally requires
+    // Q/K/V and the output gate to share a token stride, independent of beta.
+    if constexpr (strided_s8) {
+      strides.x_k = strides.x_v = strides.x_q;
+      strides.g = channels;
+    } else if constexpr (!wide_s2) {
       strides.x_q = strides.x_k = strides.x_v = qkv;
       strides.g = channels;
       strides.beta = H;
@@ -1325,7 +1329,8 @@ __global__ __launch_bounds__(verify_step_threads(MODE, EAGER)) void verify_steps
     // loads before the barrier so they overlap it.
     float gate[STEPS], weight;
     if (channel_worker) {
-    const long gate_stride = tc02_packed && !wide_s2 ? static_cast<long>(H) * DIM : onorm.gate_stride;
+    const long gate_stride = strided_s8 ? strides.x_q :
+        tc02_packed && !wide_s2 ? static_cast<long>(H) * DIM : onorm.gate_stride;
 #pragma unroll
     for (int step = 0; step < STEPS; ++step) {
       const int tok = bos + (step < n_tok ? step : n_tok - 1);
@@ -1340,7 +1345,8 @@ __global__ __launch_bounds__(verify_step_threads(MODE, EAGER)) void verify_steps
     for (int step = 0; step < STEPS; ++step) {
       // Every warp reduces the whole row itself rather than publishing one sum.
       float sum = 0.f;
-      if constexpr (tc02_fast_norm) {
+      // Preserve the generic RMSNorm reduction order for strided S8 inputs.
+      if constexpr (tc02_fast_norm && !strided_s8) {
         const float4 o = reinterpret_cast<const float4*>(stage[step])[lane];
         sum = o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w;
       } else {
@@ -1766,6 +1772,10 @@ bool verify_tc02_39cu_at(int device) {
   return verify_cc8_minor_at(device) == 9 && verify_compute_units_at(device) == 39;
 }
 
+bool verify_s8_eager_grid(int64_t ctas) {
+  return ctas >= 60 && ctas <= 6 * 39;
+}
+
 template <int STEPS>
 bool verify_steps_eager_tc02(int64_t ctas, bool norm, int device, bool tc02_39cu,
                              bool float_aligned_l16) {
@@ -1786,7 +1796,7 @@ bool verify_steps_eager_tc02(int64_t ctas, bool norm, int device, bool tc02_39cu
       if (!norm && ctas > 468) return false;
     } else if constexpr (STEPS == 8) {
       if (norm) {
-        if (ctas >= 60 && ctas <= 6 * 39) return true;
+        if (verify_s8_eager_grid(ctas)) return true;
         if (ctas > 390) return false;
       }
     }
@@ -2053,6 +2063,15 @@ void launch_verify_typed(
               steps_packed(H, 8, strides) && onorm.gate_stride == static_cast<long>(H) * DIM &&
               verify_steps_eager_tc02<8>(ctas, norm, device, tc02_39cu, float_aligned_l16)) {
             verify_steps_kernel<8, 1, true, Out::kNormTc02S8Eager, false, StateT, OnormArgs>
+                <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
+            break;
+          }
+          if (tc02_39cu && norm && split == 1 && float_aligned_l16 &&
+              verify_s8_eager_grid(ctas) && verify_split_override() == 0 &&
+              verify_eager_override() == 0 && strides.x_q == strides.x_k &&
+              strides.x_q == strides.x_v && strides.x_q == onorm.gate_stride &&
+              strides.g == static_cast<long>(H) * DIM && steps_packed_cache(H, 8, strides)) {
+            verify_steps_kernel<8, 1, true, Out::kNormTc02S8Strided, false, StateT, OnormArgs>
                 <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
             break;
           }

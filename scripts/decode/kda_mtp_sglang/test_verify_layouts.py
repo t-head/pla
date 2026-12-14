@@ -282,6 +282,11 @@ def run_split_case(batch, heads, dtype=torch.float32, steps=4, ring_len=16,
             tokens = qkv.view_as(tokens).copy_(tokens)
             vi["onorm_gate"] = gate.view_as(vi["onorm_gate"]).copy_(vi["onorm_gate"])
             vi["beta"] = beta.copy_(vi["beta"])
+            if steps == 2:
+                # Wide S2 also accepts a separate, padded forget-gate projection.
+                g = vi["g"]
+                padded = g.new_zeros((1, cfg.T, cfg.dim + 16))
+                vi["g"] = padded[..., :cfg.dim].view_as(g).copy_(g)
         for part, view in zip("qkv", tokens.chunk(3, dim=-2)):
             vi["x_" + part] = view
         for prefix in ("cs_", "intermediate_conv_"):
