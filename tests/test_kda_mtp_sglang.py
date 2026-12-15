@@ -299,13 +299,23 @@ def case_layout(rep, stage, *args):
         run_split_case(2, 4, steps=2, layout="packed_qkv", onorm=True, expected_symbol=symbol)
         run_split_case(2, 12, steps=2, layout="packed", onorm=True,
                        expected_symbol=r"verify_steps_kernel<2,\s*4,|verify_steps_kernelILi2ELi4E")
-    elif stage == "m890_strided_s8":
+    elif stage == "m890_wide_s4":
         from test_verify_layouts import run_split_case
-        symbol = (r"verify_steps_kernel<8,\s*1,\s*true,\s*[^,]*(?:\)17|::kNormTc02S8Strided),\s*false,\s*float,"
-                  r"|verify_steps_kernelILi8ELi1ELb1ELNS_3OutE17ELb0Ef")
-        for batch in (8, 12, 16):
-            run_split_case(batch, 12, steps=8, layout="fused_projection", index_dtype=torch.int32,
-                           onorm=True, expected_symbol=symbol)
+        symbol = (r"verify_steps_kernel<4,\s*1,\s*true,\s*[^,]*(?:\)12|::kNormTc02S4),\s*false,\s*float,"
+                  r"|verify_steps_kernelILi4ELi1ELb1ELNS_3OutE12ELb0Ef")
+        run_split_case(2, 6, steps=4, layout="packed_qkv", onorm=True, expected_symbol=symbol)
+        run_split_case(5, 12, steps=4, layout="fused_projection", index_dtype=torch.int32,
+                       onorm=True, expected_symbol=symbol)
+    elif stage == "m890_strided":
+        from test_verify_layouts import run_split_case
+        for steps in (4, 8):
+            symbol = (rf"verify_steps_kernel<{steps},\s*1,\s*true,\s*[^,]*(?:\)17|::kNormTc02Strided),\s*false,\s*float,"
+                      rf"|verify_steps_kernelILi{steps}ELi1ELb1ELNS_3OutE17ELb0Ef")
+            for batch in (8, 12, 16):
+                run_split_case(batch, 12, steps=steps, layout="fused_projection", index_dtype=torch.int32,
+                               onorm=True, expected_symbol=symbol)
+            if steps == 4:
+                run_split_case(6, 12, steps=4, layout="packed_qkv", onorm=True, expected_symbol=symbol)
     elif stage == "m890_lazy_s2":
         from test_verify_layouts import run_split_case
         symbol = (r"verify_steps_kernel<2,\s*1,\s*false,\s*[^,]*(?:\)(?:1|13)|::kNorm(?:Tc02S2)?),\s*false,\s*float,"
@@ -560,7 +570,8 @@ def main():
                          ("m890_prepared_s16",)))
             plan.append(("verify", "M890_wide_S2_H12_B2_B3", case_layout, ("m890_wide_s2",)))
             plan.append(("verify", "M890_lazy_S2_H24_B23", case_layout, ("m890_lazy_s2",)))
-            plan.append(("verify", "M890_strided_S8_H12", case_layout, ("m890_strided_s8",)))
+            plan.append(("verify", "M890_wide_S4_BH12_BH60", case_layout, ("m890_wide_s4",)))
+            plan.append(("verify", "M890_strided_S4_S8_H12", case_layout, ("m890_strided",)))
         for bs, h in ((167, 4), (85, 16)):
             plan.append(("verify", f"verify_packed_S6_H{h}_B{bs}", case_layout,
                          ("packed_six_verify", bs, h)))

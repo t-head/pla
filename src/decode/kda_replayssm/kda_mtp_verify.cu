@@ -180,7 +180,7 @@ using pla::kda_mtp::OnormArgs;
 // The trailing pack carries only the active mode argument. SGLang plain
 // takes no extra argument, SGLang norm modes take OnormArgs, and native
 // replay takes NativeVerify with plain output.
-enum class Out { kPlain, kNorm, kStage, kStageWindow16, kNormPrefetch4, kNormWide256, kNormWide256Prefetch4, kNormSinglePass4, kPlainSinglePass4, kPlainPacked6, kPlainTile6, kPlainTc02S4, kNormTc02S4, kNormTc02S2, kNormTc02S8Eager, kPlainTc02S3, kStageTc02S8, kNormTc02S8Strided };
+enum class Out { kPlain, kNorm, kStage, kStageWindow16, kNormPrefetch4, kNormWide256, kNormWide256Prefetch4, kNormSinglePass4, kPlainSinglePass4, kPlainPacked6, kPlainTile6, kPlainTc02S4, kNormTc02S4, kNormTc02S2, kNormTc02S8Eager, kPlainTc02S3, kStageTc02S8, kNormTc02Strided };
 
 template <typename T, bool ENABLED, typename... Args>
 __device__ __forceinline__ T verify_arg(const Args&... args) {
@@ -784,9 +784,13 @@ struct VerifySteps {
   }
 };
 
+constexpr bool verify_wide_tc02(Out mode, bool eager) {
+  return eager && (mode == Out::kNormTc02S2 || mode == Out::kNormTc02S4);
+}
+
 constexpr int verify_step_threads(Out mode, bool eager) {
   const bool wide = mode == Out::kNormWide256 || mode == Out::kNormWide256Prefetch4 ||
-                    (mode == Out::kNormTc02S2 && eager);
+                    verify_wide_tc02(mode, eager);
   return wide ? 256 : 128;
 }
 
@@ -807,26 +811,27 @@ __global__ __launch_bounds__(verify_step_threads(MODE, EAGER)) void verify_steps
     float scale, float lower_bound, VerifyStrides strides,
     const StateT* __restrict__ h0, Args... args) {
   static_assert(!NATIVE || MODE == Out::kPlain, "native replay emits plain output");
-  constexpr bool tc02_s4 = MODE == Out::kPlainTc02S4 || MODE == Out::kNormTc02S4;
+  constexpr bool tc02_s4 = MODE == Out::kPlainTc02S4 || (MODE == Out::kNormTc02S4 && !EAGER);
   constexpr bool tc02_s2 = MODE == Out::kNormTc02S2;
-  constexpr bool wide_s2 = tc02_s2 && EAGER;
+  constexpr bool wide_tc02 = verify_wide_tc02(MODE, EAGER);
   constexpr bool tc02_s3 = MODE == Out::kPlainTc02S3;
-  constexpr bool strided_s8 = MODE == Out::kNormTc02S8Strided;
-  constexpr bool tc02_s8 = MODE == Out::kNormTc02S8Eager || strided_s8;
+  constexpr bool strided = MODE == Out::kNormTc02Strided;
+  constexpr bool tc02_s8 = MODE == Out::kNormTc02S8Eager;
   constexpr bool tc02_s8_stage = MODE == Out::kStageTc02S8;
-  constexpr bool tc02_packed = tc02_s2 || tc02_s3 || tc02_s8 || tc02_s8_stage;
+  constexpr bool tc02_packed = tc02_s2 || tc02_s3 || tc02_s8 || tc02_s8_stage ||
+                               wide_tc02 || strided;
   constexpr bool tc02_fast = tc02_s4 || tc02_packed;
-  constexpr bool tc02_fast_norm = MODE == Out::kNormTc02S4 || tc02_s2 || tc02_s8;
+  constexpr bool tc02_fast_norm = MODE == Out::kNormTc02S4 || tc02_s2 || tc02_s8 || strided;
   if constexpr (MODE == Out::kPlainPacked6 || tc02_packed) {
     const long channels = static_cast<long>(H) * DIM;
     const long qkv = 3 * channels;
     const long window = 3 * qkv;
     // Fused projections keep their input pitches. S8 additionally requires
     // Q/K/V and the output gate to share a token stride, independent of beta.
-    if constexpr (strided_s8) {
+    if constexpr (strided) {
       strides.x_k = strides.x_v = strides.x_q;
       strides.g = channels;
-    } else if constexpr (!wide_s2) {
+    } else if constexpr (!wide_tc02) {
       strides.x_q = strides.x_k = strides.x_v = qkv;
       strides.g = channels;
       strides.beta = H;
@@ -848,6 +853,9 @@ __global__ __launch_bounds__(verify_step_threads(MODE, EAGER)) void verify_steps
   static_assert(!tc02_s3 ||
                 (STEPS == 3 && VS == 2 && !EAGER && !NATIVE && sizeof(StateT) == sizeof(float)),
                 "tc02 three-step split-2 packed plain float projection");
+  static_assert(!strided || ((STEPS == 4 || STEPS == 8) && VS == 1 && EAGER &&
+                             !NATIVE && sizeof(StateT) == sizeof(float)),
+                "tc02 strided eager float norm projection");
   static_assert(!tc02_s8 ||
                 (STEPS == 8 && VS == 1 && EAGER && !NATIVE && sizeof(StateT) == sizeof(float)),
                 "tc02 eight-step eager float norm projection");
@@ -868,8 +876,9 @@ __global__ __launch_bounds__(verify_step_threads(MODE, EAGER)) void verify_steps
   constexpr int VECTORS = DIM / 4 / GROUPS;
   constexpr int PROJECTION_THREADS = verify_step_threads(MODE, EAGER);
   constexpr bool WIDE = PROJECTION_THREADS > DIM;
-  static_assert(!WIDE || (STEPS == 2 && VS == 1 && (!EAGER || tc02_s2) && !NATIVE &&
-                          sizeof(StateT) == sizeof(float)), "two-step fused FP32 projection");
+  static_assert(!WIDE || (VS == 1 && !NATIVE && sizeof(StateT) == sizeof(float) &&
+                          (STEPS == 2 || (STEPS == 4 && wide_tc02))),
+                "wide fused FP32 projection");
   constexpr int PASS_ROWS = PROJECTION_THREADS / GROUPS;
   constexpr int PASSES = ROWS / PASS_ROWS;
   // The split grids are latency-bound and keep the first two passes of state
@@ -879,7 +888,7 @@ __global__ __launch_bounds__(verify_step_threads(MODE, EAGER)) void verify_steps
   // for a 72-register build), so by default it keeps no state in flight and
   // lets other CTAs hide the per-pass loads; EAGER normally keeps two passes.
   // Small packed tc02 grids can hold all four passes across the channel work.
-  constexpr int state_passes = wide_s2 ? PASSES : PASSES < 2 ? PASSES : 2;
+  constexpr int state_passes = wide_tc02 ? PASSES : PASSES < 2 ? PASSES : 2;
   constexpr int EARLY = VS == 1 && !EAGER ? 0 : state_passes;
   // The isolated small-grid norm mode leaves every original instantiation intact.
   constexpr bool single_pass = MODE == Out::kNormSinglePass4 || MODE == Out::kPlainSinglePass4 || tc02_s4;
@@ -1343,8 +1352,8 @@ __global__ __launch_bounds__(verify_step_threads(MODE, EAGER)) void verify_steps
     // loads before the barrier so they overlap it.
     float gate[STEPS], weight;
     if (channel_worker) {
-    const long gate_stride = strided_s8 ? strides.x_q :
-        tc02_packed && !wide_s2 ? static_cast<long>(H) * DIM : onorm.gate_stride;
+    const long gate_stride = strided && STEPS == 8 ? strides.x_q :
+        tc02_packed && !wide_tc02 && !strided ? static_cast<long>(H) * DIM : onorm.gate_stride;
 #pragma unroll
     for (int step = 0; step < STEPS; ++step) {
       const int tok = bos + (step < n_tok ? step : n_tok - 1);
@@ -1359,8 +1368,8 @@ __global__ __launch_bounds__(verify_step_threads(MODE, EAGER)) void verify_steps
     for (int step = 0; step < STEPS; ++step) {
       // Every warp reduces the whole row itself rather than publishing one sum.
       float sum = 0.f;
-      // Preserve the generic RMSNorm reduction order for strided S8 inputs.
-      if constexpr (tc02_fast_norm && !strided_s8) {
+      // Preserve the generic RMSNorm reduction order for strided inputs.
+      if constexpr (tc02_fast_norm && !strided) {
         const float4 o = reinterpret_cast<const float4*>(stage[step])[lane];
         sum = o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w;
       } else {
@@ -1786,6 +1795,10 @@ bool verify_tc02_39cu_at(int device) {
   return verify_cc8_minor_at(device) == 9 && verify_compute_units_at(device) == 39;
 }
 
+bool verify_s4_eager_grid(int64_t ctas) {
+  return ctas > 60 && ctas <= 192;
+}
+
 bool verify_s8_eager_grid(int64_t ctas) {
   return ctas >= 60 && ctas <= 6 * 39;
 }
@@ -1804,7 +1817,7 @@ bool verify_steps_eager_tc02(int64_t ctas, bool norm, int device, bool tc02_39cu
     } else if constexpr (STEPS == 3) {
       if (!norm && ctas >= 232 && ctas <= 312) return true;
     } else if constexpr (STEPS == 4) {
-      if (norm && ctas > 60 && ctas <= 192) return true;
+      if (norm && verify_s4_eager_grid(ctas)) return true;
       if (ctas > 468 && ctas <= 546) return false;
     } else if constexpr (STEPS == 6) {
       if (!norm && ctas > 468) return false;
@@ -2000,6 +2013,21 @@ void launch_verify_typed(
       case 4:
         if constexpr (sizeof(StateT) == sizeof(float)) {
           const int64_t ctas = static_cast<int64_t>(H) * N;
+          if (norm && tc02_39cu && float_aligned_l16 && verify_split_override() == 0 &&
+              verify_eager_override() == 0 && (split > 1 || verify_s4_eager_grid(ctas)) &&
+              steps_packed_cache(H, 4, strides)) {
+            if (split > 1) {
+              verify_steps_kernel<4, 1, true, Out::kNormTc02S4, false, StateT, OnormArgs>
+                  <<<dim3(H, N), 256, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
+              return;
+            }
+            if (strides.x_q == strides.x_k && strides.x_q == strides.x_v &&
+                strides.g == static_cast<long>(H) * DIM) {
+              verify_steps_kernel<4, 1, true, Out::kNormTc02Strided, false, StateT, OnormArgs>
+                  <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
+              return;
+            }
+          }
           const bool shared_ring_pitch =
               strides.replay.rawk.row == strides.replay.rawv.row &&
               strides.replay.rawk.row == strides.replay.gate.row;
@@ -2085,7 +2113,7 @@ void launch_verify_typed(
               verify_eager_override() == 0 && strides.x_q == strides.x_k &&
               strides.x_q == strides.x_v && strides.x_q == onorm.gate_stride &&
               strides.g == static_cast<long>(H) * DIM && steps_packed_cache(H, 8, strides)) {
-            verify_steps_kernel<8, 1, true, Out::kNormTc02S8Strided, false, StateT, OnormArgs>
+            verify_steps_kernel<8, 1, true, Out::kNormTc02Strided, false, StateT, OnormArgs>
                 <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
             break;
           }
