@@ -37,6 +37,7 @@
 #include <hggc_fp16.h>
 #include <hggc_bf16.h>
 #include <stdexcept>
+#include <type_traits>
 
 #include "../../pla_device_helpers.cuh"
 #include "fused_sigmoid_gating_k_last_kernel.cuh"
@@ -58,11 +59,11 @@ template<> struct StatePipeline<__ppu_bfloat16> {
 // =============================================================================
 // Main kernel
 // =============================================================================
-template <typename alog_t, typename scalar_t, int WARP_NUM, int BV, int HV_PER_CTA, int STAGE_NUM, bool IS_KDA, bool use_initial_state=true, typename state_t=float>
+template <typename alog_t, typename scalar_t, int WARP_NUM, int BV, int HV_PER_CTA, int STAGE_NUM, bool IS_KDA, bool use_initial_state=true, typename state_t=float, typename dt_bias_t=scalar_t>
 __global__ void fused_sigmoid_gating_delta_kernel_packed(
     const alog_t* __restrict__ A_log,
     const scalar_t* __restrict__ a,
-    const scalar_t* __restrict__ dt_bias,
+    const dt_bias_t* __restrict__ dt_bias,
     const float softplus_beta,
     const float softplus_threshold,
     const scalar_t* __restrict__ mixed_qkv,
@@ -200,11 +201,18 @@ __global__ void fused_sigmoid_gating_delta_kernel_packed(
             int i_hv = hv_base + warp_id;
             float b_A_log = A_log[i_hv];
             uint2 a_raw = *reinterpret_cast<const uint2*>(a + bos * stride_a + i_hv * 128 + k_idx);
-            uint2 dt_raw = *reinterpret_cast<const uint2*>(dt_bias + i_hv * 128 + k_idx);
             float2 a01 = TypeConverter<scalar_t>::convert(a_raw.x);
             float2 a23 = TypeConverter<scalar_t>::convert(a_raw.y);
-            float2 dt01 = TypeConverter<scalar_t>::convert(dt_raw.x);
-            float2 dt23 = TypeConverter<scalar_t>::convert(dt_raw.y);
+            float2 dt01, dt23;
+            if constexpr (std::is_same<dt_bias_t, float>::value) {
+                const auto* dt = dt_bias + i_hv * 128 + k_idx;
+                dt01 = make_float2(dt[0], dt[1]);
+                dt23 = make_float2(dt[2], dt[3]);
+            } else {
+                uint2 dt_raw = *reinterpret_cast<const uint2*>(dt_bias + i_hv * 128 + k_idx);
+                dt01 = TypeConverter<dt_bias_t>::convert(dt_raw.x);
+                dt23 = TypeConverter<dt_bias_t>::convert(dt_raw.y);
+            }
             *reinterpret_cast<float4*>(smem_bg + warp_id * K + k_idx) = make_float4(
                 compute_bg(a01.x, dt01.x, b_A_log, softplus_beta, softplus_threshold),
                 compute_bg(a01.y, dt01.y, b_A_log, softplus_beta, softplus_threshold),

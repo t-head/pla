@@ -171,9 +171,10 @@ def wrapper_name_k_last(bv, wn, sn, hv, alog_short, scalar_short, mtp, state_sho
     return f"launch_k_last_bv{bv}_wn{wn}_sn{sn}_hv{hv}_{alog_short}_{scalar_short}_{mtp_str}{suffix}"
 
 
-def wrapper_name_k_last_packed(bv, wn, sn, hv, alog_short, scalar_short, state_short="f32"):
+def wrapper_name_k_last_packed(bv, wn, sn, hv, alog_short, scalar_short, state_short="f32", dt_bias_short=None):
     suffix = f"_state{state_short}" if state_short != "f32" else ""
-    return f"launch_k_last_packed_bv{bv}_wn{wn}_sn{sn}_hv{hv}_{alog_short}_{scalar_short}{suffix}"
+    bias_suffix = f"_dt{dt_bias_short}" if dt_bias_short is not None else ""
+    return f"launch_k_last_packed_bv{bv}_wn{wn}_sn{sn}_hv{hv}_{alog_short}_{scalar_short}{suffix}{bias_suffix}"
 
 
 # ---------------------------------------------------------------------------
@@ -298,44 +299,45 @@ def generate_k_last_packed_cu(bv, wn, sn, hv):
     for state_t, state_short in STATE_TYPES:
         for alog_t, _, alog_short in ALOG_TYPES:
             for scalar_t, _, scalar_short in SCALAR_TYPES:
-                fname = wrapper_name_k_last_packed(bv, wn, sn, hv, alog_short, scalar_short, state_short)
-                # Template args: alog_t, scalar_t, WARP_NUM, BV, HV_PER_CTA, STAGE_NUM, IS_KDA, use_initial_state, state_t
-                targs_gdn = f"{alog_t}, {scalar_t}, {wn}, {bv}, {hv}, {sn}, false, true, {state_t}"
-                targs_kda = f"{alog_t}, {scalar_t}, {wn}, {bv}, {hv}, {sn}, true, true, {state_t}"
-                h0_cast = f"reinterpret_cast<{state_t}*>(h0_source)"
-                packed_args = [
-                    f"        reinterpret_cast<const {alog_t}*>(A_log),",
-                    f"        reinterpret_cast<const {scalar_t}*>(a),",
-                    f"        reinterpret_cast<const {scalar_t}*>(dt_bias),",
-                    f"        softplus_beta, softplus_threshold,",
-                    f"        reinterpret_cast<const {scalar_t}*>(mixed_qkv),",
-                    f"        reinterpret_cast<const {scalar_t}*>(b),",
-                    f"        reinterpret_cast<{scalar_t}*>(o),",
-                    f"        {h0_cast}, cu_seqlens, h0_indices,",
-                    f"        scale, T_max,",
-                    f"        stride_a, stride_qkv, stride_b,",
-                    f"        h0_slot_stride,",
-                    f"        B, H, HV, K, V,",
-                    f"        use_qk_l2norm, is_sglang",
-                    f"    );",
-                ]
-                lines += [
-                    f"void {fname}(",
-                    f"    {K_LAST_PACKED_WRAPPER_PARAMS}",
-                    ") {",
-                    f"    constexpr int WARP_SIZE = 32;",
-                    f"    auto block = dim3(WARP_SIZE, {wn});",
-                    f"    if (is_kda) {{",
-                    f"    fused_sigmoid_gating_delta_kernel_packed<{targs_kda}>",
-                    f"        <<<grid, block, shared_mem_size, stream>>>(",
-                ] + packed_args + [
-                    f"    }} else {{",
-                    f"    fused_sigmoid_gating_delta_kernel_packed<{targs_gdn}>",
-                    f"        <<<grid, block, shared_mem_size, stream>>>(",
-                ] + packed_args + [
-                    f"    }}",
-                    "}", "",
-                ]
+                for dt_bias_t, dt_bias_short in ((scalar_t, None), ("float", "f32")):
+                    fname = wrapper_name_k_last_packed(
+                        bv, wn, sn, hv, alog_short, scalar_short, state_short, dt_bias_short)
+                    targs_gdn = f"{alog_t}, {scalar_t}, {wn}, {bv}, {hv}, {sn}, false, true, {state_t}, {dt_bias_t}"
+                    targs_kda = f"{alog_t}, {scalar_t}, {wn}, {bv}, {hv}, {sn}, true, true, {state_t}, {dt_bias_t}"
+                    h0_cast = f"reinterpret_cast<{state_t}*>(h0_source)"
+                    packed_args = [
+                        f"        reinterpret_cast<const {alog_t}*>(A_log),",
+                        f"        reinterpret_cast<const {scalar_t}*>(a),",
+                        f"        reinterpret_cast<const {dt_bias_t}*>(dt_bias),",
+                        f"        softplus_beta, softplus_threshold,",
+                        f"        reinterpret_cast<const {scalar_t}*>(mixed_qkv),",
+                        f"        reinterpret_cast<const {scalar_t}*>(b),",
+                        f"        reinterpret_cast<{scalar_t}*>(o),",
+                        f"        {h0_cast}, cu_seqlens, h0_indices,",
+                        f"        scale, T_max,",
+                        f"        stride_a, stride_qkv, stride_b,",
+                        f"        h0_slot_stride,",
+                        f"        B, H, HV, K, V,",
+                        f"        use_qk_l2norm, is_sglang",
+                        f"    );",
+                    ]
+                    lines += [
+                        f"void {fname}(",
+                        f"    {K_LAST_PACKED_WRAPPER_PARAMS}",
+                        ") {",
+                        f"    constexpr int WARP_SIZE = 32;",
+                        f"    auto block = dim3(WARP_SIZE, {wn});",
+                        f"    if (is_kda) {{",
+                        f"    fused_sigmoid_gating_delta_kernel_packed<{targs_kda}>",
+                        f"        <<<grid, block, shared_mem_size, stream>>>(",
+                    ] + packed_args + [
+                        f"    }} else {{",
+                        f"    fused_sigmoid_gating_delta_kernel_packed<{targs_gdn}>",
+                        f"        <<<grid, block, shared_mem_size, stream>>>(",
+                    ] + packed_args + [
+                        f"    }}",
+                        "}", "",
+                    ]
     return GENERATED_BSD3_HEADER + "\n".join(lines) + "\n"
 
 
@@ -405,13 +407,14 @@ def generate_dispatch_header_k_last(combos):
 def generate_dispatch_header_k_last_packed(combos):
     lines = ["#pragma once", "", "#include <hggc_runtime.h>", "#include <cstdint>", ""]
 
-    # Declare all wrapper functions (both fp32 and bf16 state variants)
     for bv, wn, sn, hv in combos:
-        for state_t, state_short in STATE_TYPES:
+        for _, state_short in STATE_TYPES:
             for _, _, alog_short in ALOG_TYPES:
                 for _, _, scalar_short in SCALAR_TYPES:
-                    fname = wrapper_name_k_last_packed(bv, wn, sn, hv, alog_short, scalar_short, state_short)
-                    lines += [f"void {fname}(", f"    {K_LAST_PACKED_WRAPPER_PARAMS});"]
+                    for dt_bias_short in (None, "f32"):
+                        fname = wrapper_name_k_last_packed(
+                            bv, wn, sn, hv, alog_short, scalar_short, state_short, dt_bias_short)
+                        lines += [f"void {fname}(", f"    {K_LAST_PACKED_WRAPPER_PARAMS});"]
 
     lines += ["",
               f"using k_last_packed_launcher_t = void(*)(",
@@ -419,7 +422,7 @@ def generate_dispatch_header_k_last_packed(combos):
               "",
               "inline k_last_packed_launcher_t get_k_last_packed_launcher_dispatch(",
               "    int bv, int wn, int sn, int hv_per_cta,",
-              "    at::ScalarType scalar_type, at::ScalarType alog_type,",
+              "    at::ScalarType scalar_type, at::ScalarType alog_type, at::ScalarType dt_bias_type,",
               "    at::ScalarType state_dtype = at::ScalarType::Float) {"]
 
     alog_enums = {"f32": "at::ScalarType::Float", "fp16": "at::ScalarType::Half", "bf16": "at::ScalarType::BFloat16"}
@@ -433,14 +436,18 @@ def generate_dispatch_header_k_last_packed(combos):
         for _, state_short in STATE_TYPES:
             for _, _, alog_short in ALOG_TYPES:
                 for _, _, scalar_short in SCALAR_TYPES:
-                    prefix = "if" if first_dtype else "} else if"
-                    first_dtype = False
-                    cond_str = (f"alog_type == {alog_enums[alog_short]} && "
-                                f"scalar_type == {scalar_enums[scalar_short]} && "
-                                f"state_dtype == {state_enums[state_short]}")
-                    fname = wrapper_name_k_last_packed(bv, wn, sn, hv, alog_short, scalar_short, state_short)
-                    lines.append(f"        {prefix} ({cond_str}) {{")
-                    lines.append(f"            return {fname};")
+                    for dt_bias_short, dt_bias_enum in ((None, scalar_enums[scalar_short]),
+                                                        ("f32", "at::ScalarType::Float")):
+                        prefix = "if" if first_dtype else "} else if"
+                        first_dtype = False
+                        cond_str = (f"alog_type == {alog_enums[alog_short]} && "
+                                    f"scalar_type == {scalar_enums[scalar_short]} && "
+                                    f"dt_bias_type == {dt_bias_enum} && "
+                                    f"state_dtype == {state_enums[state_short]}")
+                        fname = wrapper_name_k_last_packed(
+                            bv, wn, sn, hv, alog_short, scalar_short, state_short, dt_bias_short)
+                        lines.append(f"        {prefix} ({cond_str}) {{")
+                        lines.append(f"            return {fname};")
         lines.append("        }")
 
     lines += ["    }", "    return nullptr;", "}"]

@@ -48,7 +48,33 @@ void launch_k_last_packed_bv16_wn4_sn4_hv1_f32_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv16_wn4_sn4_hv1_f32_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv16_wn4_sn4_hv1_f32_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv16_wn4_sn4_hv1_f32_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -74,7 +100,33 @@ void launch_k_last_packed_bv16_wn4_sn4_hv1_fp16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv16_wn4_sn4_hv1_fp16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv16_wn4_sn4_hv1_fp16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv16_wn4_sn4_hv1_fp16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -100,7 +152,33 @@ void launch_k_last_packed_bv16_wn4_sn4_hv1_bf16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv16_wn4_sn4_hv1_bf16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv16_wn4_sn4_hv1_bf16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv16_wn4_sn4_hv1_bf16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -126,7 +204,33 @@ void launch_k_last_packed_bv16_wn4_sn4_hv1_f32_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv16_wn4_sn4_hv1_f32_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv16_wn4_sn4_hv1_f32_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv16_wn4_sn4_hv1_f32_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -152,7 +256,33 @@ void launch_k_last_packed_bv16_wn4_sn4_hv1_fp16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv16_wn4_sn4_hv1_fp16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv16_wn4_sn4_hv1_fp16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv16_wn4_sn4_hv1_fp16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -178,7 +308,33 @@ void launch_k_last_packed_bv16_wn4_sn4_hv1_bf16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv16_wn4_sn4_hv1_bf16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv16_wn4_sn4_hv1_bf16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv16_wn4_sn4_hv1_bf16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -204,7 +360,33 @@ void launch_k_last_packed_bv32_wn4_sn4_hv1_f32_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn4_hv1_f32_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn4_sn4_hv1_f32_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn4_hv1_f32_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -230,7 +412,33 @@ void launch_k_last_packed_bv32_wn4_sn4_hv1_fp16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn4_hv1_fp16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn4_sn4_hv1_fp16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn4_hv1_fp16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -256,7 +464,33 @@ void launch_k_last_packed_bv32_wn4_sn4_hv1_bf16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn4_hv1_bf16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn4_sn4_hv1_bf16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn4_hv1_bf16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -282,7 +516,33 @@ void launch_k_last_packed_bv32_wn4_sn4_hv1_f32_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn4_hv1_f32_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn4_sn4_hv1_f32_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn4_hv1_f32_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -308,7 +568,33 @@ void launch_k_last_packed_bv32_wn4_sn4_hv1_fp16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn4_hv1_fp16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn4_sn4_hv1_fp16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn4_hv1_fp16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -334,7 +620,33 @@ void launch_k_last_packed_bv32_wn4_sn4_hv1_bf16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn4_hv1_bf16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn4_sn4_hv1_bf16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn4_hv1_bf16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -360,7 +672,33 @@ void launch_k_last_packed_bv32_wn4_sn5_hv1_f32_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn5_hv1_f32_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn4_sn5_hv1_f32_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn5_hv1_f32_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -386,7 +724,33 @@ void launch_k_last_packed_bv32_wn4_sn5_hv1_fp16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn5_hv1_fp16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn4_sn5_hv1_fp16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn5_hv1_fp16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -412,7 +776,33 @@ void launch_k_last_packed_bv32_wn4_sn5_hv1_bf16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn5_hv1_bf16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn4_sn5_hv1_bf16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn5_hv1_bf16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -438,7 +828,33 @@ void launch_k_last_packed_bv32_wn4_sn5_hv1_f32_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn5_hv1_f32_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn4_sn5_hv1_f32_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn5_hv1_f32_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -464,7 +880,33 @@ void launch_k_last_packed_bv32_wn4_sn5_hv1_fp16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn5_hv1_fp16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn4_sn5_hv1_fp16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn5_hv1_fp16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -490,7 +932,33 @@ void launch_k_last_packed_bv32_wn4_sn5_hv1_bf16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn5_hv1_bf16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn4_sn5_hv1_bf16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn5_hv1_bf16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -516,7 +984,33 @@ void launch_k_last_packed_bv32_wn4_sn6_hv1_f32_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn6_hv1_f32_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn4_sn6_hv1_f32_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn6_hv1_f32_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -542,7 +1036,33 @@ void launch_k_last_packed_bv32_wn4_sn6_hv1_fp16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn6_hv1_fp16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn4_sn6_hv1_fp16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn6_hv1_fp16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -568,7 +1088,33 @@ void launch_k_last_packed_bv32_wn4_sn6_hv1_bf16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn6_hv1_bf16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn4_sn6_hv1_bf16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn6_hv1_bf16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -594,7 +1140,33 @@ void launch_k_last_packed_bv32_wn4_sn6_hv1_f32_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn6_hv1_f32_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn4_sn6_hv1_f32_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn6_hv1_f32_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -620,7 +1192,33 @@ void launch_k_last_packed_bv32_wn4_sn6_hv1_fp16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn6_hv1_fp16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn4_sn6_hv1_fp16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn6_hv1_fp16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -646,7 +1244,33 @@ void launch_k_last_packed_bv32_wn4_sn6_hv1_bf16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn6_hv1_bf16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn4_sn6_hv1_bf16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn6_hv1_bf16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -672,7 +1296,33 @@ void launch_k_last_packed_bv32_wn4_sn8_hv1_f32_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn8_hv1_f32_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn4_sn8_hv1_f32_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn8_hv1_f32_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -698,7 +1348,33 @@ void launch_k_last_packed_bv32_wn4_sn8_hv1_fp16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn8_hv1_fp16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn4_sn8_hv1_fp16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn8_hv1_fp16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -724,7 +1400,33 @@ void launch_k_last_packed_bv32_wn4_sn8_hv1_bf16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn8_hv1_bf16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn4_sn8_hv1_bf16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn8_hv1_bf16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -750,7 +1452,33 @@ void launch_k_last_packed_bv32_wn4_sn8_hv1_f32_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn8_hv1_f32_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn4_sn8_hv1_f32_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn8_hv1_f32_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -776,7 +1504,33 @@ void launch_k_last_packed_bv32_wn4_sn8_hv1_fp16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn8_hv1_fp16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn4_sn8_hv1_fp16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn8_hv1_fp16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -802,7 +1556,33 @@ void launch_k_last_packed_bv32_wn4_sn8_hv1_bf16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn8_hv1_bf16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn4_sn8_hv1_bf16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn4_sn8_hv1_bf16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -828,7 +1608,33 @@ void launch_k_last_packed_bv32_wn8_sn4_hv1_f32_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn8_sn4_hv1_f32_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn8_sn4_hv1_f32_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn8_sn4_hv1_f32_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -854,7 +1660,33 @@ void launch_k_last_packed_bv32_wn8_sn4_hv1_fp16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn8_sn4_hv1_fp16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn8_sn4_hv1_fp16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn8_sn4_hv1_fp16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -880,7 +1712,33 @@ void launch_k_last_packed_bv32_wn8_sn4_hv1_bf16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn8_sn4_hv1_bf16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn8_sn4_hv1_bf16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn8_sn4_hv1_bf16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -906,7 +1764,33 @@ void launch_k_last_packed_bv32_wn8_sn4_hv1_f32_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn8_sn4_hv1_f32_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn8_sn4_hv1_f32_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn8_sn4_hv1_f32_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -932,7 +1816,33 @@ void launch_k_last_packed_bv32_wn8_sn4_hv1_fp16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn8_sn4_hv1_fp16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn8_sn4_hv1_fp16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn8_sn4_hv1_fp16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -958,7 +1868,33 @@ void launch_k_last_packed_bv32_wn8_sn4_hv1_bf16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn8_sn4_hv1_bf16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv32_wn8_sn4_hv1_bf16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv32_wn8_sn4_hv1_bf16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -984,7 +1920,33 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_f32_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn4_hv1_f32_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn4_sn4_hv1_f32_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn4_hv1_f32_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1010,7 +1972,33 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1036,7 +2024,33 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1062,7 +2076,33 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_f32_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn4_hv1_f32_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn4_sn4_hv1_f32_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn4_hv1_f32_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1088,7 +2128,33 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1114,7 +2180,33 @@ void launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1140,7 +2232,33 @@ void launch_k_last_packed_bv64_wn4_sn5_hv1_f32_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn5_hv1_f32_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn4_sn5_hv1_f32_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn5_hv1_f32_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1166,7 +2284,33 @@ void launch_k_last_packed_bv64_wn4_sn5_hv1_fp16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn5_hv1_fp16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn4_sn5_hv1_fp16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn5_hv1_fp16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1192,7 +2336,33 @@ void launch_k_last_packed_bv64_wn4_sn5_hv1_bf16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn5_hv1_bf16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn4_sn5_hv1_bf16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn5_hv1_bf16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1218,7 +2388,33 @@ void launch_k_last_packed_bv64_wn4_sn5_hv1_f32_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn5_hv1_f32_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn4_sn5_hv1_f32_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn5_hv1_f32_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1244,7 +2440,33 @@ void launch_k_last_packed_bv64_wn4_sn5_hv1_fp16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn5_hv1_fp16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn4_sn5_hv1_fp16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn5_hv1_fp16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1270,7 +2492,33 @@ void launch_k_last_packed_bv64_wn4_sn5_hv1_bf16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn5_hv1_bf16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn4_sn5_hv1_bf16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn5_hv1_bf16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1296,7 +2544,33 @@ void launch_k_last_packed_bv64_wn4_sn6_hv1_f32_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn6_hv1_f32_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn4_sn6_hv1_f32_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn6_hv1_f32_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1322,7 +2596,33 @@ void launch_k_last_packed_bv64_wn4_sn6_hv1_fp16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn6_hv1_fp16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn4_sn6_hv1_fp16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn6_hv1_fp16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1348,7 +2648,33 @@ void launch_k_last_packed_bv64_wn4_sn6_hv1_bf16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn6_hv1_bf16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn4_sn6_hv1_bf16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn6_hv1_bf16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1374,7 +2700,33 @@ void launch_k_last_packed_bv64_wn4_sn6_hv1_f32_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn6_hv1_f32_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn4_sn6_hv1_f32_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn6_hv1_f32_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1400,7 +2752,33 @@ void launch_k_last_packed_bv64_wn4_sn6_hv1_fp16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn6_hv1_fp16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn4_sn6_hv1_fp16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn6_hv1_fp16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1426,7 +2804,33 @@ void launch_k_last_packed_bv64_wn4_sn6_hv1_bf16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn6_hv1_bf16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn4_sn6_hv1_bf16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn6_hv1_bf16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1452,7 +2856,33 @@ void launch_k_last_packed_bv64_wn4_sn8_hv1_f32_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn8_hv1_f32_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn4_sn8_hv1_f32_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn8_hv1_f32_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1478,7 +2908,33 @@ void launch_k_last_packed_bv64_wn4_sn8_hv1_fp16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn8_hv1_fp16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn4_sn8_hv1_fp16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn8_hv1_fp16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1504,7 +2960,33 @@ void launch_k_last_packed_bv64_wn4_sn8_hv1_bf16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn8_hv1_bf16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn4_sn8_hv1_bf16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn8_hv1_bf16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1530,7 +3012,33 @@ void launch_k_last_packed_bv64_wn4_sn8_hv1_f32_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn8_hv1_f32_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn4_sn8_hv1_f32_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn8_hv1_f32_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1556,7 +3064,33 @@ void launch_k_last_packed_bv64_wn4_sn8_hv1_fp16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn8_hv1_fp16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn4_sn8_hv1_fp16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn8_hv1_fp16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1582,7 +3116,33 @@ void launch_k_last_packed_bv64_wn4_sn8_hv1_bf16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn8_hv1_bf16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn4_sn8_hv1_bf16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn4_sn8_hv1_bf16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1608,7 +3168,33 @@ void launch_k_last_packed_bv64_wn8_sn4_hv1_f32_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn4_hv1_f32_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn8_sn4_hv1_f32_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn4_hv1_f32_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1634,7 +3220,33 @@ void launch_k_last_packed_bv64_wn8_sn4_hv1_fp16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn4_hv1_fp16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn8_sn4_hv1_fp16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn4_hv1_fp16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1660,7 +3272,33 @@ void launch_k_last_packed_bv64_wn8_sn4_hv1_bf16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn4_hv1_bf16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn8_sn4_hv1_bf16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn4_hv1_bf16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1686,7 +3324,33 @@ void launch_k_last_packed_bv64_wn8_sn4_hv1_f32_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn4_hv1_f32_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn8_sn4_hv1_f32_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn4_hv1_f32_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1712,7 +3376,33 @@ void launch_k_last_packed_bv64_wn8_sn4_hv1_fp16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn4_hv1_fp16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn8_sn4_hv1_fp16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn4_hv1_fp16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1738,7 +3428,33 @@ void launch_k_last_packed_bv64_wn8_sn4_hv1_bf16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn4_hv1_bf16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn8_sn4_hv1_bf16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn4_hv1_bf16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1764,7 +3480,33 @@ void launch_k_last_packed_bv64_wn8_sn5_hv1_f32_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn5_hv1_f32_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn8_sn5_hv1_f32_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn5_hv1_f32_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1790,7 +3532,33 @@ void launch_k_last_packed_bv64_wn8_sn5_hv1_fp16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn5_hv1_fp16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn8_sn5_hv1_fp16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn5_hv1_fp16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1816,7 +3584,33 @@ void launch_k_last_packed_bv64_wn8_sn5_hv1_bf16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn5_hv1_bf16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn8_sn5_hv1_bf16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn5_hv1_bf16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1842,7 +3636,33 @@ void launch_k_last_packed_bv64_wn8_sn5_hv1_f32_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn5_hv1_f32_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn8_sn5_hv1_f32_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn5_hv1_f32_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1868,7 +3688,33 @@ void launch_k_last_packed_bv64_wn8_sn5_hv1_fp16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn5_hv1_fp16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn8_sn5_hv1_fp16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn5_hv1_fp16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1894,7 +3740,33 @@ void launch_k_last_packed_bv64_wn8_sn5_hv1_bf16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn5_hv1_bf16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn8_sn5_hv1_bf16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn5_hv1_bf16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1920,7 +3792,33 @@ void launch_k_last_packed_bv64_wn8_sn6_hv1_f32_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn6_hv1_f32_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn8_sn6_hv1_f32_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn6_hv1_f32_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1946,7 +3844,33 @@ void launch_k_last_packed_bv64_wn8_sn6_hv1_fp16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn6_hv1_fp16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn8_sn6_hv1_fp16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn6_hv1_fp16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1972,7 +3896,33 @@ void launch_k_last_packed_bv64_wn8_sn6_hv1_bf16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn6_hv1_bf16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn8_sn6_hv1_bf16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn6_hv1_bf16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -1998,7 +3948,33 @@ void launch_k_last_packed_bv64_wn8_sn6_hv1_f32_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn6_hv1_f32_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn8_sn6_hv1_f32_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn6_hv1_f32_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2024,7 +4000,33 @@ void launch_k_last_packed_bv64_wn8_sn6_hv1_fp16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn6_hv1_fp16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn8_sn6_hv1_fp16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn6_hv1_fp16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2050,7 +4052,33 @@ void launch_k_last_packed_bv64_wn8_sn6_hv1_bf16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn6_hv1_bf16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn8_sn6_hv1_bf16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn6_hv1_bf16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2076,7 +4104,33 @@ void launch_k_last_packed_bv64_wn8_sn8_hv1_f32_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn8_hv1_f32_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn8_sn8_hv1_f32_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn8_hv1_f32_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2102,7 +4156,33 @@ void launch_k_last_packed_bv64_wn8_sn8_hv1_fp16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn8_hv1_fp16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn8_sn8_hv1_fp16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn8_hv1_fp16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2128,7 +4208,33 @@ void launch_k_last_packed_bv64_wn8_sn8_hv1_bf16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn8_hv1_bf16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn8_sn8_hv1_bf16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn8_hv1_bf16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2154,7 +4260,33 @@ void launch_k_last_packed_bv64_wn8_sn8_hv1_f32_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn8_hv1_f32_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn8_sn8_hv1_f32_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn8_hv1_f32_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2180,7 +4312,33 @@ void launch_k_last_packed_bv64_wn8_sn8_hv1_fp16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn8_hv1_fp16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn8_sn8_hv1_fp16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn8_hv1_fp16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2206,7 +4364,33 @@ void launch_k_last_packed_bv64_wn8_sn8_hv1_bf16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn8_hv1_bf16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv64_wn8_sn8_hv1_bf16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv64_wn8_sn8_hv1_bf16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2232,7 +4416,33 @@ void launch_k_last_packed_bv128_wn4_sn4_hv1_f32_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn4_hv1_f32_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn4_sn4_hv1_f32_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn4_hv1_f32_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2258,7 +4468,33 @@ void launch_k_last_packed_bv128_wn4_sn4_hv1_fp16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn4_hv1_fp16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn4_sn4_hv1_fp16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn4_hv1_fp16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2284,7 +4520,33 @@ void launch_k_last_packed_bv128_wn4_sn4_hv1_bf16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn4_hv1_bf16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn4_sn4_hv1_bf16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn4_hv1_bf16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2310,7 +4572,33 @@ void launch_k_last_packed_bv128_wn4_sn4_hv1_f32_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn4_hv1_f32_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn4_sn4_hv1_f32_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn4_hv1_f32_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2336,7 +4624,33 @@ void launch_k_last_packed_bv128_wn4_sn4_hv1_fp16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn4_hv1_fp16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn4_sn4_hv1_fp16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn4_hv1_fp16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2362,7 +4676,33 @@ void launch_k_last_packed_bv128_wn4_sn4_hv1_bf16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn4_hv1_bf16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn4_sn4_hv1_bf16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn4_hv1_bf16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2388,7 +4728,33 @@ void launch_k_last_packed_bv128_wn4_sn5_hv1_f32_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn5_hv1_f32_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn4_sn5_hv1_f32_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn5_hv1_f32_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2414,7 +4780,33 @@ void launch_k_last_packed_bv128_wn4_sn5_hv1_fp16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn5_hv1_fp16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn4_sn5_hv1_fp16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn5_hv1_fp16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2440,7 +4832,33 @@ void launch_k_last_packed_bv128_wn4_sn5_hv1_bf16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn5_hv1_bf16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn4_sn5_hv1_bf16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn5_hv1_bf16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2466,7 +4884,33 @@ void launch_k_last_packed_bv128_wn4_sn5_hv1_f32_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn5_hv1_f32_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn4_sn5_hv1_f32_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn5_hv1_f32_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2492,7 +4936,33 @@ void launch_k_last_packed_bv128_wn4_sn5_hv1_fp16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn5_hv1_fp16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn4_sn5_hv1_fp16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn5_hv1_fp16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2518,7 +4988,33 @@ void launch_k_last_packed_bv128_wn4_sn5_hv1_bf16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn5_hv1_bf16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn4_sn5_hv1_bf16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn5_hv1_bf16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2544,7 +5040,33 @@ void launch_k_last_packed_bv128_wn4_sn6_hv1_f32_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn6_hv1_f32_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn4_sn6_hv1_f32_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn6_hv1_f32_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2570,7 +5092,33 @@ void launch_k_last_packed_bv128_wn4_sn6_hv1_fp16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn6_hv1_fp16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn4_sn6_hv1_fp16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn6_hv1_fp16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2596,7 +5144,33 @@ void launch_k_last_packed_bv128_wn4_sn6_hv1_bf16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn6_hv1_bf16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn4_sn6_hv1_bf16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn6_hv1_bf16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2622,7 +5196,33 @@ void launch_k_last_packed_bv128_wn4_sn6_hv1_f32_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn6_hv1_f32_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn4_sn6_hv1_f32_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn6_hv1_f32_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2648,7 +5248,33 @@ void launch_k_last_packed_bv128_wn4_sn6_hv1_fp16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn6_hv1_fp16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn4_sn6_hv1_fp16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn6_hv1_fp16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2674,7 +5300,33 @@ void launch_k_last_packed_bv128_wn4_sn6_hv1_bf16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn6_hv1_bf16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn4_sn6_hv1_bf16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn6_hv1_bf16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2700,7 +5352,33 @@ void launch_k_last_packed_bv128_wn4_sn8_hv1_f32_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn8_hv1_f32_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn4_sn8_hv1_f32_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn8_hv1_f32_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2726,7 +5404,33 @@ void launch_k_last_packed_bv128_wn4_sn8_hv1_fp16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn8_hv1_fp16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn4_sn8_hv1_fp16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn8_hv1_fp16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2752,7 +5456,33 @@ void launch_k_last_packed_bv128_wn4_sn8_hv1_bf16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn8_hv1_bf16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn4_sn8_hv1_bf16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn8_hv1_bf16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2778,7 +5508,33 @@ void launch_k_last_packed_bv128_wn4_sn8_hv1_f32_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn8_hv1_f32_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn4_sn8_hv1_f32_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn8_hv1_f32_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2804,7 +5560,33 @@ void launch_k_last_packed_bv128_wn4_sn8_hv1_fp16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn8_hv1_fp16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn4_sn8_hv1_fp16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn8_hv1_fp16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2830,7 +5612,33 @@ void launch_k_last_packed_bv128_wn4_sn8_hv1_bf16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn8_hv1_bf16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn4_sn8_hv1_bf16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn4_sn8_hv1_bf16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2856,7 +5664,33 @@ void launch_k_last_packed_bv128_wn8_sn4_hv1_f32_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn4_hv1_f32_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn8_sn4_hv1_f32_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn4_hv1_f32_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2882,7 +5716,33 @@ void launch_k_last_packed_bv128_wn8_sn4_hv1_fp16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn4_hv1_fp16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn8_sn4_hv1_fp16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn4_hv1_fp16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2908,7 +5768,33 @@ void launch_k_last_packed_bv128_wn8_sn4_hv1_bf16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn4_hv1_bf16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn8_sn4_hv1_bf16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn4_hv1_bf16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2934,7 +5820,33 @@ void launch_k_last_packed_bv128_wn8_sn4_hv1_f32_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn4_hv1_f32_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn8_sn4_hv1_f32_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn4_hv1_f32_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2960,7 +5872,33 @@ void launch_k_last_packed_bv128_wn8_sn4_hv1_fp16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn4_hv1_fp16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn8_sn4_hv1_fp16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn4_hv1_fp16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -2986,7 +5924,33 @@ void launch_k_last_packed_bv128_wn8_sn4_hv1_bf16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn4_hv1_bf16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn8_sn4_hv1_bf16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn4_hv1_bf16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -3012,7 +5976,33 @@ void launch_k_last_packed_bv128_wn8_sn5_hv1_f32_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn5_hv1_f32_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn8_sn5_hv1_f32_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn5_hv1_f32_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -3038,7 +6028,33 @@ void launch_k_last_packed_bv128_wn8_sn5_hv1_fp16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn5_hv1_fp16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn8_sn5_hv1_fp16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn5_hv1_fp16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -3064,7 +6080,33 @@ void launch_k_last_packed_bv128_wn8_sn5_hv1_bf16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn5_hv1_bf16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn8_sn5_hv1_bf16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn5_hv1_bf16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -3090,7 +6132,33 @@ void launch_k_last_packed_bv128_wn8_sn5_hv1_f32_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn5_hv1_f32_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn8_sn5_hv1_f32_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn5_hv1_f32_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -3116,7 +6184,33 @@ void launch_k_last_packed_bv128_wn8_sn5_hv1_fp16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn5_hv1_fp16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn8_sn5_hv1_fp16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn5_hv1_fp16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -3142,7 +6236,33 @@ void launch_k_last_packed_bv128_wn8_sn5_hv1_bf16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn5_hv1_bf16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn8_sn5_hv1_bf16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn5_hv1_bf16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -3168,7 +6288,33 @@ void launch_k_last_packed_bv128_wn8_sn6_hv1_f32_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn6_hv1_f32_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn8_sn6_hv1_f32_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn6_hv1_f32_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -3194,7 +6340,33 @@ void launch_k_last_packed_bv128_wn8_sn6_hv1_fp16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn6_hv1_fp16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn8_sn6_hv1_fp16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn6_hv1_fp16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -3220,7 +6392,33 @@ void launch_k_last_packed_bv128_wn8_sn6_hv1_bf16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn6_hv1_bf16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn8_sn6_hv1_bf16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn6_hv1_bf16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -3246,7 +6444,33 @@ void launch_k_last_packed_bv128_wn8_sn6_hv1_f32_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn6_hv1_f32_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn8_sn6_hv1_f32_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn6_hv1_f32_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -3272,7 +6496,33 @@ void launch_k_last_packed_bv128_wn8_sn6_hv1_fp16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn6_hv1_fp16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn8_sn6_hv1_fp16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn6_hv1_fp16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -3298,7 +6548,33 @@ void launch_k_last_packed_bv128_wn8_sn6_hv1_bf16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn6_hv1_bf16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn8_sn6_hv1_bf16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn6_hv1_bf16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -3324,7 +6600,33 @@ void launch_k_last_packed_bv128_wn8_sn8_hv1_f32_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn8_hv1_f32_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn8_sn8_hv1_f32_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn8_hv1_f32_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -3350,7 +6652,33 @@ void launch_k_last_packed_bv128_wn8_sn8_hv1_fp16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn8_hv1_fp16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn8_sn8_hv1_fp16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn8_hv1_fp16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -3376,7 +6704,33 @@ void launch_k_last_packed_bv128_wn8_sn8_hv1_bf16_fp16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn8_hv1_bf16_fp16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn8_sn8_hv1_bf16_bf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn8_hv1_bf16_bf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -3402,7 +6756,33 @@ void launch_k_last_packed_bv128_wn8_sn8_hv1_f32_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn8_hv1_f32_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn8_sn8_hv1_f32_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn8_hv1_f32_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -3428,7 +6808,33 @@ void launch_k_last_packed_bv128_wn8_sn8_hv1_fp16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn8_hv1_fp16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn8_sn8_hv1_fp16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn8_hv1_fp16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -3454,7 +6860,33 @@ void launch_k_last_packed_bv128_wn8_sn8_hv1_bf16_fp16_statebf16(
     bool use_qk_l2norm, bool is_sglang,
     bool is_kda,
     int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn8_hv1_bf16_fp16_statebf16_dtf32(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
 void launch_k_last_packed_bv128_wn8_sn8_hv1_bf16_bf16_statebf16(
+        const void* A_log, const void* a, const void* dt_bias,
+    float softplus_beta, float softplus_threshold,
+    const void* mixed_qkv, const void* b,
+    void* o, void* h0_source,
+    const int32_t* cu_seqlens, const int32_t* h0_indices,
+    float scale, int T_max,
+    int stride_a, int stride_qkv, int stride_b,
+    int64_t h0_slot_stride,
+    int B, int H, int HV, int K, int V,
+    bool use_qk_l2norm, bool is_sglang,
+    bool is_kda,
+    int shared_mem_size, dim3 grid, hggcStream_t stream);
+void launch_k_last_packed_bv128_wn8_sn8_hv1_bf16_bf16_statebf16_dtf32(
         const void* A_log, const void* a, const void* dt_bias,
     float softplus_beta, float softplus_threshold,
     const void* mixed_qkv, const void* b,
@@ -3484,579 +6916,1107 @@ using k_last_packed_launcher_t = void(*)(
 
 inline k_last_packed_launcher_t get_k_last_packed_launcher_dispatch(
     int bv, int wn, int sn, int hv_per_cta,
-    at::ScalarType scalar_type, at::ScalarType alog_type,
+    at::ScalarType scalar_type, at::ScalarType alog_type, at::ScalarType dt_bias_type,
     at::ScalarType state_dtype = at::ScalarType::Float) {
     if (bv == 16 && wn == 4 && sn == 4 && hv_per_cta == 1) {
-        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv16_wn4_sn4_hv1_f32_fp16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv16_wn4_sn4_hv1_f32_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv16_wn4_sn4_hv1_f32_bf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv16_wn4_sn4_hv1_f32_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv16_wn4_sn4_hv1_fp16_fp16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv16_wn4_sn4_hv1_fp16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv16_wn4_sn4_hv1_fp16_bf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv16_wn4_sn4_hv1_fp16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv16_wn4_sn4_hv1_bf16_fp16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv16_wn4_sn4_hv1_bf16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv16_wn4_sn4_hv1_bf16_bf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv16_wn4_sn4_hv1_bf16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv16_wn4_sn4_hv1_f32_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv16_wn4_sn4_hv1_f32_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv16_wn4_sn4_hv1_f32_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv16_wn4_sn4_hv1_f32_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv16_wn4_sn4_hv1_fp16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv16_wn4_sn4_hv1_fp16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv16_wn4_sn4_hv1_fp16_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv16_wn4_sn4_hv1_fp16_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv16_wn4_sn4_hv1_bf16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv16_wn4_sn4_hv1_bf16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv16_wn4_sn4_hv1_bf16_bf16_statebf16;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv16_wn4_sn4_hv1_bf16_bf16_statebf16_dtf32;
         }
     } else if (bv == 32 && wn == 4 && sn == 4 && hv_per_cta == 1) {
-        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn4_sn4_hv1_f32_fp16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn4_sn4_hv1_f32_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn4_sn4_hv1_f32_bf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn4_sn4_hv1_f32_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn4_sn4_hv1_fp16_fp16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn4_sn4_hv1_fp16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn4_sn4_hv1_fp16_bf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn4_sn4_hv1_fp16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn4_sn4_hv1_bf16_fp16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn4_sn4_hv1_bf16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn4_sn4_hv1_bf16_bf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn4_sn4_hv1_bf16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn4_sn4_hv1_f32_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn4_sn4_hv1_f32_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn4_sn4_hv1_f32_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn4_sn4_hv1_f32_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn4_sn4_hv1_fp16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn4_sn4_hv1_fp16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn4_sn4_hv1_fp16_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn4_sn4_hv1_fp16_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn4_sn4_hv1_bf16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn4_sn4_hv1_bf16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn4_sn4_hv1_bf16_bf16_statebf16;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn4_sn4_hv1_bf16_bf16_statebf16_dtf32;
         }
     } else if (bv == 32 && wn == 4 && sn == 5 && hv_per_cta == 1) {
-        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn4_sn5_hv1_f32_fp16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn4_sn5_hv1_f32_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn4_sn5_hv1_f32_bf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn4_sn5_hv1_f32_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn4_sn5_hv1_fp16_fp16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn4_sn5_hv1_fp16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn4_sn5_hv1_fp16_bf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn4_sn5_hv1_fp16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn4_sn5_hv1_bf16_fp16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn4_sn5_hv1_bf16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn4_sn5_hv1_bf16_bf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn4_sn5_hv1_bf16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn4_sn5_hv1_f32_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn4_sn5_hv1_f32_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn4_sn5_hv1_f32_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn4_sn5_hv1_f32_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn4_sn5_hv1_fp16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn4_sn5_hv1_fp16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn4_sn5_hv1_fp16_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn4_sn5_hv1_fp16_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn4_sn5_hv1_bf16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn4_sn5_hv1_bf16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn4_sn5_hv1_bf16_bf16_statebf16;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn4_sn5_hv1_bf16_bf16_statebf16_dtf32;
         }
     } else if (bv == 32 && wn == 4 && sn == 6 && hv_per_cta == 1) {
-        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn4_sn6_hv1_f32_fp16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn4_sn6_hv1_f32_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn4_sn6_hv1_f32_bf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn4_sn6_hv1_f32_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn4_sn6_hv1_fp16_fp16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn4_sn6_hv1_fp16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn4_sn6_hv1_fp16_bf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn4_sn6_hv1_fp16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn4_sn6_hv1_bf16_fp16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn4_sn6_hv1_bf16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn4_sn6_hv1_bf16_bf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn4_sn6_hv1_bf16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn4_sn6_hv1_f32_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn4_sn6_hv1_f32_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn4_sn6_hv1_f32_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn4_sn6_hv1_f32_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn4_sn6_hv1_fp16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn4_sn6_hv1_fp16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn4_sn6_hv1_fp16_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn4_sn6_hv1_fp16_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn4_sn6_hv1_bf16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn4_sn6_hv1_bf16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn4_sn6_hv1_bf16_bf16_statebf16;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn4_sn6_hv1_bf16_bf16_statebf16_dtf32;
         }
     } else if (bv == 32 && wn == 4 && sn == 8 && hv_per_cta == 1) {
-        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn4_sn8_hv1_f32_fp16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn4_sn8_hv1_f32_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn4_sn8_hv1_f32_bf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn4_sn8_hv1_f32_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn4_sn8_hv1_fp16_fp16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn4_sn8_hv1_fp16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn4_sn8_hv1_fp16_bf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn4_sn8_hv1_fp16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn4_sn8_hv1_bf16_fp16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn4_sn8_hv1_bf16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn4_sn8_hv1_bf16_bf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn4_sn8_hv1_bf16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn4_sn8_hv1_f32_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn4_sn8_hv1_f32_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn4_sn8_hv1_f32_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn4_sn8_hv1_f32_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn4_sn8_hv1_fp16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn4_sn8_hv1_fp16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn4_sn8_hv1_fp16_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn4_sn8_hv1_fp16_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn4_sn8_hv1_bf16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn4_sn8_hv1_bf16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn4_sn8_hv1_bf16_bf16_statebf16;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn4_sn8_hv1_bf16_bf16_statebf16_dtf32;
         }
     } else if (bv == 32 && wn == 8 && sn == 4 && hv_per_cta == 1) {
-        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn8_sn4_hv1_f32_fp16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn8_sn4_hv1_f32_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn8_sn4_hv1_f32_bf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn8_sn4_hv1_f32_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn8_sn4_hv1_fp16_fp16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn8_sn4_hv1_fp16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn8_sn4_hv1_fp16_bf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn8_sn4_hv1_fp16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn8_sn4_hv1_bf16_fp16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn8_sn4_hv1_bf16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv32_wn8_sn4_hv1_bf16_bf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv32_wn8_sn4_hv1_bf16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn8_sn4_hv1_f32_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn8_sn4_hv1_f32_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn8_sn4_hv1_f32_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn8_sn4_hv1_f32_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn8_sn4_hv1_fp16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn8_sn4_hv1_fp16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn8_sn4_hv1_fp16_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn8_sn4_hv1_fp16_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn8_sn4_hv1_bf16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn8_sn4_hv1_bf16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv32_wn8_sn4_hv1_bf16_bf16_statebf16;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv32_wn8_sn4_hv1_bf16_bf16_statebf16_dtf32;
         }
     } else if (bv == 64 && wn == 4 && sn == 4 && hv_per_cta == 1) {
-        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn4_sn4_hv1_f32_fp16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn4_sn4_hv1_f32_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn4_sn4_hv1_f32_bf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn4_sn4_hv1_f32_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_fp16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_bf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_fp16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_bf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn4_sn4_hv1_f32_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn4_sn4_hv1_f32_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn4_sn4_hv1_f32_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn4_sn4_hv1_f32_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn4_sn4_hv1_fp16_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_bf16_statebf16;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn4_sn4_hv1_bf16_bf16_statebf16_dtf32;
         }
     } else if (bv == 64 && wn == 4 && sn == 5 && hv_per_cta == 1) {
-        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn4_sn5_hv1_f32_fp16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn4_sn5_hv1_f32_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn4_sn5_hv1_f32_bf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn4_sn5_hv1_f32_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn4_sn5_hv1_fp16_fp16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn4_sn5_hv1_fp16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn4_sn5_hv1_fp16_bf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn4_sn5_hv1_fp16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn4_sn5_hv1_bf16_fp16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn4_sn5_hv1_bf16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn4_sn5_hv1_bf16_bf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn4_sn5_hv1_bf16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn4_sn5_hv1_f32_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn4_sn5_hv1_f32_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn4_sn5_hv1_f32_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn4_sn5_hv1_f32_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn4_sn5_hv1_fp16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn4_sn5_hv1_fp16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn4_sn5_hv1_fp16_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn4_sn5_hv1_fp16_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn4_sn5_hv1_bf16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn4_sn5_hv1_bf16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn4_sn5_hv1_bf16_bf16_statebf16;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn4_sn5_hv1_bf16_bf16_statebf16_dtf32;
         }
     } else if (bv == 64 && wn == 4 && sn == 6 && hv_per_cta == 1) {
-        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn4_sn6_hv1_f32_fp16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn4_sn6_hv1_f32_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn4_sn6_hv1_f32_bf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn4_sn6_hv1_f32_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn4_sn6_hv1_fp16_fp16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn4_sn6_hv1_fp16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn4_sn6_hv1_fp16_bf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn4_sn6_hv1_fp16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn4_sn6_hv1_bf16_fp16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn4_sn6_hv1_bf16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn4_sn6_hv1_bf16_bf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn4_sn6_hv1_bf16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn4_sn6_hv1_f32_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn4_sn6_hv1_f32_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn4_sn6_hv1_f32_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn4_sn6_hv1_f32_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn4_sn6_hv1_fp16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn4_sn6_hv1_fp16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn4_sn6_hv1_fp16_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn4_sn6_hv1_fp16_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn4_sn6_hv1_bf16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn4_sn6_hv1_bf16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn4_sn6_hv1_bf16_bf16_statebf16;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn4_sn6_hv1_bf16_bf16_statebf16_dtf32;
         }
     } else if (bv == 64 && wn == 4 && sn == 8 && hv_per_cta == 1) {
-        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn4_sn8_hv1_f32_fp16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn4_sn8_hv1_f32_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn4_sn8_hv1_f32_bf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn4_sn8_hv1_f32_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn4_sn8_hv1_fp16_fp16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn4_sn8_hv1_fp16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn4_sn8_hv1_fp16_bf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn4_sn8_hv1_fp16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn4_sn8_hv1_bf16_fp16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn4_sn8_hv1_bf16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn4_sn8_hv1_bf16_bf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn4_sn8_hv1_bf16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn4_sn8_hv1_f32_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn4_sn8_hv1_f32_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn4_sn8_hv1_f32_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn4_sn8_hv1_f32_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn4_sn8_hv1_fp16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn4_sn8_hv1_fp16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn4_sn8_hv1_fp16_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn4_sn8_hv1_fp16_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn4_sn8_hv1_bf16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn4_sn8_hv1_bf16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn4_sn8_hv1_bf16_bf16_statebf16;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn4_sn8_hv1_bf16_bf16_statebf16_dtf32;
         }
     } else if (bv == 64 && wn == 8 && sn == 4 && hv_per_cta == 1) {
-        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn8_sn4_hv1_f32_fp16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn8_sn4_hv1_f32_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn8_sn4_hv1_f32_bf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn8_sn4_hv1_f32_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn8_sn4_hv1_fp16_fp16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn8_sn4_hv1_fp16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn8_sn4_hv1_fp16_bf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn8_sn4_hv1_fp16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn8_sn4_hv1_bf16_fp16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn8_sn4_hv1_bf16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn8_sn4_hv1_bf16_bf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn8_sn4_hv1_bf16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn8_sn4_hv1_f32_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn8_sn4_hv1_f32_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn8_sn4_hv1_f32_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn8_sn4_hv1_f32_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn8_sn4_hv1_fp16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn8_sn4_hv1_fp16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn8_sn4_hv1_fp16_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn8_sn4_hv1_fp16_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn8_sn4_hv1_bf16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn8_sn4_hv1_bf16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn8_sn4_hv1_bf16_bf16_statebf16;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn8_sn4_hv1_bf16_bf16_statebf16_dtf32;
         }
     } else if (bv == 64 && wn == 8 && sn == 5 && hv_per_cta == 1) {
-        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn8_sn5_hv1_f32_fp16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn8_sn5_hv1_f32_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn8_sn5_hv1_f32_bf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn8_sn5_hv1_f32_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn8_sn5_hv1_fp16_fp16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn8_sn5_hv1_fp16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn8_sn5_hv1_fp16_bf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn8_sn5_hv1_fp16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn8_sn5_hv1_bf16_fp16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn8_sn5_hv1_bf16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn8_sn5_hv1_bf16_bf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn8_sn5_hv1_bf16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn8_sn5_hv1_f32_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn8_sn5_hv1_f32_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn8_sn5_hv1_f32_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn8_sn5_hv1_f32_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn8_sn5_hv1_fp16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn8_sn5_hv1_fp16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn8_sn5_hv1_fp16_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn8_sn5_hv1_fp16_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn8_sn5_hv1_bf16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn8_sn5_hv1_bf16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn8_sn5_hv1_bf16_bf16_statebf16;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn8_sn5_hv1_bf16_bf16_statebf16_dtf32;
         }
     } else if (bv == 64 && wn == 8 && sn == 6 && hv_per_cta == 1) {
-        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn8_sn6_hv1_f32_fp16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn8_sn6_hv1_f32_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn8_sn6_hv1_f32_bf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn8_sn6_hv1_f32_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn8_sn6_hv1_fp16_fp16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn8_sn6_hv1_fp16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn8_sn6_hv1_fp16_bf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn8_sn6_hv1_fp16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn8_sn6_hv1_bf16_fp16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn8_sn6_hv1_bf16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn8_sn6_hv1_bf16_bf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn8_sn6_hv1_bf16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn8_sn6_hv1_f32_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn8_sn6_hv1_f32_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn8_sn6_hv1_f32_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn8_sn6_hv1_f32_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn8_sn6_hv1_fp16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn8_sn6_hv1_fp16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn8_sn6_hv1_fp16_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn8_sn6_hv1_fp16_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn8_sn6_hv1_bf16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn8_sn6_hv1_bf16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn8_sn6_hv1_bf16_bf16_statebf16;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn8_sn6_hv1_bf16_bf16_statebf16_dtf32;
         }
     } else if (bv == 64 && wn == 8 && sn == 8 && hv_per_cta == 1) {
-        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn8_sn8_hv1_f32_fp16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn8_sn8_hv1_f32_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn8_sn8_hv1_f32_bf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn8_sn8_hv1_f32_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn8_sn8_hv1_fp16_fp16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn8_sn8_hv1_fp16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn8_sn8_hv1_fp16_bf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn8_sn8_hv1_fp16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn8_sn8_hv1_bf16_fp16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn8_sn8_hv1_bf16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv64_wn8_sn8_hv1_bf16_bf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv64_wn8_sn8_hv1_bf16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn8_sn8_hv1_f32_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn8_sn8_hv1_f32_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn8_sn8_hv1_f32_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn8_sn8_hv1_f32_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn8_sn8_hv1_fp16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn8_sn8_hv1_fp16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn8_sn8_hv1_fp16_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn8_sn8_hv1_fp16_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn8_sn8_hv1_bf16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn8_sn8_hv1_bf16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv64_wn8_sn8_hv1_bf16_bf16_statebf16;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv64_wn8_sn8_hv1_bf16_bf16_statebf16_dtf32;
         }
     } else if (bv == 128 && wn == 4 && sn == 4 && hv_per_cta == 1) {
-        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn4_sn4_hv1_f32_fp16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn4_sn4_hv1_f32_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn4_sn4_hv1_f32_bf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn4_sn4_hv1_f32_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn4_sn4_hv1_fp16_fp16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn4_sn4_hv1_fp16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn4_sn4_hv1_fp16_bf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn4_sn4_hv1_fp16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn4_sn4_hv1_bf16_fp16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn4_sn4_hv1_bf16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn4_sn4_hv1_bf16_bf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn4_sn4_hv1_bf16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn4_sn4_hv1_f32_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn4_sn4_hv1_f32_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn4_sn4_hv1_f32_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn4_sn4_hv1_f32_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn4_sn4_hv1_fp16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn4_sn4_hv1_fp16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn4_sn4_hv1_fp16_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn4_sn4_hv1_fp16_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn4_sn4_hv1_bf16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn4_sn4_hv1_bf16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn4_sn4_hv1_bf16_bf16_statebf16;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn4_sn4_hv1_bf16_bf16_statebf16_dtf32;
         }
     } else if (bv == 128 && wn == 4 && sn == 5 && hv_per_cta == 1) {
-        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn4_sn5_hv1_f32_fp16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn4_sn5_hv1_f32_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn4_sn5_hv1_f32_bf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn4_sn5_hv1_f32_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn4_sn5_hv1_fp16_fp16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn4_sn5_hv1_fp16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn4_sn5_hv1_fp16_bf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn4_sn5_hv1_fp16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn4_sn5_hv1_bf16_fp16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn4_sn5_hv1_bf16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn4_sn5_hv1_bf16_bf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn4_sn5_hv1_bf16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn4_sn5_hv1_f32_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn4_sn5_hv1_f32_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn4_sn5_hv1_f32_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn4_sn5_hv1_f32_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn4_sn5_hv1_fp16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn4_sn5_hv1_fp16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn4_sn5_hv1_fp16_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn4_sn5_hv1_fp16_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn4_sn5_hv1_bf16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn4_sn5_hv1_bf16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn4_sn5_hv1_bf16_bf16_statebf16;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn4_sn5_hv1_bf16_bf16_statebf16_dtf32;
         }
     } else if (bv == 128 && wn == 4 && sn == 6 && hv_per_cta == 1) {
-        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn4_sn6_hv1_f32_fp16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn4_sn6_hv1_f32_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn4_sn6_hv1_f32_bf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn4_sn6_hv1_f32_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn4_sn6_hv1_fp16_fp16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn4_sn6_hv1_fp16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn4_sn6_hv1_fp16_bf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn4_sn6_hv1_fp16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn4_sn6_hv1_bf16_fp16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn4_sn6_hv1_bf16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn4_sn6_hv1_bf16_bf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn4_sn6_hv1_bf16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn4_sn6_hv1_f32_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn4_sn6_hv1_f32_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn4_sn6_hv1_f32_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn4_sn6_hv1_f32_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn4_sn6_hv1_fp16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn4_sn6_hv1_fp16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn4_sn6_hv1_fp16_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn4_sn6_hv1_fp16_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn4_sn6_hv1_bf16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn4_sn6_hv1_bf16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn4_sn6_hv1_bf16_bf16_statebf16;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn4_sn6_hv1_bf16_bf16_statebf16_dtf32;
         }
     } else if (bv == 128 && wn == 4 && sn == 8 && hv_per_cta == 1) {
-        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn4_sn8_hv1_f32_fp16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn4_sn8_hv1_f32_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn4_sn8_hv1_f32_bf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn4_sn8_hv1_f32_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn4_sn8_hv1_fp16_fp16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn4_sn8_hv1_fp16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn4_sn8_hv1_fp16_bf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn4_sn8_hv1_fp16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn4_sn8_hv1_bf16_fp16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn4_sn8_hv1_bf16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn4_sn8_hv1_bf16_bf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn4_sn8_hv1_bf16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn4_sn8_hv1_f32_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn4_sn8_hv1_f32_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn4_sn8_hv1_f32_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn4_sn8_hv1_f32_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn4_sn8_hv1_fp16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn4_sn8_hv1_fp16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn4_sn8_hv1_fp16_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn4_sn8_hv1_fp16_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn4_sn8_hv1_bf16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn4_sn8_hv1_bf16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn4_sn8_hv1_bf16_bf16_statebf16;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn4_sn8_hv1_bf16_bf16_statebf16_dtf32;
         }
     } else if (bv == 128 && wn == 8 && sn == 4 && hv_per_cta == 1) {
-        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn8_sn4_hv1_f32_fp16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn8_sn4_hv1_f32_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn8_sn4_hv1_f32_bf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn8_sn4_hv1_f32_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn8_sn4_hv1_fp16_fp16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn8_sn4_hv1_fp16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn8_sn4_hv1_fp16_bf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn8_sn4_hv1_fp16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn8_sn4_hv1_bf16_fp16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn8_sn4_hv1_bf16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn8_sn4_hv1_bf16_bf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn8_sn4_hv1_bf16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn8_sn4_hv1_f32_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn8_sn4_hv1_f32_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn8_sn4_hv1_f32_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn8_sn4_hv1_f32_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn8_sn4_hv1_fp16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn8_sn4_hv1_fp16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn8_sn4_hv1_fp16_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn8_sn4_hv1_fp16_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn8_sn4_hv1_bf16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn8_sn4_hv1_bf16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn8_sn4_hv1_bf16_bf16_statebf16;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn8_sn4_hv1_bf16_bf16_statebf16_dtf32;
         }
     } else if (bv == 128 && wn == 8 && sn == 5 && hv_per_cta == 1) {
-        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn8_sn5_hv1_f32_fp16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn8_sn5_hv1_f32_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn8_sn5_hv1_f32_bf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn8_sn5_hv1_f32_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn8_sn5_hv1_fp16_fp16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn8_sn5_hv1_fp16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn8_sn5_hv1_fp16_bf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn8_sn5_hv1_fp16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn8_sn5_hv1_bf16_fp16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn8_sn5_hv1_bf16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn8_sn5_hv1_bf16_bf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn8_sn5_hv1_bf16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn8_sn5_hv1_f32_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn8_sn5_hv1_f32_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn8_sn5_hv1_f32_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn8_sn5_hv1_f32_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn8_sn5_hv1_fp16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn8_sn5_hv1_fp16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn8_sn5_hv1_fp16_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn8_sn5_hv1_fp16_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn8_sn5_hv1_bf16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn8_sn5_hv1_bf16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn8_sn5_hv1_bf16_bf16_statebf16;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn8_sn5_hv1_bf16_bf16_statebf16_dtf32;
         }
     } else if (bv == 128 && wn == 8 && sn == 6 && hv_per_cta == 1) {
-        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn8_sn6_hv1_f32_fp16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn8_sn6_hv1_f32_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn8_sn6_hv1_f32_bf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn8_sn6_hv1_f32_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn8_sn6_hv1_fp16_fp16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn8_sn6_hv1_fp16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn8_sn6_hv1_fp16_bf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn8_sn6_hv1_fp16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn8_sn6_hv1_bf16_fp16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn8_sn6_hv1_bf16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn8_sn6_hv1_bf16_bf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn8_sn6_hv1_bf16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn8_sn6_hv1_f32_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn8_sn6_hv1_f32_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn8_sn6_hv1_f32_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn8_sn6_hv1_f32_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn8_sn6_hv1_fp16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn8_sn6_hv1_fp16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn8_sn6_hv1_fp16_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn8_sn6_hv1_fp16_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn8_sn6_hv1_bf16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn8_sn6_hv1_bf16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn8_sn6_hv1_bf16_bf16_statebf16;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn8_sn6_hv1_bf16_bf16_statebf16_dtf32;
         }
     } else if (bv == 128 && wn == 8 && sn == 8 && hv_per_cta == 1) {
-        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn8_sn8_hv1_f32_fp16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn8_sn8_hv1_f32_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn8_sn8_hv1_f32_bf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn8_sn8_hv1_f32_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn8_sn8_hv1_fp16_fp16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn8_sn8_hv1_fp16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn8_sn8_hv1_fp16_bf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn8_sn8_hv1_fp16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn8_sn8_hv1_bf16_fp16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn8_sn8_hv1_bf16_fp16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::Float) {
             return launch_k_last_packed_bv128_wn8_sn8_hv1_bf16_bf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::Float) {
+            return launch_k_last_packed_bv128_wn8_sn8_hv1_bf16_bf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn8_sn8_hv1_f32_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn8_sn8_hv1_f32_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn8_sn8_hv1_f32_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Float && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn8_sn8_hv1_f32_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn8_sn8_hv1_fp16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn8_sn8_hv1_fp16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn8_sn8_hv1_fp16_bf16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::Half && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn8_sn8_hv1_fp16_bf16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Half && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn8_sn8_hv1_bf16_fp16_statebf16;
-        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::Half && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn8_sn8_hv1_bf16_fp16_statebf16_dtf32;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::BFloat16 && state_dtype == at::ScalarType::BFloat16) {
             return launch_k_last_packed_bv128_wn8_sn8_hv1_bf16_bf16_statebf16;
+        } else if (alog_type == at::ScalarType::BFloat16 && scalar_type == at::ScalarType::BFloat16 && dt_bias_type == at::ScalarType::Float && state_dtype == at::ScalarType::BFloat16) {
+            return launch_k_last_packed_bv128_wn8_sn8_hv1_bf16_bf16_statebf16_dtf32;
         }
     }
     return nullptr;
