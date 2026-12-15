@@ -225,7 +225,7 @@ struct VerifyConv {
 
 // Shared by the channel-preparation workers and the recurrent value-row workers.
 struct __align__(16) PreparedToken {
-  float q[DIM], k[DIM], decay[DIM], v[DIM], beta;
+  float q[DIM], k[DIM], decay[DIM], v[DIM], beta, nq, nk;
 };
 
 struct Smem {
@@ -469,9 +469,9 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
   }
 
   __syncthreads();
-  if constexpr (BUFFERED && VS == 1) {
-    // A warp owns a complete token. Use the original four FMA terms per lane
-    // and the same butterfly before multiplying each component in place.
+  if constexpr (BUFFERED) {
+    // Reduce each prepared token once per CTA. Split CTAs fold the scales
+    // into the dot products, so leave their Q/K components untouched.
     const int lane = tid & 31;
     for (int t = tid >> 5; t < 16; t += THREADS / 32) {
       float lq = 0.f, lk = 0.f;
@@ -479,8 +479,13 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
       for (int m = 0; m < DIM / 32; ++m) {
         const float q = prepared[t].q[lane + m * 32];
         const float k = prepared[t].k[lane + m * 32];
-        lq = __fmaf_rn(q, q, lq);
-        lk = __fmaf_rn(k, k, lk);
+        if constexpr (VS == 1) {
+          lq = __fmaf_rn(q, q, lq);
+          lk = __fmaf_rn(k, k, lk);
+        } else {
+          lq += q * q;
+          lk += k * k;
+        }
       }
       lq = bfly_add(lq, 32);
       lk = bfly_add(lk, 32);
@@ -488,13 +493,19 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
       if (lane == 0) {
         nq = rsqrtf(lq + L2_EPS) * scale;
         nk = rsqrtf(lk + L2_EPS);
+        if constexpr (VS == 2) {
+          prepared[t].nq = nq;
+          prepared[t].nk = nk;
+        }
       }
-      nq = __shfl_sync(0xffffffffu, nq, 0, 32);
-      nk = __shfl_sync(0xffffffffu, nk, 0, 32);
+      if constexpr (VS == 1) {
+        nq = __shfl_sync(0xffffffffu, nq, 0, 32);
+        nk = __shfl_sync(0xffffffffu, nk, 0, 32);
 #pragma unroll
-      for (int m = 0; m < DIM / 32; ++m) {
-        prepared[t].q[lane + m * 32] *= nq;
-        prepared[t].k[lane + m * 32] *= nk;
+        for (int m = 0; m < DIM / 32; ++m) {
+          prepared[t].q[lane + m * 32] *= nq;
+          prepared[t].k[lane + m * 32] *= nk;
+        }
       }
     }
     __syncthreads();
@@ -512,7 +523,7 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
     const float* key = BUFFERED ? prepared[t].k : sh.k;
     const float* decay = BUFFERED ? prepared[t].decay : sh.decay;
     const float* value = BUFFERED ? prepared[t].v : sh.v;
-    // L2 norm.  On the low-batch VS>=2 path, every warp redundantly computes
+    // Without a prepared window, each low-batch VS>=2 warp computes
     // the same 128-channel reduction.  The extra TSM reads/FALU work are cheap
     // at this under-filled grid and avoid the dominant cross-warp publication
     // barrier.  VS=1 keeps the single-warp + smem broadcast path because its
@@ -520,7 +531,10 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
     const int lane = tid & 31;
     const int wid = tid >> 5;
     float nq, nk;
-    if constexpr (VS >= 2) {
+    if constexpr (BUFFERED && VS == 2) {
+      nq = prepared[t].nq;
+      nk = prepared[t].nk;
+    } else if constexpr (VS >= 2) {
       float lq = 0.f, lk = 0.f;
 #pragma unroll
       for (int m = 0; m < DIM / 32; ++m) {
