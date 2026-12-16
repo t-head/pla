@@ -148,6 +148,9 @@ def cases(board=None):
              ("scripts/prefill/flashkdapro/private/test_bt64_contract.py",), 600),
         Case("flashkda-fla-dispatch-contract", "prefill",
              ("tests/test_tc01_fla_dispatch.py",), 600),
+        Case("flashkda-tc01-bv32", "prefill",
+             ("tests/test_kda_prefill_flashkdapro.py", "--phase=tc01-bv32"),
+             900, "markers", boards=("OAM-810E",)),
         Case("flashqla-cp-planner-contract", "prefill",
              ("scripts/prefill/flashqla/private/test_cp_planner_cpu.py",), 600),
     ])

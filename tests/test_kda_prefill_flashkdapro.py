@@ -61,6 +61,7 @@ master uses an independent FP64 closed form with per-head
     empty sequences; use the absolute-error fallback for a zero reference.
   * ``tc01-reference``: validate PLA and the vendored Triton reference against
     a CPU FP64 natural-log recurrence, including fused and separate intra paths.
+  * ``tc01-bv32``: run only the indexed FP32 state regression at the 32-chunk boundary.
 
 ## Output
 
@@ -641,7 +642,8 @@ def case_tc01_chunk_indices(rep):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--phase", choices=["all", "dispatch", "caselist", "master",
-                                       "master-short", "master-cp", "prepare-diagonal", "tc01-reference"], default="all")
+                                       "master-short", "master-cp", "prepare-diagonal",
+                                       "tc01-reference", "tc01-bv32"], default="all")
     ap.add_argument("--list-dir", default=DEFAULT_LIST_DIR,
                     help="prefill caselist directory (relative to the repo root)")
     ap.add_argument("--tp", default=",".join(str(t) for t in DEFAULT_TPS),
@@ -744,8 +746,16 @@ def main():
             print("ERROR: stable prepare diagonal regression requires tc02", file=sys.stderr)
             return 2
 
-    if args.phase in ("all", "tc01-reference"):
-        if torch.cuda.get_device_capability() == (8, 0):
+    if args.phase in ("all", "tc01-reference", "tc01-bv32"):
+        tc01 = torch.cuda.get_device_capability() == (8, 0)
+        if tc01:
+            # One BV32 batch exercises both sides of the 32-chunk state-load boundary.
+            plan.append(("tc01_reference_bv32_indexed_f32", case_tc01_reference,
+                         (24, (1, 2048, 2049), torch.float32, 0, "auto")))
+        elif args.phase != "all":
+            print("ERROR: tc01 reference regression requires an 810E", file=sys.stderr)
+            return 2
+        if tc01 and args.phase != "tc01-bv32":
             plan.append(("tc01_reference_chunk_indices", case_tc01_chunk_indices, ()))
             for heads in (4, 6, 8):
                 for lengths in ((19,), (64,), (65,), (4096,), (0, 19, 65)):
@@ -774,19 +784,16 @@ def main():
                         plan.append((f"tc01_short_auto_h{heads}_t{tokens}_{_dt_tag(dtype)}",
                                      case_tc01_reference,
                                      (heads, (tokens,), dtype, 3, "auto", "auto", True)))
-        elif args.phase == "tc01-reference":
-            print("ERROR: tc01 reference regression requires an 810E", file=sys.stderr)
-            return 2
 
     # Case file tags the sub-case names with their source; in dispatch-only mode there is no caselist, so tag the script itself
     case_file = sources[0] if sources else "tests/test_kda_prefill_flashkdapro.py"
     rep = CaseReporter("kda_prefill_flashkdapro", case_file, total=len(plan))
     rep.header()
-    if args.phase not in ("master", "master-short", "master-cp", "prepare-diagonal", "tc01-reference"):
+    if args.phase in ("all", "dispatch", "caselist"):
         print(f"oracle: fp32 torch ref_fwd (private/test_fwd_e2e.py), "
               f"judge err_ratio < {acc.TOL:g}")
     print(f"phase: {args.phase}")
-    if args.phase in ("all", "tc01-reference"):
+    if args.phase in ("all", "tc01-reference", "tc01-bv32"):
         print("tc01 oracle: CPU FP64 natural-log recurrence; per-head RMS <= 0.05 OR max_abs <= 1e-6")
     if args.phase in ("all", "prepare-diagonal"):
         print("diagonal oracle: FP64 dot of normalized BF16 Q/K; gate invariance; per-head RMS <= 0.05 OR max_abs <= 1e-6")

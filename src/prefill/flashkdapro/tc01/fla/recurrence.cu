@@ -1951,21 +1951,29 @@ CUTE_DEVICE void recurrence_body_pipeline5(
   int64_t history_base=chunk_offsets[sequence];
   int slot=state_indices ? state_indices[sequence] : sequence;
   float carried[2][kStateOrdinals];
-  CUTE_UNROLL
-  for(int panel=0;panel<2;++panel)
+  // Branch once per tile so the unrolled loads can overlap on LLVM 18.
+  auto state_tile=[&](auto visit) {
+    int64_t base=state_offset(slot,head,value_base+recurrence_state_v(tid,0),
+                              recurrence_state_k(tid,0));
     CUTE_UNROLL
-    for(int ordinal=0;ordinal<kStateOrdinals;++ordinal) {
-      int value=recurrence_state_v(tid,ordinal);
-      int key=recurrence_state_k(tid,ordinal);
-      int64_t offset=state_offset(slot,head,value_base+value,64*panel+key);
-      float raw=0.0f;
-      if(initial_state) {
-        raw=state_is_fp32
-            ? load_bf16(round_bf16(static_cast<float const*>(initial_state)[offset]))
-            : load_bf16(static_cast<uint16_t const*>(initial_state)[offset]);
+    for(int panel=0;panel<2;++panel)
+      CUTE_UNROLL
+      for(int ordinal=0;ordinal<kStateOrdinals;++ordinal) {
+        int delta=recurrence_state_v(0,ordinal)*kDim+64*panel+recurrence_state_k(0,ordinal);
+        visit(carried[panel][ordinal],base+delta);
       }
-      carried[panel][ordinal]=__fadd_rn(raw,0.0f);
-    }
+  };
+  if(!initial_state) {
+    state_tile([](float& x,int64_t) { x=0.0f; });
+  } else if(state_is_fp32) {
+    state_tile([&](float& x,int64_t offset) {
+      x=__fadd_rn(load_bf16(round_bf16(static_cast<float const*>(initial_state)[offset])),0.0f);
+    });
+  } else {
+    state_tile([&](float& x,int64_t offset) {
+      x=__fadd_rn(load_bf16(static_cast<uint16_t const*>(initial_state)[offset]),0.0f);
+    });
+  }
 
   Mma mma;
   auto thr=mma.get_thread_slice(tid);
@@ -2114,17 +2122,15 @@ CUTE_DEVICE void recurrence_body_pipeline5(
   }
 
   if(final_state) {
-    CUTE_UNROLL
-    for(int panel=0;panel<2;++panel)
-      CUTE_UNROLL
-      for(int ordinal=0;ordinal<kStateOrdinals;++ordinal) {
-        int value=recurrence_state_v(tid,ordinal);
-        int key=recurrence_state_k(tid,ordinal);
-        int64_t offset=state_offset(slot,head,value_base+value,64*panel+key);
-        uint16_t rounded=round_bf16(carried[panel][ordinal]);
-        if(state_is_fp32) static_cast<float*>(final_state)[offset]=load_bf16(rounded);
-        else static_cast<uint16_t*>(final_state)[offset]=rounded;
-      }
+    if(state_is_fp32) {
+      state_tile([&](float x,int64_t offset) {
+        static_cast<float*>(final_state)[offset]=load_bf16(round_bf16(x));
+      });
+    } else {
+      state_tile([&](float x,int64_t offset) {
+        static_cast<uint16_t*>(final_state)[offset]=round_bf16(x);
+      });
+    }
   }
 }
 #endif
