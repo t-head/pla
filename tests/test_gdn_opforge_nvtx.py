@@ -57,8 +57,8 @@ class TestReplayRanges(unittest.TestCase):
         self.ring = torch.empty(3, 7, 4, 16, 32, dtype=torch.bfloat16)
         self.api._verify.side_effect = lambda *_: self.events.append("launch")
 
-    def verify(self, mode="verify"):
-        q = torch.empty(8, 2, 64, dtype=torch.bfloat16)
+    def verify(self, mode="verify", offsets=(0, 4, 8)):
+        q = torch.empty(offsets[-1], 2, 64, dtype=torch.bfloat16)
         self.api.gdn_replayssm_spec_decode(
             q,
             q,
@@ -69,7 +69,7 @@ class TestReplayRanges(unittest.TestCase):
             q,
             self.state[0],
             *([q] * 7),
-            torch.arange(3),
+            torch.tensor(offsets),
             q,
             q,
             q,
@@ -79,6 +79,30 @@ class TestReplayRanges(unittest.TestCase):
             4,
             launch_mode=mode,
         )
+
+    def test_ragged_and_combined_calls_are_not_fixed_verify(self):
+        with self.metadata.gdn_metadata("replayssm", "silu", 4):
+            self.verify(offsets=(0, 4, 4, 6))
+            self.verify("both")
+        self.assertEqual(self.events, ["launch", "launch"])
+
+    def test_v_last_metadata_is_scoped_to_the_selected_extension(self):
+        for other in (None, Mock()):
+            native = Mock()
+            native._exchange_gdn_metadata.return_value = ("", [])
+            with patch.dict(
+                sys.modules,
+                {"pla.decode._C": other, "pla.decode.gdn.v_last._C": native},
+            ):
+                with self.metadata.gdn_metadata(
+                    "recurrent", "silu", 3, layout="v_last"
+                ):
+                    native._exchange_gdn_metadata.assert_called_once_with(
+                        "hidden_act:silu,conv_kdim:3", []
+                    )
+                native._exchange_gdn_metadata.assert_called_with("", [])
+                if other is not None:
+                    other._exchange_gdn_metadata.assert_not_called()
 
     def test_missing_context(self):
         self.verify()

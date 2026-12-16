@@ -132,6 +132,17 @@ int main(int argc, char** argv) {
     assert(decode == "[GDN]:[D][2]gdn_attn:seqlen_q:1,head_dim_qk:64,head_dim_v:32,"
                      "num_heads_qk:2,num_heads_v:4,hidden_act:silu,conv_kdim:3,"
                      "batch_size:2,dtype:bf16,ssm_dtype:bf16.");
+    if (!show) {
+        auto packed = [&](int bound, int tokens) {
+            return generate_ut_tag(2, bound, 64, 32, 2, 4, "bf16", false,
+                                   &device_offsets, -5.0f, false, "bf16", tokens);
+        };
+        assert(packed(8, 8).empty());  // T is the packed total.
+        assert(packed(4, 8).empty());  // [3, 5] is not [4, 4].
+        assert(packed(1, 8).empty());  // Packed decode has a bound of one.
+        pla::instrument::exchange_gdn_metadata("hidden_act:silu,conv_kdim:3", {0, 1, 2});
+        assert(packed(1, 2) == decode);
+    }
     pla::instrument::exchange_gdn_metadata(previous.first, previous.second);
     assert(copies == 0 && queries == 0);
     if (!show) {

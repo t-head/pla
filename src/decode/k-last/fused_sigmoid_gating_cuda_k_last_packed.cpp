@@ -160,7 +160,8 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last_packed(
             cu_seqlens.has_value() ? &cu_seqlens.value() : nullptr;
         std::string ut_tag = generate_ut_tag(
             B, T_max, K, V, H, HV, get_dtype_string(mixed_qkv), is_kda,
-            dump_cu_seqlens, -5.0f, false, get_dtype_string(*initial_state_source));
+            dump_cu_seqlens, -5.0f, false, get_dtype_string(*initial_state_source),
+            mixed_qkv.size(0));
         profile_range.start(std::move(ut_tag));
     }
 

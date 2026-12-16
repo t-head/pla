@@ -40,7 +40,9 @@ def _verify_range(q, state, starts, window, capacity, mode):
         return _NO_RANGE
     batch = starts.shape[0] - 1
     conv = _replay_conv.get()
-    if mode == "flush" or conv is None:
+    # Mode "both" includes exact folding. A ragged batch cannot be
+    # represented by a single per-request length without reading offsets.
+    if mode != "verify" or conv is None or batch <= 0 or q.shape[0] != batch * window:
         return _NO_RANGE
     hv, v, k = state.shape[-3:]
     return torch.cuda.nvtx.range(

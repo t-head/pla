@@ -184,7 +184,8 @@ static inline std::string generate_ut_tag(
     const at::Tensor* cu_seqlens = nullptr,
     float gate_lower_bound = -5.0f,
     bool force_prefill = false,
-    const std::string& ssm_dtype = ""
+    const std::string& ssm_dtype = "",
+    int64_t packed_tokens = -1
 ) {
     const auto& metadata = pla::instrument::gdn_metadata();
     std::vector<int64_t> offsets;
@@ -192,6 +193,19 @@ static inline std::string generate_ut_tag(
     // Only explicit parameter dumps may copy device offsets to the host.
     const bool read_offsets = have_cu_seqlens &&
         (!cu_seqlens->is_cuda() || pla::instrument::show_params());
+    // K-last receives either a per-row bound or a packed token count.
+    // Never serialize the latter as a fixed length for every request.
+    if (!is_kda && !force_prefill && have_cu_seqlens && packed_tokens >= 0 &&
+            !pla::instrument::show_params()) {
+        const auto& host = metadata.second;
+        if (B <= 0 || T <= 0 || packed_tokens != static_cast<int64_t>(B) * T)
+            return {};
+        if (!host.empty()) {
+            if (host.size() != static_cast<size_t>(B) + 1) return {};
+            for (int i = 0; i <= B; ++i)
+                if (host[i] != static_cast<int64_t>(i) * T) return {};
+        }
+    }
     if (!is_kda && force_prefill && metadata.second.size() == static_cast<size_t>(B + 1)
             && metadata.second.front() == 0 && metadata.second.back() <= T
             && std::is_sorted(metadata.second.begin(), metadata.second.end())) {
