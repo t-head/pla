@@ -134,6 +134,20 @@ static inline std::string op_forge_offsets_string(
     return stream.str();
 }
 
+namespace pla {
+namespace instrument {
+// Translation units of one extension share the snapshot; symbols are not merged with other independent extensions.
+inline __attribute__((visibility("hidden"))) int show_params() {
+    static const int value = [] {
+        const char* env = std::getenv("PPU_LIB_SHOW_PARAMS");
+        return env ? std::atoi(env) : 0;
+    }();
+    return value;
+}
+
+}  // namespace instrument
+}  // namespace pla
+
 // Generate a complete OperatorsForge case string.
 //
 // A cu_seqlens vector containing anything other than one token per request is
@@ -156,14 +170,17 @@ static inline std::string generate_ut_tag(
 ) {
     std::vector<int64_t> offsets;
     const bool have_cu_seqlens = cu_seqlens != nullptr && cu_seqlens->defined();
-    if (have_cu_seqlens && op_forge_stream_is_capturing()) {
+    // Only explicit parameter dumps may copy device offsets to the host.
+    const bool read_offsets = have_cu_seqlens &&
+        (!cu_seqlens->is_cuda() || pla::instrument::show_params());
+    if (read_offsets && op_forge_stream_is_capturing()) {
         TORCH_WARN_ONCE(
             "PLA instrumentation: CUDA graph capture is active or its status "
             "cannot be determined, so case records "
             "omit cu_seqlens_q and describe the call by its shapes only. Run "
             "with graph capture disabled to get replayable varlen dumps."
         );
-    } else if (have_cu_seqlens) {
+    } else if (read_offsets) {
         offsets = op_forge_cu_seqlens_to_host(*cu_seqlens);
         TORCH_CHECK(offsets.size() >= 2, "cu_seqlens must contain at least two offsets");
         TORCH_CHECK(offsets.front() == 0, "cu_seqlens must start at zero");
@@ -176,7 +193,7 @@ static inline std::string generate_ut_tag(
                         "cu_seqlens must be nondecreasing");
             if (offsets[i] - offsets[i - 1] != 1) force_prefill = true;
         }
-    } else if (force_prefill) {
+    } else if (force_prefill && !have_cu_seqlens) {
         TORCH_CHECK(B == 1,
                     "fixed prefill without cu_seqlens only supports batch size 1");
         offsets = {0, T};
@@ -213,15 +230,6 @@ static inline std::string generate_ut_tag(
 
 namespace pla {
 namespace instrument {
-
-// Translation units of one extension share the snapshot; symbols are not merged with other independent extensions.
-inline __attribute__((visibility("hidden"))) int show_params() {
-    static const int value = [] {
-        const char* env = std::getenv("PPU_LIB_SHOW_PARAMS");
-        return env ? std::atoi(env) : 0;
-    }();
-    return value;
-}
 
 inline void check_cuda(hggcError_t result, const char* operation) {
     TORCH_CHECK(result == hggcSuccess, "PLA_BYPASS_EXEC: ", operation,

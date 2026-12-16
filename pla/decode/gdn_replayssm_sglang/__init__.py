@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+from contextlib import nullcontext
 from functools import lru_cache
 from inspect import signature
 
@@ -25,6 +27,38 @@ is_tf32_supported = (
     and torch.cuda.is_available()
     and torch.cuda.get_device_capability(0)[0] >= 8
 )
+
+
+_INSTRUMENT = os.getenv("PPU_LIB_PERF_INSTRUMENT") == "1"
+_DTYPES = {torch.bfloat16: "bf16", torch.float16: "fp16", torch.float32: "fp32"}
+_NO_RANGE = nullcontext()
+
+
+def _verify_range(q, state, starts, window, capacity, mode):
+    if not _INSTRUMENT:
+        return _NO_RANGE
+    batch = starts.shape[0] - 1
+    if mode == "flush":
+        return torch.cuda.nvtx.range(f"[GDN_FLUSH] batch_size:{batch}")
+    hv, v, k = state.shape[-3:]
+    # The post-convolution API uses the same Forge defaults as op_forge_case.h.
+    return torch.cuda.nvtx.range(
+        f"[GDN]:[D][{batch}]gdn_attn:seqlen_q:{window},head_dim_qk:{k},"
+        f"head_dim_v:{v},num_heads_qk:{q.shape[-2]},num_heads_v:{hv},"
+        f"hidden_act:silu,conv_kdim:4,batch_size:{batch},dtype:{_DTYPES[q.dtype]},"
+        f"ssm_dtype:{_DTYPES[state.dtype]},replayssm_mode:verify_commit,"
+        f"replayssm_cache_len:{capacity}."
+    )
+
+
+def _commit_range(state, ring, rows):
+    if not _INSTRUMENT:
+        return _NO_RANGE
+    return torch.cuda.nvtx.range(
+        f"[GDN_COMMIT] batch_size:{rows.shape[0]},num_layers:{state.shape[0]},"
+        f"dtype:{_DTYPES[ring.dtype]},ssm_dtype:{_DTYPES[state.dtype]},"
+        f"replayssm_cache_len:{ring.shape[-2]}"
+    )
 
 
 def gdn_replayssm_spec_decode(
@@ -76,15 +110,18 @@ def gdn_replayssm_spec_decode(
         buf is None for buf in (rawv_cache, rawk_cache, beta_cache)
     ):
         raise ValueError("raw replay buffers are required for exact-fold launch")
-    _verify(
-        q, k, v, a, b, A_log, dt_bias, checkpoint_state,
-        d_cache, k_cache, g_cache, rawv_cache, rawk_cache, beta_cache, out,
-        query_start_loc, ssm_state_indices, replay_indices,
-        write_pos, cache_base, is_flush, max_cache_len, max_spec_len,
-        scale, use_qk_l2norm_in_kernel, null_block_id,
-        modes[launch_mode], dot_precision == "tf32",
-        None, True, 1, 1e-6, False, True,
-    )
+    with _verify_range(
+        q, checkpoint_state, query_start_loc, max_spec_len, max_cache_len, launch_mode
+    ):
+        _verify(
+            q, k, v, a, b, A_log, dt_bias, checkpoint_state,
+            d_cache, k_cache, g_cache, rawv_cache, rawk_cache, beta_cache, out,
+            query_start_loc, ssm_state_indices, replay_indices,
+            write_pos, cache_base, is_flush, max_cache_len, max_spec_len,
+            scale, use_qk_l2norm_in_kernel, null_block_id,
+            modes[launch_mode], dot_precision == "tf32",
+            None, True, 1, 1e-6, False, True,
+        )
     return out
 
 
@@ -130,12 +167,13 @@ def commit_gdn_replayssm_circular(
     null_block_id: int = -1,
 ) -> None:
     """Fold all layers and optional snapshots, then finish SGLang metadata."""
-    _commit(
-        checkpoint_state, d_cache, k_cache, g_cache,
-        d_residual_cache, k_residual_cache, state_batch_indices, replay_indices,
-        write_pos, cache_base, is_flush, accept_lens,
-        mamba_track_indices, mamba_steps_to_track, null_block_id,
-    )
+    with _commit_range(checkpoint_state, d_cache, state_batch_indices):
+        _commit(
+            checkpoint_state, d_cache, k_cache, g_cache,
+            d_residual_cache, k_residual_cache, state_batch_indices, replay_indices,
+            write_pos, cache_base, is_flush, accept_lens,
+            mamba_track_indices, mamba_steps_to_track, null_block_id,
+        )
 
 
 @lru_cache(maxsize=None)
@@ -239,12 +277,13 @@ def commit_gdn_replayssm_after_verify(
                    if src_indices_raw is None else src_indices_raw.to(torch.int32).contiguous())
             scatter_src = (src,)
 
-    _commit_after_verify(
-        spec_state.temporal, spec_state.replayssm_d, spec_state.replayssm_k, spec_state.replayssm_g,
-        spec_state.replayssm_rawv, spec_state.replayssm_rawk, state_batch_indices, replay_indices,
-        write_pos, cache_base, is_flush, accept_lens, mamba_track_indices, mamba_steps_to_track,
-        null_block_id, max_spec_len, fold_every_commit,
-    )
+    with _commit_range(spec_state.temporal, spec_state.replayssm_d, state_batch_indices):
+        _commit_after_verify(
+            spec_state.temporal, spec_state.replayssm_d, spec_state.replayssm_k, spec_state.replayssm_g,
+            spec_state.replayssm_rawv, spec_state.replayssm_rawk, state_batch_indices, replay_indices,
+            write_pos, cache_base, is_flush, accept_lens, mamba_track_indices, mamba_steps_to_track,
+            null_block_id, max_spec_len, fold_every_commit,
+        )
     for pool, window in conv_windows:
         for slots, steps in scatter_rows:
             fused_conv_window_scatter_with_mask(pool, window, slots, steps, *scatter_src)

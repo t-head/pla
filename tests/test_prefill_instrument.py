@@ -62,6 +62,7 @@ struct Tensor {
     std::vector<int64_t> values;
     ScalarType type = ScalarType::Int;
     bool gpu = true;
+    bool is_cuda() const { return gpu; }
     bool defined() const { return true; }
     int dim() const { return 1; }
     ScalarType scalar_type() const { return type; }
@@ -103,6 +104,9 @@ private:
 '''
 
 MAIN = r'''
+int g_ppu_lib_perf_instrument = 0;
+int g_ppu_lib_show_params = 0;
+
 int main(int argc, char** argv) {
     assert(argc == 5);
     capture_mode = std::atoi(argv[1]);
@@ -112,7 +116,17 @@ int main(int argc, char** argv) {
     // Match the import-time snapshot in each extension binding.
     const bool perf = pla::instrument::perf_instrument();
     const bool show = pla::instrument::show_params();
-    const bool enabled = perf || show;
+    g_ppu_lib_perf_instrument = perf;
+    try {
+        DecodeRange range;
+        if (perf) range.start(std::string(128, 'D'));
+        assert(depth == int(perf));
+        if (unwind) throw 1;
+    } catch (int) {
+        assert(unwind);
+    }
+    assert(depth == 0 && pushes == int(perf) && pops == int(perf));
+    pushes = pops = 0;
     setenv("PPU_LIB_PERF_INSTRUMENT", perf ? "0" : "1", 1);
     setenv("PPU_LIB_SHOW_PARAMS", show ? "0" : "1", 1);
     at::Tensor cu{{0, 17, 17, 49}};
@@ -132,7 +146,7 @@ int main(int argc, char** argv) {
             assert(last_tag.find("dtype:bf16") != std::string::npos);
             assert((last_tag.find("gate_lower_bound:-3.0") != std::string::npos) == is_kda);
             if (fixed) assert(last_tag.find("cu_seqlens_q:[0,64]") != std::string::npos);
-            else if (capture_mode == 0)
+            else if (show && capture_mode == 0)
                 assert(last_tag.find("cu_seqlens_q:[0,17,17,49]") != std::string::npos);
             else assert(last_tag.find("cu_seqlens_q:") == std::string::npos);
         }
@@ -143,8 +157,8 @@ int main(int argc, char** argv) {
     }
     std::cout.rdbuf(saved);
     assert(depth == 0 && pushes == int(perf) && pops == int(perf));
-    assert(copies == int(enabled && !fixed && capture_mode == 0));
-    assert(queries == int(enabled && !fixed));
+    assert(copies == int(show && !fixed && capture_mode == 0));
+    assert(queries == int(show && !fixed));
     assert(sink.str().empty() == !show);
     if (show) {
         assert(sink.str().find(is_kda ? "[KDA]:[P][" : "[GDN]:[P][") == 0);
@@ -168,14 +182,15 @@ class PrefillInstrumentTests(unittest.TestCase):
         # Compile the real serializer and show-params snapshot without the
         # unrelated bypass Tensor helpers that need the full ATen runtime.
         serializer = case_source.split("static inline std::string get_dtype_string", 1)[1]
-        serializer = "static inline std::string get_dtype_string" + serializer.split("namespace pla {", 1)[0]
-        show = case_source.split('inline __attribute__((visibility("hidden"))) int show_params()', 1)[1]
-        show = 'inline __attribute__((visibility("hidden"))) int show_params()' + show.split("inline void check_cuda", 1)[0]
+        serializer = "static inline std::string get_dtype_string" + serializer.split("inline void check_cuda", 1)[0]
         range_source = (ROOT / "src/prefill/instrument.h").read_text()
         range_source = "\n".join(line for line in range_source.splitlines()
                                  if not line.startswith(("#include", "#pragma")))
-        source = PREAMBLE + serializer + "namespace pla { namespace instrument {\n" + show + "}}\n"
-        source += range_source + MAIN
+        source = PREAMBLE + serializer + "}}\n"
+        common = (ROOT / "src/common.cuh").read_text()
+        decode = common[common.index("class DecodeRange"):common.index("#define DISPATCH_TYPES")]
+        source += range_source + "\nextern int g_ppu_lib_perf_instrument, g_ppu_lib_show_params;\n"
+        source += decode + MAIN
         (root / "contract.cc").write_text(source)
         cls.binary = root / "contract"
         result = subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra",
