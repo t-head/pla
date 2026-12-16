@@ -41,6 +41,7 @@
 #include <iostream>
 #include <utility>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <iomanip>
@@ -136,6 +137,22 @@ static inline std::string op_forge_offsets_string(
 
 namespace pla {
 namespace instrument {
+// One per host thread and extension. Keep the caller's parameters scoped
+// across both the Python binding and the native launch translation unit.
+using GdnMetadata = std::pair<std::string, std::vector<int64_t>>;
+inline __attribute__((visibility("hidden"))) GdnMetadata& gdn_metadata() {
+    static thread_local GdnMetadata metadata;
+    return metadata;
+}
+
+inline __attribute__((visibility("hidden"))) GdnMetadata exchange_gdn_metadata(
+    std::string conv, std::vector<int64_t> offsets
+) {
+    GdnMetadata previous{std::move(conv), std::move(offsets)};
+    previous.swap(gdn_metadata());
+    return previous;
+}
+
 // Translation units of one extension share the snapshot; symbols are not merged with other independent extensions.
 inline __attribute__((visibility("hidden"))) int show_params() {
     static const int value = [] {
@@ -166,14 +183,20 @@ static inline std::string generate_ut_tag(
     bool is_kda = false,
     const at::Tensor* cu_seqlens = nullptr,
     float gate_lower_bound = -5.0f,
-    bool force_prefill = false
+    bool force_prefill = false,
+    const std::string& ssm_dtype = ""
 ) {
+    const auto& metadata = pla::instrument::gdn_metadata();
     std::vector<int64_t> offsets;
     const bool have_cu_seqlens = cu_seqlens != nullptr && cu_seqlens->defined();
     // Only explicit parameter dumps may copy device offsets to the host.
     const bool read_offsets = have_cu_seqlens &&
         (!cu_seqlens->is_cuda() || pla::instrument::show_params());
-    if (read_offsets && op_forge_stream_is_capturing()) {
+    if (!is_kda && force_prefill && metadata.second.size() == static_cast<size_t>(B + 1)
+            && metadata.second.front() == 0 && metadata.second.back() <= T
+            && std::is_sorted(metadata.second.begin(), metadata.second.end())) {
+        offsets = metadata.second;
+    } else if (read_offsets && op_forge_stream_is_capturing()) {
         TORCH_WARN_ONCE(
             "PLA instrumentation: CUDA graph capture is active or its status "
             "cannot be determined, so case records "
@@ -199,6 +222,14 @@ static inline std::string generate_ut_tag(
         offsets = {0, T};
     }
 
+    // A native post-convolution call alone cannot describe an end-to-end
+    // Forge case. Keep the legacy standalone parameter dump contract.
+    if (!is_kda && !ssm_dtype.empty() && !pla::instrument::show_params() &&
+            (metadata.first.empty() || (force_prefill && offsets.empty()))) {
+        return std::string("[GDN_PARTIAL] op:") + (force_prefill ? "prefill" : "decode") +
+               ",batch_size:" + std::to_string(B) + ",dtype:" + dtype_str +
+               ",ssm_dtype:" + ssm_dtype;
+    }
     const std::string tag = is_kda ? "KDA" : "GDN";
     const std::string op = is_kda ? "kda_attn" : "gdn_attn";
 
@@ -216,11 +247,13 @@ static inline std::string generate_ut_tag(
               ",head_dim_v:" + std::to_string(V) +
               ",num_heads_qk:" + std::to_string(H) +
               ",num_heads_v:" + std::to_string(HV) +
-              ",hidden_act:silu,conv_kdim:4,";
+              "," + (is_kda || metadata.first.empty() ? "hidden_act:silu,conv_kdim:4"
+                                                      : metadata.first) + ",";
     if (is_kda) {
         result += "gate_lower_bound:" + op_forge_float_string(gate_lower_bound) + ",";
     }
     result += "batch_size:" + std::to_string(B) + ",dtype:" + dtype_str;
+    if (!is_kda && !ssm_dtype.empty()) result += ",ssm_dtype:" + ssm_dtype;
     if (force_prefill && !offsets.empty()) {
         result += ",cu_seqlens_q:" + op_forge_offsets_string(offsets);
     }

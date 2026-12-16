@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # Only device/runtime dependencies are doubled; serialization and RAII are real.
 PREAMBLE = r'''
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -116,6 +117,27 @@ int main(int argc, char** argv) {
     // Match the import-time snapshot in each extension binding.
     const bool perf = pla::instrument::perf_instrument();
     const bool show = pla::instrument::show_params();
+    // Shared golden cases with the SGLang Triton formatter. Use a non-default
+    // convolution width, BF16 inputs and both checkpoint types.
+    const auto previous = pla::instrument::exchange_gdn_metadata(
+        "hidden_act:silu,conv_kdim:3", {0, 3, 8});
+    at::Tensor device_offsets{{0, 3, 8}};
+    const auto prefill = generate_ut_tag(2, 8, 64, 32, 2, 4, "bf16", false,
+                                         &device_offsets, -5.0f, true, "fp32");
+    assert(prefill == "[GDN]:[P][2,200]gdn_attn:head_dim_qk:64,head_dim_v:32,"
+                      "num_heads_qk:2,num_heads_v:4,hidden_act:silu,conv_kdim:3,"
+                      "batch_size:2,dtype:bf16,ssm_dtype:fp32,cu_seqlens_q:[0,3,8].");
+    const auto decode = generate_ut_tag(2, 1, 64, 32, 2, 4, "bf16", false,
+                                        nullptr, -5.0f, false, "bf16");
+    assert(decode == "[GDN]:[D][2]gdn_attn:seqlen_q:1,head_dim_qk:64,head_dim_v:32,"
+                     "num_heads_qk:2,num_heads_v:4,hidden_act:silu,conv_kdim:3,"
+                     "batch_size:2,dtype:bf16,ssm_dtype:bf16.");
+    pla::instrument::exchange_gdn_metadata(previous.first, previous.second);
+    assert(copies == 0 && queries == 0);
+    if (!show) {
+        assert(generate_ut_tag(2, 1, 64, 32, 2, 4, "bf16", false, nullptr,
+                               -5.0f, false, "bf16").find("[GDN_PARTIAL]") == 0);
+    }
     g_ppu_lib_perf_instrument = perf;
     try {
         DecodeRange range;

@@ -20,17 +20,25 @@ def load_wrapper():
         "pla.decode.gdn_replayssm_sglang", path
     )
     module = importlib.util.module_from_spec(spec)
+    metadata_spec = importlib.util.spec_from_file_location(
+        "pla.gdn_nvtx", path.parents[2] / "gdn_nvtx.py"
+    )
+    metadata = importlib.util.module_from_spec(metadata_spec)
+    metadata_spec.loader.exec_module(metadata)
     with (
-        patch.dict(sys.modules, {"pla.decode.gdn_replayssm._C": Mock()}),
+        patch.dict(
+            sys.modules,
+            {"pla.decode.gdn_replayssm._C": Mock(), "pla.gdn_nvtx": metadata},
+        ),
         patch("torch.cuda.is_available", return_value=False),
     ):
         spec.loader.exec_module(module)
-    return module
+    return module, metadata
 
 
 class TestReplayRanges(unittest.TestCase):
     def setUp(self):
-        self.api = load_wrapper()
+        self.api, self.metadata = load_wrapper()
         self.api._INSTRUMENT = True
         self.events = []
 
@@ -72,8 +80,26 @@ class TestReplayRanges(unittest.TestCase):
             launch_mode=mode,
         )
 
-    def test_verify(self):
+    def test_missing_context(self):
         self.verify()
+        self.assertTrue(self.events[0].startswith("[GDN_PARTIAL]"))
+
+    def test_native_context_restored(self):
+        native = Mock()
+        native._exchange_gdn_metadata.return_value = ("outer", [0, 1])
+        with patch.dict(sys.modules, {"pla.prefill.flashqla._C": native}):
+            with self.assertRaisesRegex(RuntimeError, "launch"):
+                with self.metadata.gdn_metadata("flashqla", "silu", 3, [0, 3, 8]):
+                    native._exchange_gdn_metadata.assert_called_once_with(
+                        "hidden_act:silu,conv_kdim:3", [0, 3, 8]
+                    )
+                    raise RuntimeError("launch")
+            native._exchange_gdn_metadata.assert_called_with("outer", [0, 1])
+
+    def test_verify(self):
+        with self.metadata.gdn_metadata("replayssm", "silu", 4):
+            self.verify()
+        self.assertIsNone(self.metadata._replay_conv.get())
         self.assertEqual(
             self.events,
             [

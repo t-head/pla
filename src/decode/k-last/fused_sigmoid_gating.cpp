@@ -158,6 +158,7 @@ std::tuple<torch::Tensor, torch::Tensor> fused_recurrent_kda(
 
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("_exchange_gdn_metadata", &pla::instrument::exchange_gdn_metadata);
     (void)pla::bypass::enabled();
     (void)pla::instrument::show_params();
     init_env_variables();

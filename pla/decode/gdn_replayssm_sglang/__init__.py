@@ -10,6 +10,7 @@ from inspect import signature
 
 import torch
 
+from ...gdn_nvtx import _replay_conv
 from ..gdn_replayssm._C import commit as _commit
 from ..gdn_replayssm._C import commit_after_verify as _commit_after_verify
 from ..gdn_replayssm._C import cursors as _cursors
@@ -41,11 +42,16 @@ def _verify_range(q, state, starts, window, capacity, mode):
     if mode == "flush":
         return torch.cuda.nvtx.range(f"[GDN_FLUSH] batch_size:{batch}")
     hv, v, k = state.shape[-3:]
-    # The post-convolution API uses the same Forge defaults as op_forge_case.h.
+    conv = _replay_conv.get()
+    if conv is None:
+        return torch.cuda.nvtx.range(
+            f"[GDN_PARTIAL] op:verify,batch_size:{batch},seqlen_q:{window},"
+            f"dtype:{_DTYPES[q.dtype]},ssm_dtype:{_DTYPES[state.dtype]}"
+        )
     return torch.cuda.nvtx.range(
         f"[GDN]:[D][{batch}]gdn_attn:seqlen_q:{window},head_dim_qk:{k},"
         f"head_dim_v:{v},num_heads_qk:{q.shape[-2]},num_heads_v:{hv},"
-        f"hidden_act:silu,conv_kdim:4,batch_size:{batch},dtype:{_DTYPES[q.dtype]},"
+        f"{conv},batch_size:{batch},dtype:{_DTYPES[q.dtype]},"
         f"ssm_dtype:{_DTYPES[state.dtype]},replayssm_mode:verify_commit,"
         f"replayssm_cache_len:{capacity}."
     )
