@@ -82,7 +82,7 @@ class TestReplayRanges(unittest.TestCase):
 
     def test_missing_context(self):
         self.verify()
-        self.assertTrue(self.events[0].startswith("[GDN_PARTIAL]"))
+        self.assertEqual(self.events, ["launch"])
 
     def test_native_context_restored(self):
         native = Mock()
@@ -118,10 +118,11 @@ class TestReplayRanges(unittest.TestCase):
         self.assertEqual(self.events, ["launch"])
 
     def test_flush_is_not_a_verify_case(self):
-        self.verify("flush")
-        self.assertEqual(self.events, ["[GDN_FLUSH] batch_size:2", "launch", "pop"])
+        with self.metadata.gdn_metadata("replayssm", "silu", 4):
+            self.verify("flush")
+        self.assertEqual(self.events, ["launch"])
 
-    def test_commit_closes_on_error(self):
+    def test_commit_has_no_standalone_case(self):
         self.api._commit.side_effect = RuntimeError("launch failed")
         rows = torch.arange(2)
         with self.assertRaisesRegex(RuntimeError, "launch failed"):
@@ -139,14 +140,7 @@ class TestReplayRanges(unittest.TestCase):
                 is_flush=rows,
                 accept_lens=rows,
             )
-        self.assertEqual(
-            self.events,
-            [
-                "[GDN_COMMIT] batch_size:2,num_layers:3,dtype:bf16,ssm_dtype:fp32,"
-                "replayssm_cache_len:16",
-                "pop",
-            ],
-        )
+        self.assertEqual(self.events, [])
 
 
 if __name__ == "__main__":

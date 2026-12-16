@@ -226,9 +226,7 @@ static inline std::string generate_ut_tag(
     // Forge case. Keep the legacy standalone parameter dump contract.
     if (!is_kda && !ssm_dtype.empty() && !pla::instrument::show_params() &&
             (metadata.first.empty() || (force_prefill && offsets.empty()))) {
-        return std::string("[GDN_PARTIAL] op:") + (force_prefill ? "prefill" : "decode") +
-               ",batch_size:" + std::to_string(B) + ",dtype:" + dtype_str +
-               ",ssm_dtype:" + ssm_dtype;
+        return {};
     }
     const std::string tag = is_kda ? "KDA" : "GDN";
     const std::string op = is_kda ? "kda_attn" : "gdn_attn";

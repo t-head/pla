@@ -31,6 +31,7 @@ public:
         if (!perf_instrument() && !show_params()) return;
         tag_ = generate_ut_tag(B, T, K, V, H, HV, dtype, is_kda,
                                cu, lower_bound, true, ssm_dtype);
+        if (tag_.empty()) return;
         if (show_params()) std::cout << tag_ << std::endl;
         if (perf_instrument()) range_.emplace(tag_.c_str());
     }

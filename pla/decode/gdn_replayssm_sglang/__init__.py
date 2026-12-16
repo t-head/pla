@@ -39,31 +39,16 @@ def _verify_range(q, state, starts, window, capacity, mode):
     if not _INSTRUMENT:
         return _NO_RANGE
     batch = starts.shape[0] - 1
-    if mode == "flush":
-        return torch.cuda.nvtx.range(f"[GDN_FLUSH] batch_size:{batch}")
-    hv, v, k = state.shape[-3:]
     conv = _replay_conv.get()
-    if conv is None:
-        return torch.cuda.nvtx.range(
-            f"[GDN_PARTIAL] op:verify,batch_size:{batch},seqlen_q:{window},"
-            f"dtype:{_DTYPES[q.dtype]},ssm_dtype:{_DTYPES[state.dtype]}"
-        )
+    if mode == "flush" or conv is None:
+        return _NO_RANGE
+    hv, v, k = state.shape[-3:]
     return torch.cuda.nvtx.range(
         f"[GDN]:[D][{batch}]gdn_attn:seqlen_q:{window},head_dim_qk:{k},"
         f"head_dim_v:{v},num_heads_qk:{q.shape[-2]},num_heads_v:{hv},"
         f"{conv},batch_size:{batch},dtype:{_DTYPES[q.dtype]},"
         f"ssm_dtype:{_DTYPES[state.dtype]},replayssm_mode:verify_commit,"
         f"replayssm_cache_len:{capacity}."
-    )
-
-
-def _commit_range(state, ring, rows):
-    if not _INSTRUMENT:
-        return _NO_RANGE
-    return torch.cuda.nvtx.range(
-        f"[GDN_COMMIT] batch_size:{rows.shape[0]},num_layers:{state.shape[0]},"
-        f"dtype:{_DTYPES[ring.dtype]},ssm_dtype:{_DTYPES[state.dtype]},"
-        f"replayssm_cache_len:{ring.shape[-2]}"
     )
 
 
@@ -173,13 +158,12 @@ def commit_gdn_replayssm_circular(
     null_block_id: int = -1,
 ) -> None:
     """Fold all layers and optional snapshots, then finish SGLang metadata."""
-    with _commit_range(checkpoint_state, d_cache, state_batch_indices):
-        _commit(
-            checkpoint_state, d_cache, k_cache, g_cache,
-            d_residual_cache, k_residual_cache, state_batch_indices, replay_indices,
-            write_pos, cache_base, is_flush, accept_lens,
-            mamba_track_indices, mamba_steps_to_track, null_block_id,
-        )
+    _commit(
+        checkpoint_state, d_cache, k_cache, g_cache,
+        d_residual_cache, k_residual_cache, state_batch_indices, replay_indices,
+        write_pos, cache_base, is_flush, accept_lens,
+        mamba_track_indices, mamba_steps_to_track, null_block_id,
+    )
 
 
 @lru_cache(maxsize=None)
@@ -283,13 +267,12 @@ def commit_gdn_replayssm_after_verify(
                    if src_indices_raw is None else src_indices_raw.to(torch.int32).contiguous())
             scatter_src = (src,)
 
-    with _commit_range(spec_state.temporal, spec_state.replayssm_d, state_batch_indices):
-        _commit_after_verify(
-            spec_state.temporal, spec_state.replayssm_d, spec_state.replayssm_k, spec_state.replayssm_g,
-            spec_state.replayssm_rawv, spec_state.replayssm_rawk, state_batch_indices, replay_indices,
-            write_pos, cache_base, is_flush, accept_lens, mamba_track_indices, mamba_steps_to_track,
-            null_block_id, max_spec_len, fold_every_commit,
-        )
+    _commit_after_verify(
+        spec_state.temporal, spec_state.replayssm_d, spec_state.replayssm_k, spec_state.replayssm_g,
+        spec_state.replayssm_rawv, spec_state.replayssm_rawk, state_batch_indices, replay_indices,
+        write_pos, cache_base, is_flush, accept_lens, mamba_track_indices, mamba_steps_to_track,
+        null_block_id, max_spec_len, fold_every_commit,
+    )
     for pool, window in conv_windows:
         for slots, steps in scatter_rows:
             fused_conv_window_scatter_with_mask(pool, window, slots, steps, *scatter_src)

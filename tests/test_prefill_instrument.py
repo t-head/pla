@@ -136,7 +136,7 @@ int main(int argc, char** argv) {
     assert(copies == 0 && queries == 0);
     if (!show) {
         assert(generate_ut_tag(2, 1, 64, 32, 2, 4, "bf16", false, nullptr,
-                               -5.0f, false, "bf16").find("[GDN_PARTIAL]") == 0);
+                               -5.0f, false, "bf16").empty());
     }
     g_ppu_lib_perf_instrument = perf;
     try {
