@@ -36,7 +36,7 @@ Requires a built pla.decode; skipped without a device, and no other PLA kernel i
 
 import pytest
 
-from test_sanity_check import inputs, launch, native
+from test_sanity_check import indices, inputs, launch, mega_case, native, zeros
 import torch
 import torch.nn.functional as F
 
@@ -380,6 +380,90 @@ def packed_args(args):
         use_qk_l2norm_in_kernel=args["use_qk_l2norm_in_kernel"], cu_seqlens=args["cu_seqlens"],
         is_kda=args["is_kda"], is_sglang=args.get("is_sglang", True),
     )
+
+
+@pytest.mark.parametrize("is_kda,packed,B,H,HV,state_dtype", [
+    (True, False, 48, 16, 16, torch.float32), (True, True, 48, 16, 16, torch.float32),  # decode_rows
+    (True, False, 16, 8, 32, torch.float32),  # generic split KDA
+    (False, False, 24, 8, 32, torch.float32),
+    (False, True, 24, 8, 32, torch.float32), (True, True, 24, 8, 32, torch.float32),
+    (False, True, 24, 8, 32, torch.bfloat16), (True, True, 24, 8, 32, torch.bfloat16),
+])
+@pytest.mark.parametrize("offset_bytes", [0, 16])
+def test_k_last_decode_preserves_rows_on_refill(is_kda, packed, B, H, HV, state_dtype, offset_bytes):
+    """A refill must not replace the current row with a later one."""
+    args, *_ = make_case(state_dtype, torch.bfloat16, is_kda, "decode", B=B, H=H, HV=HV)
+    # Unit decay and a zero key leave every numbered row unchanged.
+    args["A_log"].fill_(-100.0)
+    args["k"].zero_()
+    src = args["initial_state_source"][:B]
+    offset = offset_bytes // src.element_size()
+    state = src.new_empty(src.numel() + offset)[offset:].view_as(src)
+    state.copy_(torch.arange(128, device=state.device).view(128, 1))
+    args["initial_state_source"] = state
+    expected = state.clone()
+    call, kwargs = (packed_forward, packed_args(args)) if packed else (forward, args)
+    # The race is intermittent. Reuse the same state across calls.
+    for _ in range(32):
+        call(**kwargs)
+    torch.testing.assert_close(state, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("B", [4, 12, 24])  # BV 32, 64 and 128 on 810E
+@pytest.mark.parametrize("projected", [False, True])
+def test_gdn_mega_preserves_rows_on_refill(B, projected):
+    from pla.decode import gdn
+
+    H, HV = 8, 32
+    channels = (2 * H + HV) * 128
+    layout = gdn.GdnMegaFusionProjectionLayout
+    state = zeros(B * HV * 128 * 128 + 4, dtype=torch.float32)[4:].view(B, HV, 128, 128)
+    expected = torch.arange(128, device="cuda", dtype=torch.float32).view(128, 1).expand_as(state)
+    args = dict(
+        mode=gdn.GdnMegaFusionMode.Decode, steps=1,
+        projection_layout=layout.ProjectedQkvzBa if projected else layout.PackedQkv,
+        token_layout=gdn.GdnMegaFusionTokenLayout.FixedPhysicalRows,
+        qkv=None if projected else zeros(B, channels),
+        a=None if projected else zeros(B, HV), b=None if projected else zeros(B, HV),
+        projected_qkvz=zeros(B, channels + HV * 128) if projected else None,
+        projected_ba=zeros(B, 2 * HV) if projected else None,
+        A_log=zeros(HV, dtype=torch.float32).fill_(-100), dt_bias=zeros(HV),
+        conv_weight=zeros(channels, 4), conv_state=zeros(B, channels, 3), ssm_state=state,
+        cu_seqlens=indices(range(B + 1), torch.int32), slots=indices(range(B), torch.int32),
+        out=zeros(B, HV, 128), conv_readers=zeros(B * H * 64, dtype=torch.int32),
+    )
+    for _ in range(32):
+        state.copy_(expected)
+        assert gdn.gdn_mega_fusion_forward_out(**args) == gdn.GdnMegaFusionLaunchResult.Launched
+        assert torch.equal(state, expected)
+
+
+@pytest.mark.parametrize("B,H,output_norm", [
+    (64, 24, True), (48, 16, True),  # two rows per iteration, 3 or 4 stages
+    (256, 24, False),  # B * H >= 6144 selects four rows per iteration
+])
+def test_mega_preserves_rows_on_refill(monkeypatch, B, H, output_norm):
+    monkeypatch.setenv("KDA_DECODE_IMPL", "ppu")
+    for name in ("KDA_WN", "KDA_SN", "KDA_CR", "KDA_PE"):
+        monkeypatch.delenv(name, raising=False)
+    call, args = mega_case(heads=H, batch=B)
+    # Zero convolution weights and unit decay leave the state unchanged.
+    args["raw_g"].fill_(-100)
+    expected = args["state"]
+    if output_norm:
+        args["output_gate"] = torch.zeros_like(args["raw_g"])
+        args["norm_weight"] = expected.new_ones(128)
+    expected.copy_(torch.arange(128, device=expected.device).view(128, 1))
+    # Keep a paged stride and shift the state base by 16 bytes.
+    conv = args["conv_state"]
+    pitch = expected.stride(0) + conv.stride(0) * conv.element_size() // expected.element_size()
+    storage = expected.new_empty(expected.size(0) * pitch)
+    state = storage.as_strided(expected.shape, (pitch, *expected.stride()[1:]), storage_offset=4)
+    args["state"] = state
+    for _ in range(32):
+        state.copy_(expected)
+        call(**args)
+        assert torch.equal(state, expected)
 
 
 @pytest.mark.parametrize("sanity_value", [None, "0"], ids=["unset", "zero"])
