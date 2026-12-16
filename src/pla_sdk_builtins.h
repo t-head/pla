@@ -35,3 +35,7 @@
 #define PLA_PIPE_WAIT_PRIOR(n)     __pipeline_wait_prior(n)
 #define PLA_PIPE_MEMCPY_ASYNC(...) __pipeline_memcpy_async(__VA_ARGS__)
 #endif
+
+// BF16 multiplication has the same SDK spelling on both releases.
+#define PLA_BF16_MUL(...)  __hmul(__VA_ARGS__)
+#define PLA_BF162_MUL(...) __hmul2(__VA_ARGS__)

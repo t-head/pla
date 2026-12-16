@@ -168,6 +168,9 @@ if "pla.decode" in NAMESPACES:
 
     decode_sources = [
         'src/decode/k-last/fused_sigmoid_gating.cpp',
+        'src/decode/gdn_mega_fusion/gdn_mega_fusion_host.cpp',
+        'src/decode/gdn_mega_fusion/gdn_mega_decode.cu',
+        'src/decode/gdn_mega_fusion/gdn_mega_verify.cu',
         'src/decode/k-last/fused_recurrent_kda.cpp',
         # host-only: no device code, so g++ compiles it and it may keep using torch
         'src/decode/k-last/fused_sigmoid_gating_cuda_k_last.cpp',
@@ -184,7 +187,11 @@ if "pla.decode" in NAMESPACES:
         Extension(
             name='pla.decode._C',
             sources=decode_sources,
-            depends=[os.path.join(here, "src", "pla_sdk_builtins.h")] + [
+            depends=[
+                os.path.join(here, "src", "pla_sdk_builtins.h"),
+                os.path.join(here, "src", "decode", "gdn_mega_fusion", "gdn_mega_fusion.h"),
+                os.path.join(here, "src", "decode", "gdn_mega_fusion", "gdn_mega_common.cuh"),
+            ] + [
                 os.path.join(here, 'src', 'decode', 'k-last', name)
                 for name in ('generated/tuned_dispatch.h',
                              'fused_sigmoid_gating_k_last_kernel.cuh',

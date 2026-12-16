@@ -157,8 +157,11 @@ std::tuple<torch::Tensor, torch::Tensor> fused_recurrent_kda(
     std::optional<bool> fuse_gate, bool is_sglang);
 
 
+void bind_gdn_mega_fusion(pybind11::module_ &module);
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("_exchange_gdn_metadata", &pla::instrument::exchange_gdn_metadata);
+    bind_gdn_mega_fusion(m);
     (void)pla::bypass::enabled();
     (void)pla::instrument::show_params();
     init_env_variables();
