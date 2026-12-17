@@ -778,7 +778,8 @@ std::vector<torch::Tensor> packed_coefficients_tc01(
     TORCH_CHECK(T > 0 && std::isfinite(scale) &&
                 std::isfinite(static_cast<float>(scale)), "invalid packed GDN extent/scale");
     TORCH_CHECK((fused && H == 8 && (Hg == 2 || Hg == 4) && T <= 512) ||
-                (!fused && H == 16 && Hg == 2), "unsupported packed GDN region");
+                (!fused && is_supported_head_config(H, Hg)),
+                "unsupported packed GDN region");
     for (const auto& value : {k, beta, g, cu, chunks})
         check_same_cuda_device(q, value, "packed coefficient input");
     TORCH_CHECK(k.sizes() == q.sizes() && k.scalar_type() == q.scalar_type() &&
@@ -819,7 +820,8 @@ std::vector<torch::Tensor> packed_coefficients_tc01(
     }
     const auto device = logical_device_info(q);
     TORCH_CHECK(device.compute_capability == 80, "packed coefficients require tc01");
-    const int heads_per_group = T <= 512 ? 1 : 2;
+    // A pair must not straddle QK heads when each serves three V heads.
+    const int heads_per_group = (fused || (H / Hg) % 2 != 0) ? 1 : 2;
     launch_gdn_packed_coefficients_tc01(a.data_ptr(),pg.data_ptr(),ag.data_ptr(),
         ex.data_ptr<float>(),rev.data_ptr<float>(),q.data_ptr(),k.data_ptr(),
         beta.data_ptr<float>(),g.data_ptr<float>(),cu.data_ptr<int>(),chunks.data_ptr<int>(),
@@ -1351,7 +1353,7 @@ std::vector<torch::Tensor> fused_fwd(
     c10::optional<torch::Tensor> packed_pg_opt,
     c10::optional<torch::Tensor> precision_flags_opt,
     c10::optional<torch::Tensor> coefficients_opt,
-    bool skip_folded_repair_heads
+    bool skip_folded_repair_heads, c10::optional<torch::Tensor> split_chunks_opt
 ) {
     if (pla::bypass::enabled()) {
         const c10::cuda::OptionalCUDAGuard guard(q.is_cuda()
@@ -1674,23 +1676,45 @@ std::vector<torch::Tensor> fused_fwd(
     }
     TORCH_CHECK(!skip_folded_repair_heads || (coefficients_opt && precision_flags_ptr),
                 "skipping folded heads requires coefficients and precision flags");
-    if (packed_pg_opt.has_value()) {
+    torch::Tensor output_tiles;
+    if (packed_pg_opt || split_chunks_opt) {
         TORCH_CHECK(gdn_packed_coefficients_tc01_enabled(),
                     "packed GDN requires the register-chain reordered schedule");
-        const auto& pg = packed_pg_opt.value();
-        check_same_cuda_device(q, pg, "packed_pg");
         TORCH_CHECK(device.compute_capability == 80 && raw_state_ptr != nullptr &&
                     cp_seq_map_ptr == nullptr && cp_batch == 1 && raw_batch == 1 &&
                     h0_ptr == nullptr && raw_state_input_ptr == nullptr &&
-                    ((H == 8 && (Hg == 2 || Hg == 4) && T <= 512) ||
-                     (H == 16 && Hg == 2)), "unsupported packed GDN main region");
+                    (split_chunks_opt
+                        ? !packed_pg_opt && !coefficients_opt && device.num_cu == 64 &&
+                          q.scalar_type() == torch::kBFloat16 && !final_state_bf16
+                        : (H == 8 && (Hg == 2 || Hg == 4) && T <= 512) || (H == 16 && Hg == 2)),
+                    "unsupported packed GDN main region");
+    }
+    if (split_chunks_opt) {
+        // Keep the ordinary inputs until all optional storage is ready. Neither
+        // preparation step touches the state pool. Never retry a stateful launch.
+        try {
+            output_tiles = torch::empty({(T + 31) / 32, H, DV, DK + 32}, opt_h);
+            auto packed = packed_coefficients_tc01(
+                q, k, beta, g, cu_seqlens, *split_chunks_opt, H, scale, a);
+            packed_pg_opt = packed[1];
+            a = packed[2];
+            g = packed[3];
+            beta = packed[4];
+        } catch (const c10::OutOfMemoryError&) {
+            output_tiles = torch::Tensor();
+        }
+    }
+    if (packed_pg_opt.has_value()) {
+        const auto& pg = packed_pg_opt.value();
+        check_same_cuda_device(q, pg, "packed_pg");
         TORCH_CHECK(pg.scalar_type() == q.scalar_type() && pg.is_contiguous() &&
                     pg.sizes() == a.sizes(), "packed_pg must match contiguous A");
         launch_gdn_packed_fwd_tc01(data_ptr_b16(o),data_ptr_b16(q),data_ptr_b16(k),
             data_ptr_b16(v),data_ptr_b16(a),beta.data_ptr<float>(),g.data_ptr<float>(),
             pg.data_ptr(),raw_state_ptr,raw_state_indices_ptr,final_state_bf16,
             cu_seqlens.data_ptr<int>(),T,H,Hg,static_cast<float>(scale),dtype_tag(q),
-            v.stride(1),precision_flags_ptr,device.index,stream);
+            v.stride(1),precision_flags_ptr,
+            output_tiles.defined() ? output_tiles.data_ptr() : nullptr,device.index,stream);
     } else if (coefficients_opt.has_value()) {
         auto coefficients = coefficients_opt.value();
         check_folded_coefficients(q, coefficients, H);
@@ -2197,5 +2221,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("packed_pg") = c10::optional<torch::Tensor>(),
           py::arg("precision_flags") = c10::optional<torch::Tensor>(),
           py::arg("coefficients") = c10::optional<torch::Tensor>(),
-          py::arg("skip_folded_repair_heads") = false);
+          py::arg("skip_folded_repair_heads") = false,
+          py::arg("split_chunks") = c10::optional<torch::Tensor>());
 }
