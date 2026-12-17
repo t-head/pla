@@ -4,7 +4,6 @@
 import importlib.util
 import sys
 import unittest
-from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -25,34 +24,29 @@ def load_wrapper():
     )
     metadata = importlib.util.module_from_spec(metadata_spec)
     metadata_spec.loader.exec_module(metadata)
+    native = Mock()
     with (
         patch.dict(
             sys.modules,
-            {"pla.decode.gdn_replayssm._C": Mock(), "pla.gdn_nvtx": metadata},
+            {"pla.decode.gdn_replayssm._C": native, "pla.gdn_nvtx": metadata},
         ),
         patch("torch.cuda.is_available", return_value=False),
     ):
         spec.loader.exec_module(module)
-    return module, metadata
+    return module, metadata, native
 
 
 class TestReplayRanges(unittest.TestCase):
     def setUp(self):
-        self.api, self.metadata = load_wrapper()
+        self.api, self.metadata, native = load_wrapper()
         self.api._INSTRUMENT = True
         self.events = []
 
-        @contextmanager
-        def record(label):
-            self.events.append(label)
-            try:
-                yield
-            finally:
-                self.events.append("pop")
-
-        marker = patch("torch.cuda.nvtx.range", record)
-        marker.start()
-        self.addCleanup(marker.stop)
+        native._profile_push.side_effect = self.events.append
+        native._profile_pop.side_effect = lambda: self.events.append("pop")
+        modules = patch.dict(sys.modules, {"pla.decode.gdn_replayssm._C": native})
+        modules.start()
+        self.addCleanup(modules.stop)
         self.state = torch.empty(3, 7, 4, 32, 64)
         self.ring = torch.empty(3, 7, 4, 16, 32, dtype=torch.bfloat16)
         self.api._verify.side_effect = lambda *_: self.events.append("launch")
@@ -135,6 +129,14 @@ class TestReplayRanges(unittest.TestCase):
                 "pop",
             ],
         )
+
+    def test_failed_launch_closes_range(self):
+        self.api._verify.side_effect = RuntimeError("launch failed")
+        with self.metadata.gdn_metadata("replayssm", "silu", 4):
+            with self.assertRaisesRegex(RuntimeError, "launch failed"):
+                self.verify()
+        self.assertEqual(len(self.events), 2)
+        self.assertEqual(self.events[-1], "pop")
 
     def test_disabled(self):
         self.api._INSTRUMENT = False

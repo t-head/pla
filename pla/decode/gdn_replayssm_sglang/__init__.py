@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import os
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 from inspect import signature
 
@@ -35,6 +35,17 @@ _DTYPES = {torch.bfloat16: "bf16", torch.float16: "fp16", torch.float32: "fp32"}
 _NO_RANGE = nullcontext()
 
 
+@contextmanager
+def _profile_range(label):
+    from ..gdn_replayssm._C import _profile_pop, _profile_push
+
+    _profile_push(label)
+    try:
+        yield
+    finally:
+        _profile_pop()
+
+
 def _verify_range(q, state, starts, window, capacity, mode):
     if not _INSTRUMENT:
         return _NO_RANGE
@@ -45,7 +56,7 @@ def _verify_range(q, state, starts, window, capacity, mode):
     if mode != "verify" or conv is None or batch <= 0 or q.shape[0] != batch * window:
         return _NO_RANGE
     hv, v, k = state.shape[-3:]
-    return torch.cuda.nvtx.range(
+    return _profile_range(
         f"[GDN]:[D][{batch}]gdn_attn:seqlen_q:{window},head_dim_qk:{k},"
         f"head_dim_v:{v},num_heads_qk:{q.shape[-2]},num_heads_v:{hv},"
         f"{conv},batch_size:{batch},dtype:{_DTYPES[q.dtype]},"
