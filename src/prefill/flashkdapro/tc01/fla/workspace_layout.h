@@ -106,7 +106,8 @@ struct WorkspaceLayout : Layout {
   Region v_new, history, cp_bias, cp_state_passing, cp_executed, zeros;
   MetadataLayout meta;
   WorkspaceLayout(int64_t t, int64_t h, int64_t n, int64_t chunks,
-                  bool device_metadata, int cp_segments = 0, bool fused_only = false)
+                  bool device_metadata, int cp_segments = 0, bool fused_only = false,
+                  bool packed_tokens = false)
       : meta(n, chunks) {
     dimensions(t, h, n, chunks);
     require(cp_segments >= 0 && cp_segments <= kCpMaxSegments,
@@ -121,7 +122,10 @@ struct WorkspaceLayout : Layout {
       akkd = add(checked_mul(th, 16 * 4));
       inverse = add(checked_mul(th, 64 * 2));
       zeros = {aqk.offset, checked_add(inverse.offset, inverse.bytes) - aqk.offset};
-      w = add(activation); u = add(activation); kg = add(activation);
+      w = add(activation); u = add(activation);
+      // Recompute stages each (chunk, head) K tile before writing Kg.
+      // Only Kg is needed by the subsequent packed recurrence.
+      kg = fused_only && packed_tokens ? kn : add(activation);
       if (cp_segments) {
         const auto state_bytes = checked_mul(
             checked_mul(checked_mul(cp_segments, h), 128 * 128), 4);

@@ -386,7 +386,8 @@ void forward(Arguments a) {
   const auto packed_launch = schedule.packed == PackedPrefill::Bv16 ? table.packed_fused_bv16
       : schedule.packed == PackedPrefill::Bv32 ? table.packed_fused : nullptr;
   const bool packed_fused = packed_launch && !cp.active() && s.chunks > 0;
-  const WorkspaceLayout layout(s.t, s.h, s.n, s.chunks, !a.raw, cp.count, packed_fused);
+  const WorkspaceLayout layout(s.t, s.h, s.n, s.chunks, !a.raw, cp.count,
+                               packed_fused, schedule.packed_tokens);
   // FLA dispatch also keeps the branch's value diagnostics; capture only checks metadata and never reads device values.
   const pla::sanity::Context sanity("flashkda_tc01_fla", a.q);
   if (sanity) {
