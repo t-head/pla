@@ -20,17 +20,36 @@ repair settings preserve the established implementation and its controls.
 
 ## Local repair and verified windows
 
-Enable with `PLA_FLASHKDA_TC02_C16=1` on TC02. The default stays off.
+Leave `PLA_FLASHKDA_TC02_C16` unset for automatic dispatch on eligible
+indexed FP32 pools on 39-CU TC02. Eligibility is checked after layout
+staging. Explicit `1` also admits eligible compact FP32 state pairs.
+Set `0` to restore the previous dispatch. Recapture any existing graphs.
+Explicit scheduling and repair options retain their previous paths.
 The producer marks mandatory repairs in bit 0 of the tile's condition word.
+This includes updates whose weight saturates to one. A weight at or below
+FP32 unit roundoff also triggers repair if every first-row decay factor
+is at most one half. The sigmoid can still return nonzero subnormals in
+that range. A near-zero update alone does not force passive tiles into a
+different recurrence.
 The consumer reconstructs normalized inputs for those tiles and applies
-the recurrence to its live FP32 master. Never read an incomplete transform
-as a valid factor. A single marked tile no longer forces a long, strongly
-decaying request through token-by-token repair for the entire head.
+the recurrence to its live FP32 master, except for the standalone path
+below. Incomplete transforms are never consumed as valid factors.
+
+On multi-request grids with device offsets, more than 39 value-slice
+jobs at two slices per head and sufficient work for the existing two-pass
+MMA policy, the stream also counts mandatory tiles per sequence and head.
+Sparse exceptions retain PLA's standalone FP64 recurrence. Empty requests
+use the same kernel's identity copy. The C16 scan, parallel windows and
+verifier skip exactly those heads, so in-place repair reads original data.
+The additional count tensor holds one int32 per sequence and head.
 
 BF16 projection can lose a small difference between persistent FP32 values.
-Bit 2 marks tiles with a per-channel decay product greater than 0.5, the
-threshold used in the passive-channel check. If any mandatory repair exists
-in the same sequence and head, these tiles also use local repair. The producer
+Bit 2 marks tiles where any prefix retains more than half of the incoming
+state in at least one channel. Gate factors are at most one, so the first
+row gives the largest prefix product. Looking only at the final product
+could allow a later strong gate to erase protection for an earlier query.
+If the same sequence and head has a mandatory repair and remains on the
+C16 path, these tiles also use local repair. The producer
 warp consults the entire head on demand, including tiles in other windows
 and on either side of the current tile. This guard is a numerical heuristic.
 It does not guarantee FP64 equivalence of arbitrary BF16 projections.
@@ -61,8 +80,10 @@ Use one idle device and an environment without competing dispatch overrides.
 
 ```bash
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PLA_FLASHKDA_REF_THREADS=1
-export PLA_FLASHKDA_TC02_C16=1
+unset PLA_FLASHKDA_TC02_C16
 python -m pytest -rs "$ROOT/tests/test_kda_prefill_tc02.py" \
+    "$ROOT/tests/test_c16_carry_edges.py" \
+    "$ROOT/tests/test_c16_sparse_pool.py" \
     "$ROOT/tests/test_kimi_k3_real_gate_prefill.py"
 PLA_FLASHKDA_TC02_INVERSE_REPAIR=1 PLA_FLASHKDA_TC02_PREFIX_REPAIR=1 \
     python -m pytest -rs "$ROOT/tests/test_kda_prefill_tc02.py" \
@@ -83,13 +104,20 @@ The independent FP64 tests include indexed mutable graphs, empty slots, tiny
 requests and a switch between the C16 and prefix-repair paths. The window
 tests change sequence boundaries, pool indices and decay on graph replay.
 The projection tests place the only saturated tile before and after a
-cancelling query, with both split and unsplit inputs. The list sweep
+cancelling query, with both split and unsplit inputs. A graph replay also
+changes the next token's decay and checks that the earlier result stays
+identical while the final state reflects the new gate. The sparse-pool
+test moves the FP64 work between heads and slots on one live graph. It
+compares the repaired slices bit for bit with the previous dispatch,
+including replays with empty or two-token neighbors. The list sweep
 uses the same build's serial path as a differential check. The public tests
 also exercise fallback paths. A successful test count alone gives no measure
 of C16 coverage.
 
 ## Isolated A/B measurement
 
+This compact-state microbenchmark requires the explicit switch. Use
+the indexed list sweep above to check the default serving dispatch.
 Set `BASE` and `CAND` to two isolated Python installation directories.
 Use the same idle device and host runtime for both runs.
 

@@ -1965,7 +1965,10 @@ void flashkda_fwd_impl(
     // slot in place after its own reads. Partial overlaps stay on the old path.
     // Explicit CP/recurrence controls and precision options take priority.
     const auto c16 = std::getenv("PLA_FLASHKDA_TC02_C16");
-    if (c16 && c16[0] == '1' && !c16[1] && conditioned &&
+    // Automatic dispatch covers the indexed FP32 serving path only.
+    // Explicit 1 also enables compact states. Other values opt out.
+    const bool use_c16 = c16 ? (c16[0] == '1' && !c16[1]) : indexed_state;
+    if (use_c16 && conditioned &&
         has_state_in && has_state_out && state_is_fp32 && !conditioned->value_guard &&
         schedule.uses_measured_defaults() && separate_outputs(indexed_state) && lower_bound == -5.0 &&
         T_total >= 16 && H <= 65535 && N <= 65535 &&
@@ -1984,7 +1987,19 @@ void flashkda_fwd_impl(
         torch::Tensor boundaries;
         if (parts > 1)
             boundaries = torch::empty({int64_t(N) * parts * 2, H, 128, 128}, q.options().dtype(torch::kFloat));
-        const int error = flashkda::launch_ppukda_c16(*conditioned, stream, ws.data_ptr(), tiles,
+        auto args = *conditioned;
+        torch::Tensor counts;
+        // On wide multi-request grids retain PLA's FP64 repair of sparse
+        // hazards. The classification and the routing stay on the stream.
+        const int64_t jobs = int64_t(N) * H;
+        if (N > 1 && args.cu && 2 * jobs > 39 && jobs <= INT32_MAX / 32 &&
+            flashkda::conditioned_mma_enabled(args, 2)) {
+            counts = torch::empty({N, H}, q.options().dtype(torch::kInt));
+            args.repair_counts = counts.data_ptr<int32_t>();
+            args.defer_repair = true;
+            args.nonempty = false;
+        }
+        const int error = flashkda::launch_ppukda_c16(args, stream, ws.data_ptr(), tiles,
             parts > 1 ? boundaries.data_ptr<float>() : nullptr);
         TORCH_CHECK(error == int(hggcSuccess), "FlashKDA C16 launch failed: ", error);
         c16_launches.fetch_add(1, std::memory_order_relaxed);

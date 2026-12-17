@@ -12,11 +12,21 @@ constexpr bool Direct = false;
 constexpr int BlocksPerUnit = 4;
 template <int Rows> constexpr int Threads = 32 * (Rows / 16 + 2);
 
+// A repaired head is owned by exactly one path, including the empty
+// identity. Reuse the same predicate as the standalone FP64 kernel.
+CUTE_DEVICE bool standalone(const Args& a, int seq, int head) {
+    if (!a.repair.repair_counts) return false;
+    const int count = a.repair.repair_counts[seq * a.heads + head];
+    const int len = a.cu[seq + 1] - a.cu[seq];
+    return len == 0 || (count > 0 && !flashkda::conditioned::dense_mma_repair(len, count));
+}
+
 template <int Rows>
 __global__ __launch_bounds__(Threads<Rows>, BlocksPerUnit) void scan(Args a) {
     __shared__ pla_c16_bf16::RecurrenceStorage<Rows, Stages> storage;
     const int seq = blockIdx.x / (128 / Rows);
     const int slice = blockIdx.x % (128 / Rows);
+    if (standalone(a, seq, blockIdx.y)) return;
     const int bos = a.cu ? a.cu[seq] : seq * (a.tokens / a.sequences);
     const int eos = a.cu ? a.cu[seq + 1] : (seq + 1) * (a.tokens / a.sequences);
     const int nt = (eos - bos + 15) / 16;
@@ -41,6 +51,7 @@ __global__ __launch_bounds__(Threads<Rows>, BlocksPerUnit) void scan(Args a) {
 }
 template <int Rows>
 __global__ __launch_bounds__(Threads<Rows>, BlocksPerUnit) void windows(Args a) {
+    if (standalone(a, blockIdx.x / (128 / Rows), blockIdx.y)) return;
     __shared__ pla_c16_bf16::RecurrenceStorage<Rows, Stages> storage;
     pla_c16_bf16::recurrence_body<Rows, Stages, 1, false, true, false, false, true>(
         a, storage, blockIdx.x / (128 / Rows), blockIdx.x % (128 / Rows));
@@ -53,6 +64,7 @@ template <int Rows>
 __global__ __launch_bounds__(Threads<Rows>, BlocksPerUnit) void verify(Args a) {
     constexpr int Slices = 128 / Rows;
     const int seq = blockIdx.x / Slices, slice = blockIdx.x % Slices, head = blockIdx.y;
+    if (standalone(a, seq, head)) return;
     const int len = a.cu ? a.cu[seq+1] - a.cu[seq] : a.tokens / a.sequences;
     const int count = pla_c16_bf16::window_count(a, (len + 15) / 16);
     if (count <= 1) return;
@@ -103,6 +115,15 @@ int flashkda::launch_ppukda_c16(const ConditionedArguments& args, hggcStream_t s
             static_cast<const B*>(args.beta), args.a_log, args.dt_bias, float(args.scale), -7.213475204444817f,
             tokens, heads, n, tiles, args.beta_stride, args.q_stride, args.k_stride, cu, prefix,
             static_cast<B*>(workspace), nullptr, nullptr, nullptr, args, true, false);
+    if (args.repair_counts) {
+        // Count mandatory bits only. All in-place slots still contain the
+        // original input. Repaired heads bypass scan, windows and verify.
+        flashkda::launch_conditioned_workspace_snapshot(args, workspace, tiles,
+            args.repair_counts, nullptr, stream, {}, true, true);
+        flashkda::launch_conditioned_repair(args, args.repair_counts, nullptr, stream);
+        const auto err = hggcGetLastError();
+        if (err != hggcSuccess) return int(err);
+    }
     Args a{};
     a.v = static_cast<const B*>(args.v); a.ws = static_cast<const B*>(workspace);
     a.out = static_cast<B*>(args.out); a.initial = args.initial_state; a.final = args.final_state;

@@ -31,7 +31,8 @@
 """``pla.prefill.flashkdapro`` — public tc01/tc02 FlashKDA prefill entry.
 
 ``flashkda_fwd`` provides end-to-end prefill: tc01 picks monolithic FLA or legacy by the frozen rules by default,
-tc02 keeps the original default, with an opt-in C16 experiment in the same extension.
+39-CU tc02 defaults to C16 for eligible indexed FP32 pools.
+Set PLA_FLASHKDA_TC02_C16=0 before capture to restore the previous dispatch.
 All compute stages are orchestrated inside the extension; callers manage no Python pipeline.
 ``flashkda_prepare`` is the standalone Kernel 1 test artifact of legacy/tc02; it returns six workspace
 tensors, lives in :mod:`pla.prefill.flashkdapro.private`, and is not part of the public API.

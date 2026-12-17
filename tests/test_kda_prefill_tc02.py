@@ -106,20 +106,31 @@ def test_ppukda_c16_indexed_graph(monkeypatch, heads):
 
     before = _C._c16_launch_count()
     call()
-    assert _C._c16_launch_count() == before
+    assert _C._c16_launch_count() == before + 1
+    default_out, default_pool = out.clone(), pool.clone()
+    for setting in ("0", "", "1x"):
+        monkeypatch.setenv("PLA_FLASHKDA_TC02_C16", setting)
+        pool.copy_(initial)
+        call()
+        assert _C._c16_launch_count() == before + 1
     monkeypatch.setenv("PLA_FLASHKDA_TC02_C16", "1")
+    pool.copy_(initial)
+    out.fill_(float("nan"))
+    call()
+    assert _C._c16_launch_count() == before + 2
+    assert torch.equal(out, default_out) and torch.equal(pool, default_pool)
     for override in ("PLA_FLASHKDA_CP_BV", "PLA_FLASHKDA_K2_NOWS",
                      "PLA_FLASHKDA_TC02_CP_ASYNC_MERGE", "PLA_FLASHKDA_TC02_REPAIR_CACHE",
                      "PLA_FLASHKDA_TC02_INVERSE_REPAIR", "PLA_FLASHKDA_TC02_PREFIX_REPAIR"):
         monkeypatch.setenv(override, "32" if override.endswith("BV") else "1")
         call()
         monkeypatch.delenv(override)
-        assert _C._c16_launch_count() == before
-    call()
+        assert _C._c16_launch_count() == before + 2
+    monkeypatch.delenv("PLA_FLASHKDA_TC02_C16")
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         call()
-    assert _C._c16_launch_count() == before + 2
+    assert _C._c16_launch_count() == before + 3
     for lengths, slots, logit in layouts:
         current = _offsets(lengths)
         cu.copy_(torch.tensor(current, dtype=torch.int32))
@@ -148,7 +159,6 @@ def test_c16_verified_windows(monkeypatch, heads):
     for key in list(os.environ):
         if key.startswith("PLA_FLASHKDA_"):
             monkeypatch.delenv(key)
-    monkeypatch.setenv("PLA_FLASHKDA_TC02_C16", "1")
     rng = torch.Generator().manual_seed(412)
     t = 3089
     x = (torch.randn(t, 3, heads, 128, generator=rng) * .15).bfloat16()
@@ -208,7 +218,6 @@ def test_c16_repaired_head_preserves_projection(monkeypatch, heads, tokens):
     for key in list(os.environ):
         if key.startswith("PLA_FLASHKDA_"):
             monkeypatch.delenv(key)
-    monkeypatch.setenv("PLA_FLASHKDA_TC02_C16", "1")
     q = torch.zeros(tokens, heads, 128, dtype=torch.bfloat16, device="cuda")
     k, v, gate = torch.ones_like(q), torch.zeros_like(q), torch.full_like(q, -100.)
     beta = torch.full((tokens, heads), -100., dtype=q.dtype, device=q.device)
@@ -238,6 +247,70 @@ def test_c16_repaired_head_preserves_projection(monkeypatch, heads, tokens):
         torch.testing.assert_close(out[probe].double(), expected, rtol=.02, atol=0.)
         assert torch.count_nonzero(out).item() == heads * 128
         assert torch.equal(pool, initial)
+
+
+@pytest.mark.parametrize("heads,tokens", [(3, 32), (3, 2048), (16, 2048)])
+def test_c16_future_gate_preserves_projection(monkeypatch, heads, tokens):
+    """Changing a later gate must not erase an earlier FP32 projection."""
+    from pla.prefill.flashkdapro import _C
+
+    if torch.cuda.get_device_properties(0).multi_processor_count != 39:
+        pytest.skip("C16 launch policy requires 39 CUs")
+    for key in list(os.environ):
+        if key.startswith("PLA_FLASHKDA_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("PLA_FLASHKDA_TC02_C16", "1")
+    q = torch.zeros(tokens, heads, 128, dtype=torch.bfloat16, device="cuda")
+    k, v, gate = torch.ones_like(q), torch.zeros_like(q), torch.full_like(q, -100.)
+    beta = torch.full((tokens, heads), -100., dtype=q.dtype, device=q.device)
+    alog = torch.zeros(heads, device=q.device)
+    bias = torch.zeros(heads, 128, device=q.device)
+    initial = torch.ones(2, heads, 128, 128, device=q.device)
+    initial[..., 0] = 1.003
+    pool, out = initial.clone(), torch.empty_like(v)
+    cu = torch.tensor([0, tokens], dtype=torch.int32, device=q.device)
+    idx = torch.tensor([1], dtype=torch.int32, device=q.device)
+
+    def call():
+        flashkda_fwd(q, k, v, gate, beta, alog, bias, out, state_pool=pool,
+                     state_indices=idx, cu_seqlens=cu, raw_cu_seqlens=(0, tokens))
+
+    before = _C._c16_launch_count()
+    call()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        call()
+    assert _C._c16_launch_count() == before + 2
+    expected = (initial[1, :, :, 0].double() - 1.) / ((2. + 1e-6) * 128.)**.5
+    decay = torch.exp(torch.tensor(-2.5, device=q.device))
+    for mark, probe in [(0, 16), (tokens - 16, 0)]:
+        # Only the marked tile has saturated beta. Its zero keys prevent
+        # updates, while the probe tile has nonparallel, overlapping keys.
+        k.fill_(1.)
+        k[::16, :, 0] = 2.
+        k[mark:mark + 16] = 0.
+        beta.fill_(-100.)
+        beta[mark] = 100.
+        q.zero_()
+        q[probe, :, 0], q[probe, :, 1] = 1., -1.
+        gate.fill_(-100.)
+        pool.copy_(initial)
+        out.fill_(float("nan"))
+        graph.replay()
+        previous = out[probe].clone()
+        torch.testing.assert_close(previous.double(), expected, rtol=.02, atol=0.)
+        assert torch.equal(pool, initial)
+
+        # The tile decay drops below 0.5 only after the observed token.
+        gate[probe + 1].zero_()
+        pool.copy_(initial)
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.testing.assert_close(out[probe].double(), expected, rtol=.02, atol=0.)
+        assert torch.equal(out[probe], previous)
+        assert torch.count_nonzero(out).item() == heads * 128
+        assert torch.equal(pool[0], initial[0])
+        torch.testing.assert_close(pool[1], initial[1] * decay, rtol=.02, atol=0.)
 
 
 def test_native_resident_precision_selector_is_removed():
