@@ -326,14 +326,23 @@ __global__ __launch_bounds__(VROWS * VGROUP) void small_verify_kernel(VerifyLite
   auto token_row = [&](int t) { return max(int64_t(0), min(bos + t, int64_t(p.tokens) - 1)); };
   const float* state_row = static_cast<const float*>(p.state.data) + safe_slot * p.state.stride[0] +
                            (hv * int64_t(V) + vr) * K + group_lane * 4;
+  auto load_state = [&](int i) {
+    return *reinterpret_cast<const float4*>(state_row + VGROUP * 4 * i);
+  };
   float4 state_values[K / (VGROUP * 4)];
-  #pragma unroll
-  for (int i = 0; i < K / (VGROUP * 4); ++i)
-    state_values[i] = *reinterpret_cast<const float4*>(state_row + VGROUP * 4 * i);
   float raw_v[STEPS];
-  #pragma unroll
-  for (int t = 0; t < STEPS; ++t)
-    raw_v[t] = read<BF>(p.v, token_row(t) * p.v.stride[0] + hv * V + vr);
+  auto load_v = [&]() {
+    #pragma unroll
+    for (int t = 0; t < STEPS; ++t)
+      raw_v[t] = read<BF>(p.v, token_row(t) * p.v.stride[0] + hv * V + vr);
+  };
+  // Wide CTAs need register space for the pair reductions. Keep narrow tiles prefetched.
+  constexpr bool prefetch = VROWS == 32;
+  if constexpr (prefetch) {
+    #pragma unroll
+    for (int i = 0; i < K / (VGROUP * 4); ++i) state_values[i] = load_state(i);
+    load_v();
+  }
   // Each lane owns four contiguous Q/K features of a token.
   float qv[TOKENS_PER_WARP][4], kv[TOKENS_PER_WARP][4], av[TOKENS_PER_WARP], bv[TOKENS_PER_WARP];
   #pragma unroll
@@ -498,11 +507,13 @@ __global__ __launch_bounds__(VROWS * VGROUP) void small_verify_kernel(VerifyLite
       G[tid] = expf(prefix);
     }
   }
+
+  if constexpr (!prefetch) load_v();
   float hp[STEPS] = {}, hq[STEPS] = {};
   #pragma unroll
   for (int i = 0; i < K / (VGROUP * 4); ++i) {
     const int x0 = group_lane * 4 + VGROUP * 4 * i;
-    const float4 s = state_values[i];
+    const float4 s = prefetch ? state_values[i] : load_state(i);
     const float s0 = operand(s.x, tf32), s1 = operand(s.y, tf32);
     const float s2 = operand(s.z, tf32), s3 = operand(s.w, tf32);
     #pragma unroll
@@ -619,9 +630,7 @@ void small_verify_steps(const Verify& v, hggcStream_t stream) {
           (2 * size_t(p.capacity) * STEPS + p.capacity + size_t(p.capacity) * (128 + 64));
       const dim3 wide_grid(2, v.batch, v.value_heads);
       if (p.capacity <= 16) {
-        const bool static_tf32 = head_work < 128 ||
-            (v.legacy_dot_precision && v.batch <= 32 && p.capacity == 16 && head_work == 128);
-        if (i32 && bf_raw && p.tf32 && static_tf32)
+        if (i32 && bf_raw && p.tf32)
           small_verify_kernel<STEPS, 16, true, 64, true, 4, true><<<wide_grid, 256, wide_shared, stream>>>(p);
         else if (i32 && bf_raw)
           small_verify_kernel<STEPS, 16, true, 64, true><<<wide_grid, 256, wide_shared, stream>>>(p);
@@ -760,12 +769,7 @@ void launch_verify(const Verify& p, hggcStream_t stream) {
   if (p.batch == 0 || launch_project_verify(p, stream)) return;
   if (p.mode == 1 && p.key_dim == 128 && p.max_steps <= 8 &&
       p.q.dtype == BF16 && p.state.dtype == F32 && p.d.dtype == BF16) {
-    auto aligned = [](const Tensor& t, int bytes, int elements) {
-      return t.data && (reinterpret_cast<uintptr_t>(t.data) & (bytes - 1)) == 0 &&
-             t.stride[0] % elements == 0;
-    };
-    if (p.value_dim == 128 && p.capacity <= 32 && aligned(p.state, 16, 4) &&
-        aligned(p.keys, 16, 8) && aligned(p.d, 16, 8) && aligned(p.q, 8, 4) && aligned(p.k, 16, 8)) {
+    if (p.value_dim == 128 && p.capacity <= 32 && small_verify_aligned(p)) {
       if (p.max_steps == 1) small_verify_steps<1>(p, stream);
       else if (p.max_steps == 2) small_verify_steps<2>(p, stream);
       else if (p.max_steps <= 4) small_verify_steps<4>(p, stream);

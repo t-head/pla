@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gdn_replayssm_host.h"
+#include <ATen/cuda/CUDAContext.h>
 #include "../../gdn_replayssm_sglang/common/gdn_replayssm_sglang_abi.h"
 
 namespace pla::gdn_replayssm::host {
@@ -140,8 +141,13 @@ void verify(T q, T k, T v, T a, T b, OptionalTensor A_log, OptionalTensor dt_bia
   }
   T workspace;
   if (fast && !provided_workspace && allow_workspace_allocation) {
-    workspace = torch::empty({workspace_elements}, q.options().dtype(at::kFloat));
-    p.workspace = workspace.data_ptr<float>();
+    // Aligned T4 uses two CTAs per head and eight per CU. Allow up to two waves.
+    const bool single = p.max_steps == 4 && replay::small_verify_aligned(p) &&
+        head_work <= 8LL * at::cuda::getDeviceProperties(q.get_device())->multiProcessorCount;
+    if (!single) {
+      workspace = torch::empty({workspace_elements}, q.options().dtype(at::kFloat));
+      p.workspace = workspace.data_ptr<float>();
+    }
   }
   if (p.batch != 0) {
     const auto stream = pla::current_stream();

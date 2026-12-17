@@ -328,6 +328,26 @@ class DeviceTests(unittest.TestCase):
                 data["ssm_state_indices"][3] = -1
                 self.run_decode(data)
 
+    def test_t4_workspace_respects_key_alignment(self):
+        t = self.torch
+        case = Case(B=24, H=2, HV=8, K=128, V=128, T=4, L=16, layers=1)
+        for offset, padding in ((0, 0), (4, 0), (0, 4)):
+            with self.subTest(offset=offset, padding=padding):
+                data = make_case(case, device=self.device, strided=False, residual=False)
+                key = data["k"]
+                width = case.H * case.K
+                # Move the base address and the token stride independently.
+                buf = key.new_empty(case.B * case.T * (width + padding) + offset)
+                rows = buf[offset:].view(-1, width + padding)
+                data["k"] = rows[:, :width].view_as(key).copy_(key)
+                self.run_decode(data)
+                kwargs = decode_kwargs(data)
+                before = t.cuda.memory_stats(self.device)["allocation.all.allocated"]
+                self.api.gdn_replayssm_spec_decode(**kwargs)
+                after = t.cuda.memory_stats(self.device)["allocation.all.allocated"]
+                cus = t.cuda.get_device_properties(self.device).multi_processor_count
+                self.assertEqual(after > before, bool(offset or padding or case.B * case.HV > 8 * cus))
+
     def test_t3_t4_i32_i8_projection_matches_fp64_and_graph(self):
         t = self.torch
         # Cover T3 eager/lean and T4 compat/eager/lean with the actual SGLang ABI.

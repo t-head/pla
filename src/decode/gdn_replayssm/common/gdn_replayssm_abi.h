@@ -29,6 +29,15 @@ struct Verify {
   float epsilon = 1e-6f;
 };
 
+inline bool small_verify_aligned(const Verify& p) {
+  auto aligned = [](const Tensor& t, int bytes, int elements) {
+    return t.data && (reinterpret_cast<uintptr_t>(t.data) & (bytes - 1)) == 0 &&
+           t.stride[0] % elements == 0;
+  };
+  return aligned(p.state, 16, 4) && aligned(p.keys, 16, 8) && aligned(p.d, 16, 8) &&
+         aligned(p.q, 8, 4) && aligned(p.k, 16, 8);
+}
+
 struct Commit {
   Tensor state, d, keys, g, dr, kr;
   Tensor slots, replay, wp, base, flush, accepted, track, steps;
