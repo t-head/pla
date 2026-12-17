@@ -510,8 +510,12 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last(
                     "GDN verify checkpoint storage must hold four steps");
         TORCH_CHECK(q.stride(1) >= H * K && k.stride(1) >= H * K && v.stride(1) >= HV * V,
                     "GDN verify token stride is too small");
-        // FP32 normalized Q/K, followed by one (decay, beta) pair per value head.
-        auto work = torch::empty({4 * B, 2 * (128 * H + HV)}, q.options().dtype(at::kFloat));
+        // FP32 normalized Q/K and (decay, beta) pairs, then one claim bit per
+        // checkpoint row. The validation block resets the bits on every replay.
+        const int64_t features = 4LL * B * 2 * (128 * H + HV);
+        const int64_t words = (intermediate_states_buffer->size(0) + 31) / 32;
+        auto work = torch::empty({features + words}, q.options().dtype(at::kFloat));
+        auto* claims = reinterpret_cast<unsigned int*>(work.data_ptr<float>() + features);
         const pla::GdnVerifyArgs args{
             q.data_ptr(), k.data_ptr(), v.data_ptr(), a.data_ptr(), b.data_ptr(), dt_bias.data_ptr(),
             A_log.data_ptr<float>(), initial_state_source->data_ptr<float>(),
@@ -521,12 +525,13 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last(
             intermediate_states_buffer->stride(0), q.stride(1), k.stride(1), v.stride(1),
             a.stride(a.dim() == 4 ? 1 : a.dim() - 2), b.stride(b.dim() - 2),
             B, H, HV, 4 * B, initial_state_source->size(0), intermediate_states_buffer->size(0), scale_val,
-            softplus_beta_or_lower_bound, softplus_threshold};
+            softplus_beta_or_lower_bound, softplus_threshold, claims};
         const auto status = pla::launch_gdn_verify(args, pla::current_stream());
         TORCH_CHECK(status == hggcSuccess, "GDN verify launch failed: ", hggcGetErrorString(status));
         return o;
     }
 
+    sanity_k_last_vector_alignment(q, k, v);
     auto o = resolve_k_last_out(out, v);
     // The MTP tables are split by chain/tree mode: an eagle-tree call always
     // carries retrieve_parent_token while a chain call never does. The host
@@ -734,6 +739,7 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last_tunable(
         q, k, v, b, initial_state_source, initial_state_indices, scale, cu_seqlens,
         is_kda, disable_state_update, intermediate_states_buffer, intermediate_state_indices,
         cache_steps_or_num_accept, retrieve_parent_token, std::nullopt, is_sglang.value_or(true));
+    sanity_k_last_vector_alignment(q, k, v);
     TORCH_CHECK(!lower_bound.has_value() || is_kda, "lower_bound is only supported for KDA");
     int cache_steps_val = 0;
     const int32_t* num_accepted_ptr = nullptr;

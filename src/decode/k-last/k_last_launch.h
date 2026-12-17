@@ -92,6 +92,7 @@ struct GdnVerifyArgs {
     int batch, heads, value_heads, tokens;
     int64_t state_slots, cache_slots;
     float scale, softplus_beta, threshold;
+    unsigned int* claims;
 };
 
 hggcError_t launch_gdn_verify(const GdnVerifyArgs& args, hggcStream_t stream);

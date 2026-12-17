@@ -171,8 +171,9 @@ def reference(args, lengths, state_ids, cache_ids, *, dtype=torch.float32, devic
     (65, 2, 6, True), (128, 2, 4, True), (257, 2, 4, True),
 ])
 @torch.inference_mode()
-def test_gdn_verify_four_replay(batch, heads, value_heads, padded_inputs):
+def test_gdn_verify_four_replay(monkeypatch, batch, heads, value_heads, padded_inputs):
     if padded_inputs:
+        monkeypatch.setenv("PLA_SANITY_CHECK", "1")
         props = torch.cuda.get_device_properties("cuda")
         if (props.major, props.minor, props.multi_processor_count) != (8, 9, 39):
             pytest.skip("padded token strides require the M890P GDN verify kernel")
@@ -229,6 +230,18 @@ def test_gdn_verify_four_replay(batch, heads, value_heads, padded_inputs):
         assert torch.equal(snapshot, cache[:, :4, :, 0, :])
         assert torch.equal(pool, initial)
         assert torch.all(cache[:, 4:] == -7)
+
+
+@torch.inference_mode()
+def test_gdn_verify_four_vector_fallback_alignment(monkeypatch):
+    monkeypatch.setenv("PLA_SANITY_CHECK", "1")
+    args, *_ = make_case(torch.float32, torch.bfloat16, False, "verify", H=2, HV=4)
+    args["initial_state_source"] = args["initial_state_source"].contiguous()
+    args["use_qk_l2norm_in_kernel"] = False
+    q = args["q"]
+    args["q"] = F.pad(q.flatten(2), (1, 2))[..., 1:-2].view_as(q)
+    with pytest.raises(RuntimeError, match="16-byte alignment"):
+        forward(**args)
 
 
 @pytest.mark.parametrize("sanity", ["0", "1"])

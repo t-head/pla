@@ -44,10 +44,9 @@ __device__ __forceinline__ float4 update(float4 h, float4 k, float s) {
     return make_float4(h.x + k.x * s, h.y + k.y * s, h.z + k.z * s, h.w + k.w * s);
 }
 
-// One warp per request checks replay-time metadata before any state is read
-// or written. Live slots are read-only and may be shared. Active checkpoints
-// need a unique writer, including when a graph changes its slot mapping.
-__device__ __forceinline__ void check_request(const GdnVerifyArgs& x, int seq, int lane) {
+// Live slots are read-only and may be shared. Each active checkpoint row
+// must have a single writer, even when a graph changes its slot mapping.
+__device__ __forceinline__ void check_request(const GdnVerifyArgs& x, int seq) {
     const int begin = x.offsets[seq], end = x.offsets[seq + 1];
     if ((seq == 0 && begin != 0) || begin < 0 || end < begin || end > x.tokens || end - begin > kSteps) {
         __trap();
@@ -60,24 +59,25 @@ __device__ __forceinline__ void check_request(const GdnVerifyArgs& x, int seq, i
         return;
     }
     if (sid < 0) return;
-    for (int prev = lane; prev < seq; prev += kWarpSize) {
-        if (x.offsets[prev] != x.offsets[prev + 1] && x.slots[prev] >= 0 && x.scratch[prev] == sid)
-            __trap();
-    }
+    const unsigned int bit = 1u << (sid % 32);
+    if (atomicOr(x.claims + sid / 32, bit) & bit) __trap();
 }
 
-// Dedicated warps validate the replay metadata independently of Q/K normalization.
+// Keep initialization and claims in the same block so a block barrier suffices.
 // The verification kernel runs after this entire grid on the same stream.
 __global__ void prepare(GdnVerifyArgs x) {
-    const int lane = threadIdx.x % kWarpSize;
-    const int warp = blockIdx.x * kWarps + threadIdx.x / kWarpSize;
-    if (warp < x.batch) {
-        check_request(x, warp, lane);
+    if (blockIdx.x == 0) {
+        for (int64_t i = threadIdx.x; i < (x.cache_slots + 31) / 32; i += kThreads)
+            x.claims[i] = 0;
+        __syncthreads();
+        for (int seq = threadIdx.x; seq < x.batch; seq += kThreads)
+            check_request(x, seq);
         return;
     }
 
     // One warp per Q/K row, then one lane per (token, value head) gate.
-    const int row = warp - x.batch;
+    const int lane = threadIdx.x % kWarpSize;
+    const int row = (blockIdx.x - 1) * kWarps + threadIdx.x / kWarpSize;
     if (row >= x.tokens * x.heads) {
         const int idx = (row - x.tokens * x.heads) * kWarpSize + lane;
         if (idx >= x.tokens * x.value_heads) return;
@@ -209,8 +209,8 @@ __global__ void verify(GdnVerifyArgs x, int group) {
 hggcError_t launch_gdn_verify(const GdnVerifyArgs& x, hggcStream_t stream) {
     const int group = x.value_heads / x.heads;
     const int gate_warps = (x.tokens * x.value_heads + kWarpSize - 1) / kWarpSize;
-    const int prep_warps = x.batch + x.tokens * x.heads + gate_warps;
-    prepare<<<(prep_warps + kWarps - 1) / kWarps, kThreads, 0, stream>>>(x);
+    const int prep_warps = x.tokens * x.heads + gate_warps;
+    prepare<<<1 + (prep_warps + kWarps - 1) / kWarps, kThreads, 0, stream>>>(x);
     const auto status = hggcGetLastError();
     if (status != hggcSuccess) return status;
     const dim3 grid(kDim / (kRows * kWarps), x.value_heads, x.batch);
