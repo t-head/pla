@@ -221,9 +221,30 @@ __device__ __forceinline__ void ff_aiu_load_channel_major_r(
 #endif
 }
 
+// Each forward CTA owns a 32-token by 64-channel V tile. Write two
+// swizzled cubes so a warp can read its V^T fragment with two matrix loads.
+template <typename Element>
+__device__ __forceinline__ void folded_load_v64(
+    Element* smem, const Element* gmem, int64_t row_stride_elems, int rows) {
+  using AiuWriteCube = flashqla::PpuAiuLoad<
+      32 * 32 * 16, typename fq::ElementTraits<Element>::CuteType, /*Trans=*/false,
+      /*CUBE_H=*/32, /*CUBE_W=*/32, /*Swzl=*/true>;
+  cute::AiuDesc desc;
+  desc.init(reinterpret_cast<const uint8_t*>(gmem), /*h=*/rows, /*w=*/64,
+            /*stride_w=*/row_stride_elems);
+  CUTE_UNROLL
+  for (int cube = 0; cube < 64 / 32; ++cube) {
+    uint32_t dst_shared = static_cast<uint32_t>(
+        __cvta_generic_to_shared(smem + cube * 32 * 32));
+    AiuWriteCube::copy(reinterpret_cast<void*>(static_cast<uintptr_t>(dst_shared)),
+                       reinterpret_cast<const void*>(gmem), desc,
+                       /*coord_w=*/cube * 32, /*coord_h=*/0);
+  }
+}
+
 // The first half of each coefficient tile is channel-major R. Output
 // kernels also load M, while the transition kernel consumes R alone.
-template <typename Element, bool StateOnly, int Width>
+template <typename Element, bool StateOnly, int Width, bool VectorV>
 __device__ __forceinline__ void folded_load_tail(
     Element* Kd, Element* Vd, Element* Qd, Element* Ad, float* gd,
     const Element* q, const Element* k, const Element* v, const Element* a,
@@ -237,9 +258,13 @@ __device__ __forceinline__ void folded_load_tail(
   ff_aiu_swzl_write_kq_cs32<Element>(Kd, k + qk_row, Hg * FF_DK, actual);
   ff_aiu_load_2d_b16(reinterpret_cast<Element*>(gd), g + coeff_row,
                      2, actual, 4);
-  if (!zero_v)
-    ff_aiu_load_2d_b16(Vd, v + (int64_t)start * v_stride + head * FF_DV + v_offset,
-                       Width, actual, v_stride * 2, FF_CS);
+  if (!zero_v) {
+    const Element* src = v + (int64_t)start * v_stride + head * FF_DV + v_offset;
+    if constexpr (VectorV)
+      folded_load_v64(Vd, src, v_stride, actual);
+    else
+      ff_aiu_load_2d_b16(Vd, src, Width, actual, v_stride * 2, FF_CS);
+  }
   ff_aiu_load_channel_major_r(Ad, a + coeff_row * FF_DK, actual);
   if constexpr (!StateOnly)
     ff_aiu_load_2d_b16(Ad + FF_CS * FF_DK,
@@ -248,7 +273,7 @@ __device__ __forceinline__ void folded_load_tail(
   ff_aiu_commit();
 }
 
-template <typename Element, int Hg, int Groups, bool StateOnly>
+template <typename Element, int Hg, int Groups, bool StateOnly, bool VectorV>
 __device__ __forceinline__ void folded_preload_chunks(
     int n_chunks, int start, int first_slot, int seq_end, int warp, int lane,
     Element* Q_all, Element* K_all, Element* V_all, Element* A_all, float* g_all,
@@ -273,10 +298,14 @@ __device__ __forceinline__ void folded_preload_chunks(
     if (warp == k_warp && lane == 0)
       ff_aiu_swzl_write_kq_cs32<Element>(
           K_all + slot * FF_KELEMS, k + qk_row, Hg * FF_DK, FF_CS);
-    if (!zero_v && warp == v_warp && lane == 0)
-      ff_aiu_load_2d_b16(V_all + slot * FF_CS * Width,
-                         v + (int64_t)s * v_stride + head * FF_DV + v_offset,
-                         Width, FF_CS, v_stride * 2);
+    if (!zero_v && warp == v_warp && lane == 0) {
+      Element* dst = V_all + slot * FF_CS * Width;
+      const Element* src = v + (int64_t)s * v_stride + head * FF_DV + v_offset;
+      if constexpr (VectorV)
+        folded_load_v64(dst, src, v_stride, FF_CS);
+      else
+        ff_aiu_load_2d_b16(dst, src, Width, FF_CS, v_stride * 2);
+    }
     if (warp == a_warp && lane == 0) {
       Element* coeff = A_all + slot * AElements;
       ff_aiu_load_channel_major_r(coeff, a + coeff_row * FF_DK, FF_CS);
@@ -670,30 +699,36 @@ __global__ void __launch_bounds__(128 * Groups, 2)
   __syncthreads();
   if (tid < C)
     rs[tid] = exp2f((gs[actual - 1] - gs[tid]) * FF_LOG2E);
-  // Reload unswizzled K as FP32 for the coefficient products.
-  const bool vector_aligned =
-      reinterpret_cast<uintptr_t>(k) % alignof(uint2) == 0;
-  for (int i = threadIdx.x * 4; i < C * D; i += blockDim.x * 4) {
-    const int row = i / D, dk = i % D;
-    float4 values = {0.f, 0.f, 0.f, 0.f};
-    if (row < actual) {
-      const FoldE *src = k + (int64_t)(begin + row) * Hg * D + key_head * D + dk;
-      if (vector_aligned) {
-        const uint2 packed = *reinterpret_cast<const uint2 *>(src);
-        const auto *pairs = reinterpret_cast<const __ppu_bfloat162 *>(&packed);
-        const float2 lo = PLA_BF1622FLOAT2(pairs[0]);
-        const float2 hi = PLA_BF1622FLOAT2(pairs[1]);
-        values = {lo.x, lo.y, hi.x, hi.y};
-      } else {
-        values = {fq::element_to_float(src[0]), fq::element_to_float(src[1]),
-                  fq::element_to_float(src[2]), fq::element_to_float(src[3])};
+  // The 16-key-head specializations leave warps 0 and 1 free to
+  // start the solve. Its first barrier also publishes FP32 K and QK.
+  constexpr bool overlap = StaticHg == 16;
+  if (!overlap || warp >= 2) {
+    constexpr int workers = (overlap ? 64 : 128) * Groups;
+    const int worker = overlap ? group * 64 + tid - 64 : int(threadIdx.x);
+    const bool vector_aligned =
+        reinterpret_cast<uintptr_t>(k) % alignof(uint2) == 0;
+    for (int i = worker * 4; i < C * D; i += workers * 4) {
+      const int row = i / D, dk = i % D;
+      float4 values = {0.f, 0.f, 0.f, 0.f};
+      if (row < actual) {
+        const FoldE *src = k + (int64_t)(begin + row) * Hg * D + key_head * D + dk;
+        if (vector_aligned) {
+          const uint2 packed = *reinterpret_cast<const uint2 *>(src);
+          const auto *pairs = reinterpret_cast<const __ppu_bfloat162 *>(&packed);
+          const float2 lo = PLA_BF1622FLOAT2(pairs[0]);
+          const float2 hi = PLA_BF1622FLOAT2(pairs[1]);
+          values = {lo.x, lo.y, hi.x, hi.y};
+        } else {
+          values = {fq::element_to_float(src[0]), fq::element_to_float(src[1]),
+                    fq::element_to_float(src[2]), fq::element_to_float(src[3])};
+        }
       }
+      *reinterpret_cast<float4 *>(shared.k + row * KD + dk) = values;
     }
-    *reinterpret_cast<float4 *>(shared.k + row * KD + dk) = values;
+    for (int i = worker; i < C * C; i += workers)
+      if (i / C < i % C)
+        qk[(i / C) * QLD + i % C] = 0.f;
   }
-  for (int i = threadIdx.x; i < C * C; i += blockDim.x)
-    if (i / C < i % C)
-      qk[(i / C) * QLD + i % C] = 0.f;
   if (warp == 1)
     for (int i = lane; i < 256; i += 32)
       cross[(i / 16) * 20 + i % 16] =
@@ -737,16 +772,18 @@ __global__ void __launch_bounds__(128 * Groups, 2)
     copy(AutoVectorizingCopy{}, acc, t.partition_C(dst));
   }
   __syncthreads();
-  // The products skip the structurally zero upper-right block of A.
-  // Materialize those zeros only when exporting A.
-  for (int i = tid * 2; i < actual * C; i += 256) {
-    const int row = i / C, col = i % C;
-    const bool zero = row < 16 && col >= 16;
-    const auto lo = fq::float_to_element<FoldE>(zero ? 0.f : inv[row * LD + col]);
-    const auto hi = fq::float_to_element<FoldE>(zero ? 0.f : inv[row * LD + col + 1]);
-    const int64_t offset = (int64_t)(begin + row) * H * C + head * C + col;
-    *reinterpret_cast<uint32_t *>(a + offset) =
-        fq::pack_b16x2_u32(fq::element_bits16<FoldE>(lo), fq::element_bits16<FoldE>(hi));
+  // Folded inference consumes R and M directly. Export the inverse only
+  // for callers that also need A, including its structural zeros.
+  if (a != nullptr) {
+    for (int i = tid * 2; i < actual * C; i += 256) {
+      const int row = i / C, col = i % C;
+      const bool zero = row < 16 && col >= 16;
+      const auto lo = fq::float_to_element<FoldE>(zero ? 0.f : inv[row * LD + col]);
+      const auto hi = fq::float_to_element<FoldE>(zero ? 0.f : inv[row * LD + col + 1]);
+      const int64_t offset = (int64_t)(begin + row) * H * C + head * C + col;
+      *reinterpret_cast<uint32_t *>(a + offset) =
+          fq::pack_b16x2_u32(fq::element_bits16<FoldE>(lo), fq::element_bits16<FoldE>(hi));
+    }
   }
   auto mma = folded_fp32_mma();
   auto thr = mma.get_slice(lane);
@@ -1296,10 +1333,31 @@ gdn_folded_forward_kernel(
   constexpr bool FF_PREPARE_MODE = false;
   constexpr bool compute_mt = false;
   constexpr int prepare_task = 0;
-  const int folded_sequence = blockIdx.x / 2;
+  int folded_sequence = blockIdx.x / 2;
+  int folded_head = blockIdx.y;
+  if constexpr (H_TPL == 32 && Hg_TPL == 16) {
+    // Give the longest requests the first wave of head tiles. Each warp
+    // computes the same stable ordering directly from the device offsets.
+    if (!cp_seq_map && batch_size >= 3 && batch_size <= 8 &&
+        num_tokens >= 8192 && num_tokens <= 32768) {
+      const int task = folded_head * batch_size + folded_sequence;
+      const int lane = threadIdx.x & 31;
+      const int length = lane < batch_size ? cu_seqlens[lane + 1] - cu_seqlens[lane] : -1;
+      int rank = 0;
+      CUTE_UNROLL
+      for (int j = 0; j < 8; ++j) {
+        const int other = __shfl_sync(0xffffffff, length, j);
+        rank += other > length || (other == length && j < lane);
+      }
+      const unsigned pick = __ballot_sync(0xffffffff, rank == task / H_TPL && lane < batch_size);
+      if (!pick) return;
+      folded_sequence = __ffs(pick) - 1;
+      folded_head = task % H_TPL;
+    }
+  }
   if constexpr (SkipRepairHeads) {
     const int raw_seq = cp_seq_map ? cp_seq_map[folded_sequence] : folded_sequence;
-    const int key_head = int(blockIdx.y) / (H_TPL / Hg_TPL);
+    const int key_head = folded_head / (H_TPL / Hg_TPL);
     if (raw_seq < 0 || raw_seq >= raw_batch_size ||
         precision_flags[int64_t(raw_seq) * Hg_TPL + key_head] != 0) return;
   }
@@ -1414,7 +1472,13 @@ void launch_folded_coefficients_cute(const void *q, const void *k, void *a,
           static_cast<FoldE *>(a), beta, g,                                    \
           static_cast<FoldE *>(coefficients), cu, chunks, count, tokens,       \
           scale, H, Hg)
-  if (H == 24 && Hg == 8) {
+  if (H == 32 && Hg == 16) {
+    LAUNCH_PRECISE(2, 32, 16);
+  } else if (H == 48 && Hg == 16) {
+    LAUNCH_PRECISE(3, 48, 16);
+  } else if (H == 128 && Hg == 16) {
+    LAUNCH_PRECISE(2, 128, 16);
+  } else if (H == 24 && Hg == 8) {
     LAUNCH_PRECISE(3, 24, 8);
   } else if (H == 12 && Hg == 4) {
     LAUNCH_PRECISE(3, 12, 4);

@@ -32,6 +32,8 @@
 
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <initializer_list>
 #include "../../ppu_torch_stream.h"
 #include <hggc_runtime.h>
 #include <array>
@@ -299,6 +301,50 @@ bool k_last_takes_mtp_path(
 }
 
 
+// The vector state kernel consumes full contiguous slots. The physical
+// checkpoint pitch can exceed the four active steps.
+static bool gdn_verify_pool(const torch::Tensor& pool, int heads, bool checkpoints) {
+    return pool.dim() == (checkpoints ? 5 : 4) && pool.is_contiguous()
+        && pool.size(-3) == heads && pool.size(-2) == 128 && pool.size(-1) == 128
+        && reinterpret_cast<uintptr_t>(pool.data_ptr()) % 16 == 0;
+}
+
+static void check_verify_gate(const torch::Tensor& gate, int axis, int tokens, int heads) {
+    // A packed projection may pad each token row. Leading dimensions must
+    // still flatten to one token stride, including [1,T,H,1] decay inputs.
+    TORCH_CHECK(gate.numel() == int64_t(tokens) * heads && gate.stride(axis) >= heads &&
+                gate.stride(axis + 1) == 1,
+                "GDN verify gate must have one complete row per token");
+    int64_t rows = gate.size(axis);
+    for (int d = axis - 1; d >= 0; --d) {
+        TORCH_CHECK(gate.size(d) == 1 || gate.stride(d) == rows * gate.stride(axis),
+                    "GDN verify gate must flatten with one token stride");
+        rows *= gate.size(d);
+    }
+}
+
+static void check_verify_buffers(const torch::Tensor& out, const torch::Tensor& cache,
+                                 std::initializer_list<const torch::Tensor*> inputs) {
+    // Both destinations are contiguous. Check byte ranges so that disjoint
+    // views of a single allocation are still valid.
+    auto overlaps = [](const torch::Tensor& dst, const torch::Tensor& src) {
+        if (!dst.numel() || !src.numel()) return false;
+        const auto x = reinterpret_cast<uintptr_t>(dst.data_ptr());
+        const auto y = reinterpret_cast<uintptr_t>(src.data_ptr());
+        int64_t span = 1;
+        for (int d = 0; d < src.dim(); ++d) span += (src.size(d) - 1) * src.stride(d);
+        return x < y + span * src.element_size() && y < x + dst.nbytes();
+    };
+    TORCH_CHECK(out.device() == cache.device() && !overlaps(cache, out),
+                "GDN verify output and checkpoint storage must be disjoint on the same device");
+    for (const auto* t : inputs) {
+        TORCH_CHECK(t->device() == out.device(), "GDN verify tensors must be on the same device");
+        TORCH_CHECK(!overlaps(cache, *t) && !overlaps(out, *t),
+                    "GDN verify output and checkpoints must not overlap inputs or live state");
+    }
+}
+
+
 torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last(
     torch::Tensor A_log, torch::Tensor a, torch::Tensor dt_bias,
     float softplus_beta, float softplus_threshold,
@@ -405,7 +451,6 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last(
     }
 
     float scale_val = scale.has_value() ? static_cast<float>(scale.value()) : (1.0f / sqrtf((float)K));
-    auto o = resolve_k_last_out(out, v);
 
     // KDA accepts both [tokens, HV, K] and the flattened [tokens, HV*K].
     int stride_a = a.dim() == 4 ? a.stride(1)
@@ -418,6 +463,67 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last(
 
     bool mtp_verify = T_max > 1 || disable_state_update || target_verify;
     check_dt_bias_dtype(dt_bias, q, is_kda, mtp_verify);
+    // The linear chain reads the live state once and writes only the four
+    // candidate checkpoints. Trees and accepted-token tables use the general path.
+    if (!is_kda && is_sglang_val && disable_state_update && use_qk_l2norm_in_kernel
+        && !retrieve_parent_token && cu_seqlens && T_max == 4
+        && (!cache_steps_or_num_accept || (has_cache_steps && cache_steps_val == 4))
+        && B > 0 && q.size(0) == 1 && q.size(1) == 4LL * B
+        && (H == 2 || H == 4 || H == 8 || H == 16)
+        && (HV == H * 2 || HV == H * 3 || HV == H * 8)
+        && q.scalar_type() == at::kBFloat16 && k.scalar_type() == at::kBFloat16
+        && v.scalar_type() == at::kBFloat16 && state_dtype == at::kFloat
+        && a.scalar_type() == at::kBFloat16 && b.scalar_type() == at::kBFloat16
+        && dt_bias.scalar_type() == at::kBFloat16 && A_log.scalar_type() == at::kFloat
+        && A_log.is_contiguous() && dt_bias.is_contiguous()
+        && q.stride(2) == K && k.stride(2) == K && v.stride(2) == V
+        && q.stride(3) == 1 && k.stride(3) == 1 && v.stride(3) == 1
+        && initial_state_indices && intermediate_state_indices
+        && initial_state_source && gdn_verify_pool(*initial_state_source, HV, false)
+        && intermediate_states_buffer && gdn_verify_pool(*intermediate_states_buffer, HV, true)
+        && pla::k_last_device_data(q.get_device()) == 2 * 39 + 1) {
+        const c10::cuda::CUDAGuard device_guard(q.device());
+        // The general launcher also uses 32-bit offsets and needs B * H grid layers.
+        // Fail before allocating the output if neither launch can represent this batch.
+        TORCH_CHECK(q.size(1) <= std::numeric_limits<int>::max() / (HV * V),
+                    "GDN verify output exceeds the 32-bit indexing limit");
+        TORCH_CHECK(B <= at::cuda::getDeviceProperties(q.get_device())->maxGridSize[2],
+                    "GDN verify batch exceeds the device grid limit");
+        TORCH_CHECK(cu_seqlens->dim() == 1 && cu_seqlens->is_contiguous() &&
+                    cu_seqlens->scalar_type() == at::kInt,
+                    "GDN verify requires contiguous int32 sequence offsets");
+        auto o = resolve_k_last_out(out, v);
+        check_verify_buffers(o, *intermediate_states_buffer,
+                             {&q, &k, &v, &a, &b, &dt_bias, &A_log, &*initial_state_source,
+                              &*cu_seqlens, &*initial_state_indices, &*intermediate_state_indices});
+        for (const auto* ids : {&*initial_state_indices, &*intermediate_state_indices})
+            TORCH_CHECK(ids->dim() == 1 && ids->is_contiguous() && ids->numel() == B &&
+                        ids->scalar_type() == at::kInt,
+                        "GDN verify requires one contiguous slot index per request (int32)");
+        check_verify_gate(a, a.dim() == 4 ? 1 : a.dim() - 2, 4 * B, HV);
+        check_verify_gate(b, b.dim() - 2, 4 * B, HV);
+        TORCH_CHECK(intermediate_states_buffer->size(1) >= 4,
+                    "GDN verify checkpoint storage must hold four steps");
+        TORCH_CHECK(q.stride(1) >= H * K && k.stride(1) >= H * K && v.stride(1) >= HV * V,
+                    "GDN verify token stride is too small");
+        // FP32 normalized Q/K, followed by one (decay, beta) pair per value head.
+        auto work = torch::empty({4 * B, 2 * (128 * H + HV)}, q.options().dtype(at::kFloat));
+        const pla::GdnVerifyArgs args{
+            q.data_ptr(), k.data_ptr(), v.data_ptr(), a.data_ptr(), b.data_ptr(), dt_bias.data_ptr(),
+            A_log.data_ptr<float>(), initial_state_source->data_ptr<float>(),
+            intermediate_states_buffer->data_ptr<float>(), work.data_ptr<float>(), o.data_ptr(),
+            cu_seqlens->data_ptr<int32_t>(), initial_state_indices->data_ptr<int32_t>(),
+            intermediate_state_indices->data_ptr<int32_t>(), initial_state_source->stride(0),
+            intermediate_states_buffer->stride(0), q.stride(1), k.stride(1), v.stride(1),
+            a.stride(a.dim() == 4 ? 1 : a.dim() - 2), b.stride(b.dim() - 2),
+            B, H, HV, 4 * B, initial_state_source->size(0), intermediate_states_buffer->size(0), scale_val,
+            softplus_beta_or_lower_bound, softplus_threshold};
+        const auto status = pla::launch_gdn_verify(args, pla::current_stream());
+        TORCH_CHECK(status == hggcSuccess, "GDN verify launch failed: ", hggcGetErrorString(status));
+        return o;
+    }
+
+    auto o = resolve_k_last_out(out, v);
     // The MTP tables are split by chain/tree mode: an eagle-tree call always
     // carries retrieve_parent_token while a chain call never does. The host
     // cannot cheaply inspect the device-side parent values, so has_value is

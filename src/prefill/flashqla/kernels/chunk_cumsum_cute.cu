@@ -113,11 +113,11 @@ struct QkPairOps<__ppu_bfloat16> {
 
 // Contiguous b16 tensors may start at an odd element storage offset. Keep
 // aligned pair loads, and use scalar loads when the pair address is unaligned.
-template <typename Element>
+template <bool Aligned, typename Element>
 __device__ __forceinline__ float2 qk_load_pair(const Element* pointer) {
     using PairOps = QkPairOps<Element>;
     using Pair = typename PairOps::Pair;
-    if ((reinterpret_cast<uintptr_t>(pointer) & (alignof(Pair) - 1)) == 0)
+    if (Aligned || (reinterpret_cast<uintptr_t>(pointer) & (alignof(Pair) - 1)) == 0)
         return PairOps::to_float2(*reinterpret_cast<const Pair*>(pointer));
     return make_float2(qk_to_float(pointer[0]), qk_to_float(pointer[1]));
 }
@@ -156,7 +156,8 @@ __global__ void chunk_local_cumsum_cute_kernel(
     }
 }
 
-template <int CS, typename Element, bool StageG = false, bool ParallelPrefix = false>
+template <int CS, typename Element, bool StageG = false, bool ParallelPrefix = false,
+          bool OneRow = false>
 __global__ void chunk_local_cumsum_qk_norm_cute_kernel(
     const float* __restrict__ g,
     const int* __restrict__ cu_seqlens,
@@ -173,15 +174,15 @@ __global__ void chunk_local_cumsum_qk_norm_cute_kernel(
     float eps
 ) {
     constexpr int D = 128;
-    constexpr int QK_PER_BLOCK = 16;
+    constexpr int rows_per_warp = OneRow ? 1 : 2;
+    constexpr int QK_PER_BLOCK = OneRow ? 4 : 16;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
 
-    // Eight warps normalize two token/head rows each. Reductions remain fp32,
-    // matching the framework L2Norm contract before the result is rounded back
-    // to the input dtype.
-    int qk_idx = blockIdx.x * QK_PER_BLOCK + warp * 2;
-    for (int item = 0; item < 2; ++item, ++qk_idx) {
+    // One row per warp on aligned M890P inputs removes the second dependent
+    // round of loads. Both schedules preserve the FP32 pair reduction order.
+    int qk_idx = blockIdx.x * QK_PER_BLOCK + warp * rows_per_warp;
+    for (int item = 0; item < rows_per_warp; ++item, ++qk_idx) {
         if (qk_idx < T * Hg) {
             const int64_t base = (int64_t)qk_idx * D;
             using PairOps = QkPairOps<Element>;
@@ -194,8 +195,8 @@ __global__ void chunk_local_cumsum_qk_norm_cute_kernel(
             float k_values[D / 32];
 #pragma unroll
             for (int d_pair = lane; d_pair < D / 2; d_pair += 32) {
-                const float2 qv = qk_load_pair(q + base + d_pair * 2);
-                const float2 kv = qk_load_pair(k + base + d_pair * 2);
+                const float2 qv = qk_load_pair<OneRow>(q + base + d_pair * 2);
+                const float2 kv = qk_load_pair<OneRow>(k + base + d_pair * 2);
                 const int value_idx = (d_pair / 32) * 2;
                 q_values[value_idx] = qv.x;
                 q_values[value_idx + 1] = qv.y;
@@ -256,7 +257,23 @@ __global__ void chunk_local_cumsum_qk_norm_cute_kernel(
         const int seq_end = cu_seqlens[b + 1];
         const int c_start = seq_start + chunk * CS;
         const int c_end = min(c_start + CS, seq_end);
-        if constexpr (StageG) {
+        if constexpr (OneRow) {
+            // One warp owns the 32 gate heads. Prefetch the entire chunk
+            // before the ordered FP32 scan so HBM reads can overlap.
+            if (warp != 0) return;
+            const int count = c_end - c_start;
+            float values[CS];
+#pragma unroll
+            for (int i = 0; i < CS; ++i)
+                values[i] = i < count ? g[((int64_t)c_start + i) * 32 + lane] : 0.f;
+            float acc = 0.f;
+#pragma unroll
+            for (int i = 0; i < CS; ++i) {
+                acc += values[i];
+                if (i < count)
+                    g_cum[((int64_t)c_start + i) * 32 + lane] = acc;
+            }
+        } else if constexpr (StageG) {
             // This specialization is host-gated to H=16. Every CTA cooperatively
             // loads the complete valid chunk; head owners retain the exact
             // original token-ordered FP32 additions and stores.
@@ -285,7 +302,7 @@ __global__ void chunk_local_cumsum_qk_norm_cute_kernel(
     }
 }
 
-template <int CS, typename Element>
+template <int CS, typename Element, bool FourRows = false>
 __global__ void chunk_local_cumsum_qk_norm_gated_cute_kernel(
     const Element* __restrict__ a,
     const Element* __restrict__ b,
@@ -316,20 +333,23 @@ __global__ void chunk_local_cumsum_qk_norm_gated_cute_kernel(
 
     // Q/K normalization keeps the same one-warp-per-row ownership and exact
     // bf16/fp16 rounding point as the materialized-gate path.
-    int qk_idx = blockIdx.x * QK_PER_BLOCK + warp * 2;
-    for (int item = 0; item < 2; ++item, ++qk_idx) {
+    int qk_idx = blockIdx.x * QK_PER_BLOCK + warp * (FourRows ? 4 : 2);
+    for (int item = 0; item < (FourRows ? 4 : 2); ++item, ++qk_idx) {
         if (qk_idx < T * Hg) {
             const int token = qk_idx / Hg;
             const int head = qk_idx - token * Hg;
             const int64_t q_base = (int64_t)token * stride_q + head * D;
             const int64_t k_base = (int64_t)token * stride_k + head * D;
             const int64_t out_base = (int64_t)qk_idx * D;
+            float q_values[4], k_values[4];
             float q_sq = 0.0f;
             float k_sq = 0.0f;
 #pragma unroll
             for (int d = lane; d < D; d += 32) {
                 float qv = qk_to_float(q[q_base + d]);
                 float kv = qk_to_float(k[k_base + d]);
+                q_values[d / 32] = qv;
+                k_values[d / 32] = kv;
                 q_sq += qv * qv;
                 k_sq += kv * kv;
             }
@@ -338,9 +358,9 @@ __global__ void chunk_local_cumsum_qk_norm_gated_cute_kernel(
 #pragma unroll
             for (int d = lane; d < D; d += 32) {
                 q_norm[out_base + d] = qk_from_float<Element>(
-                    qk_to_float(q[q_base + d]) * q_inv);
+                    (FourRows ? q_values[d / 32] : qk_to_float(q[q_base + d])) * q_inv);
                 k_norm[out_base + d] = qk_from_float<Element>(
-                    qk_to_float(k[k_base + d]) * k_inv);
+                    (FourRows ? k_values[d / 32] : qk_to_float(k[k_base + d])) * k_inv);
             }
         }
     }
@@ -374,14 +394,23 @@ __global__ void chunk_local_cumsum_qk_norm_gated_cute_kernel(
             beta_value = 1.0f / (1.0f + expf(-beta_raw));
         }
         float prefix = 0.0f;
+        float value = 0.0f;
 #pragma unroll
         for (int source_lane = 0; source_lane < CS; ++source_lane) {
             prefix += __shfl_sync(0xffffffff, gate, source_lane);
-            if (lane == source_lane && lane < valid_tokens) {
+            if constexpr (FourRows) {
+                if (lane == source_lane) value = prefix;
+            } else if (lane == source_lane && lane < valid_tokens) {
                 const int64_t output_offset = (int64_t)t * H + h;
                 g_cum[output_offset] = prefix;
                 beta[output_offset] = beta_value;
             }
+        }
+        // Publish the warp's prefixes together after the serial FP32 scan.
+        if (FourRows && lane < valid_tokens) {
+            const int64_t output_offset = (int64_t)t * H + h;
+            g_cum[output_offset] = value;
+            beta[output_offset] = beta_value;
         }
     }
 }
@@ -423,7 +452,8 @@ void launch_chunk_local_cumsum_qk_norm_cute(
     int Hg,
     int dtype_tag,
     hggcStream_t stream,
-    bool stage_g
+    bool stage_g,
+    bool one_row
 ) {
     constexpr int CS = 32;
     constexpr int QK_PER_BLOCK = 16;
@@ -432,6 +462,16 @@ void launch_chunk_local_cumsum_qk_norm_cute(
     if (grid_size < 1) return;
     dim3 grid(grid_size);
     dim3 block(256);
+    if (one_row) {
+        // Four warps per block. The caller guarantees Hg=16 and aligned BF16.
+        const int blocks = T * (Hg / 4);
+        flashqla_cute::chunk_local_cumsum_qk_norm_cute_kernel<CS, __ppu_bfloat16, false, false, true>
+            <<<blocks, 128, 0, stream>>>(g, cu_seqlens, chunk_indices, g_cum,
+                static_cast<const __ppu_bfloat16*>(q), static_cast<const __ppu_bfloat16*>(k),
+                static_cast<__ppu_bfloat16*>(q_norm), static_cast<__ppu_bfloat16*>(k_norm),
+                num_chunks, T, H, Hg, 1e-6f);
+        return;
+    }
     if (stage_g && (T <= 48 || (H == 8 && ((Hg == 4 && T == 920) || (Hg == 2 && T == 1041))) ||
                     (H == 24 && Hg == 8 && T == 823) ||
                     (H == 16 && Hg == 8 && T == 508))) {
@@ -511,19 +551,29 @@ void launch_chunk_local_cumsum_qk_norm_gated_cute(
     int64_t stride_q,
     int64_t stride_k,
     int dtype_tag,
-    hggcStream_t stream
+    hggcStream_t stream,
+    bool four_rows
 ) {
     constexpr int CS = 32;
     constexpr int QK_PER_BLOCK = 16;
     int grid_size = (T * Hg + QK_PER_BLOCK - 1) / QK_PER_BLOCK;
-    constexpr int WARPS_PER_BLOCK = 8;
+    const int WARPS_PER_BLOCK = four_rows ? 4 : 8;
     const int gate_blocks =
         (num_chunks * H + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK;
     if (grid_size < gate_blocks) grid_size = gate_blocks;
     if (grid_size < 1) return;
     dim3 grid(grid_size);
     dim3 block(256);
-    if (dtype_tag == 0) {
+    if (four_rows) {
+        using E = __ppu_bfloat16;
+        flashqla_cute::chunk_local_cumsum_qk_norm_gated_cute_kernel<CS, E, true>
+            <<<grid, 128, 0, stream>>>(
+                static_cast<const E*>(a), static_cast<const E*>(b), A_log, dt_bias,
+                cu_seqlens, chunk_indices, g_cum, beta,
+                static_cast<const E*>(q), static_cast<const E*>(k),
+                static_cast<E*>(q_norm), static_cast<E*>(k_norm),
+                num_chunks, T, H, Hg, stride_a, stride_b, stride_q, stride_k, 1e-6f);
+    } else if (dtype_tag == 0) {
         flashqla_cute::chunk_local_cumsum_qk_norm_gated_cute_kernel<CS, __half>
             <<<grid, block, 0, stream>>>(
                 reinterpret_cast<const __half*>(a),

@@ -81,4 +81,19 @@ struct KLastVerifyArgs {
 int k_last_verify_splits(int device, int batch, int heads, bool bf16_state);
 void launch_k_last_verify(const KLastVerifyArgs& args, int splits, hggcStream_t stream);
 
+struct GdnVerifyArgs {
+    const void *q, *k, *v, *a, *b, *bias;
+    const float *a_log, *state;
+    float *cache, *workspace;
+    void *out;
+    const int32_t *offsets, *slots, *scratch;
+    int64_t state_stride, cache_stride;
+    int64_t q_stride, k_stride, v_stride, a_stride, b_stride;
+    int batch, heads, value_heads, tokens;
+    int64_t state_slots, cache_slots;
+    float scale, softplus_beta, threshold;
+};
+
+hggcError_t launch_gdn_verify(const GdnVerifyArgs& args, hggcStream_t stream);
+
 }  // namespace pla

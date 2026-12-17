@@ -36,7 +36,8 @@ Requires a built pla.decode; skipped without a device, and no other PLA kernel i
 
 import pytest
 
-from test_sanity_check import inputs, launch, native
+from test_sanity_check import inputs, launch
+from test_sanity_check import native as native  # Re-export the pytest fixture.
 import torch
 import torch.nn.functional as F
 
@@ -157,6 +158,139 @@ def reference(args, lengths, state_ids, cache_ids, *, dtype=torch.float32, devic
             state[slot] = h
         bos += length
     return out[None].to(args["v"].dtype), state, cache
+
+
+@pytest.mark.parametrize("batch,heads,value_heads,padded_inputs", [
+    (1, 2, 4, False), (8, 4, 12, False),
+    (16, 2, 4, False), (64, 2, 6, False), (32, 16, 32, False),
+    (32, 16, 48, False), (32, 16, 128, False),
+    (96, 4, 12, False), (129, 2, 4, False),
+    (3, 2, 4, True), (15, 2, 6, True),
+    (17, 2, 6, True),  # 408 gates leave the last warp partially active.
+    (32, 4, 8, True), (64, 2, 4, True), (64, 16, 32, True),
+    (65, 2, 6, True), (128, 2, 4, True), (257, 2, 4, True),
+])
+@torch.inference_mode()
+def test_gdn_verify_four_replay(batch, heads, value_heads, padded_inputs):
+    if padded_inputs:
+        props = torch.cuda.get_device_properties("cuda")
+        if (props.major, props.minor, props.multi_processor_count) != (8, 9, 39):
+            pytest.skip("padded token strides require the M890P GDN verify kernel")
+    # The physical checkpoint pitch is seven, while the runtime chain is four.
+    args, _, lengths, slots, scratch = make_case(
+        torch.float32, torch.bfloat16, False, "verify", H=heads, HV=value_heads, B=batch,
+    )
+    if padded_inputs:
+        # Offset the first BF16 element and use a non-dense token pitch.
+        for name in ("q", "k", "v", "a", "b"):
+            x = args[name]
+            args[name] = F.pad(x.flatten(2), (1, 2))[..., 1:-2].view_as(x)
+    pool = args["initial_state_source"] = args["initial_state_source"].contiguous()
+    args["out"] = torch.empty_like(args["v"], memory_format=torch.contiguous_format)
+    initial = pool.clone()
+    cache = args["intermediate_states_buffer"]
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        forward(**args)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        out = forward(**args)
+        # Read every step in the next graph node, before any host synchronization.
+        snapshot = cache[:, :4, :, 0, :].clone()
+
+    for turn in range(2):
+        if turn:
+            lengths = [i % 5 for i in range(batch)]
+            lengths[-1] = 4
+            cu = torch.tensor([0, *lengths], device="cuda", dtype=torch.int32)
+            args["cu_seqlens"].copy_(cu.cumsum(0))
+            slots = slots[1:] + [-1]
+            scratch = [-1] + scratch[:-1]
+            if batch >= 4:
+                slots[2] = slots[1]  # Read-only prefixes may be shared.
+                scratch[0] = scratch[2]  # An empty request owns no checkpoints.
+                scratch[3] = -1
+            args["initial_state_indices"].copy_(torch.tensor(slots, device="cuda", dtype=torch.int32))
+            args["intermediate_state_indices"].copy_(torch.tensor(scratch, device="cuda", dtype=torch.int32))
+            args["v"].normal_()
+            args["a"].normal_()
+            args["b"].normal_()
+        cache.fill_(-7)
+        out.fill_(-7)
+        expected, _, checkpoints = reference(args, lengths, slots, scratch)
+        graph.replay()
+        active = sum(lengths)
+        assert out.data_ptr() == args["out"].data_ptr()
+        assert torch.all(out[:, active:] == -7)
+        torch.testing.assert_close(out[:, :active], expected[:, :active], atol=1e-3, rtol=1e-2)
+        torch.testing.assert_close(cache, checkpoints, atol=2e-3, rtol=8e-3)
+        assert torch.equal(snapshot, cache[:, :4, :, 0, :])
+        assert torch.equal(pool, initial)
+        assert torch.all(cache[:, 4:] == -7)
+
+
+@pytest.mark.parametrize("defect,reason", [
+    ("live_alias", "must not overlap"),
+    ("output_alias", "must be disjoint"),
+    ("short_cache", "four steps"),
+    ("short_indices", "one contiguous slot"),
+    ("cpu_indices", "same device"),
+    ("gate_stride", "flatten with one token stride"),
+    ("head_stride", "one complete row"),
+    ("offset_stride", "contiguous int32 sequence offsets"),
+    ("scratch_table", "one contiguous slot"),
+])
+@torch.inference_mode()
+def test_gdn_verify_four_rejects_unsafe_storage(monkeypatch, defect, reason):
+    props = torch.cuda.get_device_properties("cuda")
+    if (props.major, props.minor, props.multi_processor_count) != (8, 9, 39):
+        pytest.skip("requires the M890P GDN verify kernel")
+    monkeypatch.setenv("PLA_SANITY_CHECK", "0")
+    args, _, _, _, _ = make_case(torch.float32, torch.bfloat16, False, "verify", H=2, HV=4, B=16)
+    pool = args["initial_state_source"] = args["initial_state_source"].contiguous()
+    cache = args["intermediate_states_buffer"]
+    if defect == "live_alias":
+        args["initial_state_source"] = cache.flatten(0, 1)[1:1 + len(pool)]
+    elif defect == "output_alias":
+        v = args["v"]
+        args["out"] = cache.view(v.dtype).flatten()[:v.numel()].view_as(v)
+    elif defect == "short_cache":
+        args["intermediate_states_buffer"] = cache[:, :3].contiguous()
+    elif defect == "short_indices":
+        args["intermediate_state_indices"] = args["intermediate_state_indices"][:-1]
+    elif defect == "cpu_indices":
+        args["initial_state_indices"] = args["initial_state_indices"].cpu()
+    elif defect == "head_stride":
+        args["a"] = args["a"].repeat_interleave(2, dim=-1)[..., ::2]
+    elif defect == "offset_stride":
+        args["cu_seqlens"] = args["cu_seqlens"].repeat_interleave(2)[::2]
+    elif defect == "scratch_table":
+        args["intermediate_state_indices"] = args["intermediate_state_indices"][:, None]
+    else:
+        args["b"] = args["b"].view(8, 8, 4).transpose(0, 1)
+    with pytest.raises(RuntimeError, match=reason):
+        forward(**args)
+
+
+@torch.inference_mode()
+def test_gdn_verify_four_rejects_output_index_overflow(monkeypatch):
+    props = torch.cuda.get_device_properties("cuda")
+    if (props.major, props.minor, props.multi_processor_count) != (8, 9, 39):
+        pytest.skip("requires the M890P GDN verify kernel")
+    monkeypatch.setenv("PLA_SANITY_CHECK", "0")
+    args, _, _, _, _ = make_case(torch.float32, torch.bfloat16, False, "verify", H=16, HV=128, B=1)
+    args["initial_state_source"] = args["initial_state_source"].contiguous()
+    # Expanded views model a 2**31-element output without allocating it.
+    batch = 1 << 15
+    for name in ("q", "k", "v", "a", "b"):
+        args[name] = args[name][:, :1].expand(1, 4 * batch, *args[name].shape[2:])
+    args["cu_seqlens"] = torch.arange(batch + 1, device="cuda", dtype=torch.int32) * 4
+    for name in ("initial_state_indices", "intermediate_state_indices"):
+        args[name] = torch.full((batch,), -1, device="cuda", dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="32-bit indexing limit"):
+        forward(**args)
 
 
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
