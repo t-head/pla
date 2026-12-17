@@ -74,6 +74,8 @@
 
 #include "prefill/flashkdapro/common/launch_api.h"
 #include "prefill/flashkdapro/common/conditioned_api.h"
+#include "prefill/flashkdapro/tc02/c16/launch.h"
+#include <atomic>
 #include "prefill/flashkdapro/common/bt64_workspace_abi.h"
 #include "prefill/flashkdapro/common/runtime_arch.h"
 #include "prefill/flashkdapro/common/strided_inputs.h"
@@ -86,6 +88,8 @@
 #include "sanity_checks.h"
 
 namespace {
+// Counts successful host launches (including graph capture, not replay).
+std::atomic<uint64_t> c16_launches{0};
 
 namespace sp = pla::sanity::prefill;
 
@@ -1957,6 +1961,31 @@ void flashkda_fwd_impl(
     // builds and uploads both descriptor tables before K1; subsequent hits
     // only establish stream ordering/lifetime on a newly seen stream.
     const Tc02Schedule schedule;
+    // Each scan CTA owns disjoint V rows. It can update a unique indexed
+    // slot in place after its own reads. Partial overlaps stay on the old path.
+    // Explicit CP/recurrence controls and precision options take priority.
+    const auto c16 = std::getenv("PLA_FLASHKDA_TC02_C16");
+    if (c16 && c16[0] == '1' && !c16[1] && conditioned &&
+        has_state_in && has_state_out && state_is_fp32 && !conditioned->value_guard &&
+        schedule.uses_measured_defaults() && separate_outputs(indexed_state) && lower_bound == -5.0 &&
+        T_total >= 16 && H <= 65535 && N <= 65535 &&
+        g.is_contiguous() && (conditioned->q_stride & 7) == 0 &&
+        (conditioned->k_stride & 7) == 0 && (conditioned->v_stride & 7) == 0 &&
+        ((reinterpret_cast<uintptr_t>(q.data_ptr()) | reinterpret_cast<uintptr_t>(k.data_ptr()) |
+          reinterpret_cast<uintptr_t>(v.data_ptr()) | reinterpret_cast<uintptr_t>(g.data_ptr()) |
+          reinterpret_cast<uintptr_t>(out.data_ptr()) | reinterpret_cast<uintptr_t>(init_ptr) |
+          reinterpret_cast<uintptr_t>(final_ptr)) & 15) == 0 &&
+        !std::getenv("PLA_FLASHKDA_TC02_CP_ASYNC_MERGE") &&
+        !std::getenv("PLA_FLASHKDA_TC02_REPAIR_CACHE") &&
+        !std::getenv("PLA_FLASHKDA_TC02_INVERSE_REPAIR") &&
+        !std::getenv("PLA_FLASHKDA_TC02_PREFIX_REPAIR")) {
+        const int tiles = int((int64_t(T_total) + 15LL * N) / 16);
+        const int error = flashkda::launch_ppukda_c16(*conditioned, stream, ws.data_ptr(), tiles);
+        TORCH_CHECK(error == int(hggcSuccess), "FlashKDA C16 launch failed: ", error);
+        c16_launches.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
     const bool small_stateful_grid =
         ((H == 4 && N == 1) || (N == 2 && (H == 4 || H == 6)))
         && T_total >= 896 && T_total <= 4096 && conditioned && !conditioned->value_guard
@@ -2875,6 +2904,7 @@ py::dict flashkda_cp_plan(int64_t T_total, int64_t H,
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("_c16_launch_count", [] { return c16_launches.load(std::memory_order_relaxed); });
     m.def("_cp_graph_owner_stats", &cp_graph_owner_stats);
     m.def("_cp_graph_owner_wait", [](uint64_t count, unsigned timeout_ms) {
         py::gil_scoped_release release;

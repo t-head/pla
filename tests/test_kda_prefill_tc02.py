@@ -71,6 +71,74 @@ def _assert_relative(actual, expected, dims):
     assert torch.all(error < .025), error
 
 
+@pytest.mark.parametrize("heads", [12, 16, 64, 96])
+def test_ppukda_c16_indexed_graph(monkeypatch, heads):
+    """Verify real launches, live offsets, strided projections and pool writes."""
+    from pla.prefill.flashkdapro import _C
+
+    if torch.cuda.get_device_properties(0).multi_processor_count != 39:
+        pytest.skip("C16 launch policy requires 39 CUs")
+    for key in list(os.environ):
+        if key.startswith("PLA_FLASHKDA_"):
+            monkeypatch.delenv(key)
+    torch.manual_seed(901)
+    tokens = 129
+    projections = (torch.randn(tokens, 3, heads, 128) * .2).bfloat16()
+    q, k, v = projections.cuda().unbind(1)
+    query, key = _normalize_qk(projections[:, 0], projections[:, 1])
+    gate = torch.full_like(q, -2.)
+    beta = torch.zeros(tokens, heads * 2, dtype=torch.bfloat16, device="cuda")[:, :heads]
+    decay = torch.exp(-5. * torch.sigmoid(torch.tensor(-2., dtype=torch.float64)))
+    alog = torch.zeros(heads, device="cuda")
+    bias = torch.zeros(heads, 128, device="cuda")
+    initial = torch.randn(7, heads, 128, 128) * .05
+    pool = initial.cuda()
+    out = torch.empty_like(v, memory_format=torch.contiguous_format)
+    layouts = [([0, 1, 2, 3, 123], [4, 1, 3, 0, 6], 0.),
+               ([96, 17, 1, 0, 15], [1, 6, 0, 2, 3], 100.)]
+    offsets = _offsets(layouts[0][0])
+    cu = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+    indices = torch.tensor(layouts[0][1], device="cuda", dtype=torch.int32)
+
+    def call():
+        flashkda_fwd(q, k, v, gate, beta, alog, bias, out, state_pool=pool,
+                     state_indices=indices, cu_seqlens=cu, raw_cu_seqlens=tuple(offsets))
+
+    before = _C._c16_launch_count()
+    call()
+    assert _C._c16_launch_count() == before
+    monkeypatch.setenv("PLA_FLASHKDA_TC02_C16", "1")
+    for override in ("PLA_FLASHKDA_CP_BV", "PLA_FLASHKDA_K2_NOWS",
+                     "PLA_FLASHKDA_TC02_CP_ASYNC_MERGE", "PLA_FLASHKDA_TC02_REPAIR_CACHE",
+                     "PLA_FLASHKDA_TC02_INVERSE_REPAIR", "PLA_FLASHKDA_TC02_PREFIX_REPAIR"):
+        monkeypatch.setenv(override, "32" if override.endswith("BV") else "1")
+        call()
+        monkeypatch.delenv(override)
+        assert _C._c16_launch_count() == before
+    call()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        call()
+    assert _C._c16_launch_count() == before + 2
+    for lengths, slots, logit in layouts:
+        current = _offsets(lengths)
+        cu.copy_(torch.tensor(current, dtype=torch.int32))
+        indices.copy_(torch.tensor(slots, dtype=torch.int32))
+        pool.copy_(initial)
+        out.fill_(float("nan"))
+        beta.fill_(logit)
+        graph.replay()
+        actual = pool.cpu()
+        weight = torch.sigmoid(torch.tensor(logit, dtype=torch.float64))
+        ref_out, ref_state = _reference(query, key, projections[:, 2].double(),
+                                         initial[slots], current, decay, weight)
+        _assert_relative(out.cpu().double(), ref_out, (0, 2))
+        _assert_relative(actual[slots].double(), ref_state, (2, 3))
+        untouched = set(range(7)) - {slot for slot, length in zip(slots, lengths) if length}
+        for slot in untouched:
+            assert torch.equal(actual[slot].view(torch.int32), initial[slot].view(torch.int32))
+
+
 def test_native_resident_precision_selector_is_removed():
     from pla.prefill.flashkdapro import _C
 
@@ -1088,10 +1156,20 @@ def test_orthogonal_prefix_preserves_fp32_state_projection(monkeypatch, indexed,
     check()
 
 
-@pytest.mark.parametrize("setting", [None, "0", "1"])
-def test_fp32_prefix_repair_configuration(monkeypatch, setting):
+@pytest.mark.parametrize("setting,c16", [(None, False), ("0", False), ("1", False), (None, True)])
+def test_fp32_prefix_repair_configuration(monkeypatch, setting, c16):
+    from pla.prefill.flashkdapro import _C
+
     monkeypatch.setenv("PLA_FLASHKDA_VALUE_GUARD", "0")
-    monkeypatch.setenv("PLA_FLASHKDA_TC02_INVERSE_REPAIR", "1")
+    if c16:
+        if torch.cuda.get_device_properties(0).multi_processor_count != 39:
+            pytest.skip("C16 launch policy requires 39 CUs")
+        for key in list(os.environ):
+            if key.startswith("PLA_FLASHKDA_"):
+                monkeypatch.delenv(key)
+        monkeypatch.setenv("PLA_FLASHKDA_TC02_C16", "1")
+    else:
+        monkeypatch.setenv("PLA_FLASHKDA_TC02_INVERSE_REPAIR", "1")
     if setting is None:
         monkeypatch.delenv("PLA_FLASHKDA_TC02_PREFIX_REPAIR", raising=False)
     else:
@@ -1131,7 +1209,10 @@ def test_fp32_prefix_repair_configuration(monkeypatch, setting):
         assert torch.isfinite(final).all()
 
     enabled = setting == "1"
+    before = _C._c16_launch_count() if c16 else None
     call()
+    if c16:
+        assert _C._c16_launch_count() == before + 1
     check(enabled)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):

@@ -32,7 +32,10 @@
 
 By default tc01 auto-routes between monolithic FLA and legacy by the frozen rules; FLA uses native packed,
 BT64, FP32 recurrence. ``PLA_FLASHKDA_TC01_IMPL=fla/legacy`` explicitly overrides the auto diversion;
-tc02 always keeps the original implementation. Decisions consume only host integers and tensor shapes; unknown/uncalibrated inputs or
+tc02 keeps its original default. Set PLA_FLASHKDA_TC02_C16=1 to try the
+experimental 39-CU C16 path on eligible FP32 state pairs, including indexed
+pools. Explicit schedule and repair controls retain their previous paths.
+Decisions consume only host integers and tensor shapes; unknown/uncalibrated inputs or
 a missing rule table always go to monolithic FLA, with no silent fallback on runtime errors.
 FLA only uses the monolithic AOT extension inside the wheel and never compiles at call time.
 

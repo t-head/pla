@@ -95,6 +95,25 @@ single-sequence 8K CP kernels for 6 and 12 value heads. Folded prefill uses
 FP32 coefficient preparation and CP transitions for long weak-decay
 recurrences. CP retains the full prefix history across segments.
 
+### Experimental M890P KDA prefill
+
+The FlashKDAPro extension includes an opt-in, chunkwise C16 implementation
+for 39-CU TC02. Set `PLA_FLASHKDA_TC02_C16=1` before the forward call or
+graph capture. Leave it unset to retain the default dispatch. Changing this
+setting requires recapturing existing graphs.
+
+Eligible calls use the existing TC02 conditioned path with 128-wide BF16
+activations, 16 or more physical tokens, a gate lower bound of -5 and FP32
+initial and final states. Aligned token-strided projections and in-place
+indexed state pools are supported. Checkpoint tracking, conflicting views,
+explicit schedule or repair overrides and unsupported layouts keep their
+existing paths. Launch errors propagate. The private
+`_C._c16_launch_count()` counts host launches, including capture, once
+per eligible call. Replays do not increment it.
+
+The [C16 validation guide](docs/kda_c16.md) describes reference checks
+and cross-wheel measurements.
+
 ### KDA prefill state precision
 
 TC02 KDA prefill retains an FP32 master state. BF16 inputs and BF16 MMA operands
