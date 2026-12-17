@@ -1652,15 +1652,17 @@ def calc_cp_seqs(
                 raise RuntimeError("positive CP metadata cold miss must be warmed before capture")
     with metadata_upload(device, native_owner):
         if use_cp:
+            # correct_h0 only consumes transitions with a successor in the same request.
+            skip_terminal = raw_batch > 1
+            if folded_prefill:
+                # Folded prepare already omits the last grid slot. Keep its tuned policy.
+                skip_terminal = mixed_decode_prefill and (
+                    raw_batch >= 32 or (raw_batch == 16 and max_seqlen >= 28 * 1024))
             segment_chunks = [
+                0 if skip_terminal and ht_mask[i] else
                 _cdiv(cp_cu_seqlens[i + 1] - cp_cu_seqlens[i], chunk_size)
                 for i in range(num_cp_segments)
             ]
-            if mixed_decode_prefill and (raw_batch >= 32 or
-                    (raw_batch == 16 and max_seqlen >= 28 * 1024)):
-                # Final and unsplit segments do not produce a carry for another segment.
-                segment_chunks = [0 if ht_mask[i] else chunks
-                                  for i, chunks in enumerate(segment_chunks)]
             warmup_metadata = (
                 metadata_tensor([c for c in segment_chunks for _ in range(H)],
                                 torch.int32, device, native_owner).view(num_cp_segments, H),

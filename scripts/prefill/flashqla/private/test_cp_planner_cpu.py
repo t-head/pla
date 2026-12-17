@@ -1012,21 +1012,31 @@ class Tc02RealGatePlannerTest(unittest.TestCase):
                     self.assertEqual(plan[3].tolist().count(batch - 1),
                                      plan[2][-1] - plan[2][-2])
 
-    def test_tc02_mixed_terminal_warmup_preserves_predecessors(self):
+    def test_tc02_terminal_warmup_preserves_predecessors(self):
+        cases = [
+            (16, (8744, 7208), False, True),
+            (16, (8744, 200, 7208), False, True),
+            (16, (1, 8744, 7208), False, True),
+            (8, (6758, 9626), True, False),
+        ]
         for batch, length in ((16, 28672), (16, 31800), (32, 8192), (64, 31800)):
-            with self.subTest(batch=batch, length=length), mock.patch.object(
+            lengths = (1,) * (batch - 1) + (length,)
+            cases.extend((8, lengths, folded, True) for folded in (False, True))
+        for heads, lengths, folded, skip_terminal in cases:
+            with self.subTest(heads=heads, lengths=lengths, folded=folded), mock.patch.object(
                 cp, "_device_execution_model", side_effect=self._tc02_device_model
             ):
                 plan = cp.calc_cp_seqs(
-                    self._cu(*([1] * (batch - 1) + [length])), 32, 8, num_k_heads=2)
+                    self._cu(*lengths), 32, heads, num_k_heads=2, folded_prefill=folded)
                 self.assertTrue(plan[0])
-                offsets, _, _, terminal = [value.tolist() for value in plan[1:]]
+                offsets, r2c, _, terminal = [value.tolist() for value in plan[1:]]
                 warmup, fallback = [value.tolist() for value in plan.warmup_metadata]
-                self.assertEqual(sum(terminal), batch)
+                self.assertEqual(sum(terminal), len(lengths))
+                self.assertEqual([i + 1 for i, last in enumerate(terminal) if last], r2c[1:])
                 for i, (start, end) in enumerate(zip(offsets, offsets[1:])):
-                    expected = 0 if terminal[i] else (end - start + 31) // 32
-                    self.assertEqual(warmup[i], [expected] * 8)
-                    self.assertEqual(fallback[i], [1] * 8)
+                    expected = 0 if skip_terminal and terminal[i] else (end - start + 31) // 32
+                    self.assertEqual(warmup[i], [expected] * heads)
+                    self.assertEqual(fallback[i], [1] * heads)
 
     def test_tc02_mixed_long_geometry_keeps_measured_scope(self):
         for batch, length in ((16, 28671), (16, 32769), (8, 31800), (32, 31800)):
