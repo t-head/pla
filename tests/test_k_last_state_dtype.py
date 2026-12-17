@@ -231,6 +231,25 @@ def test_gdn_verify_four_replay(batch, heads, value_heads, padded_inputs):
         assert torch.all(cache[:, 4:] == -7)
 
 
+@pytest.mark.parametrize("sanity", ["0", "1"])
+@torch.inference_mode()
+def test_gdn_verify_four_pool_sized_scratch_map(monkeypatch, sanity):
+    monkeypatch.setenv("PLA_SANITY_CHECK", sanity)
+    args, _, lengths, slots, scratch = make_case(
+        torch.float32, torch.bfloat16, False, "verify", H=2, HV=16, B=3, padded=False,
+    )
+    args["initial_state_source"] = args["initial_state_source"].contiguous()
+    # The unused pool entry deliberately duplicates an active writer.
+    args["intermediate_state_indices"] = F.pad(
+        args["intermediate_state_indices"], (0, 1), value=scratch[0],
+    )
+    expected, state, checkpoints = reference(args, lengths, slots, scratch)
+    actual = forward(**args)
+    torch.testing.assert_close(actual, expected, atol=1e-3, rtol=1e-2)
+    torch.testing.assert_close(args["intermediate_states_buffer"], checkpoints, atol=2e-3, rtol=8e-3)
+    assert torch.equal(args["initial_state_source"], state)
+
+
 @pytest.mark.parametrize("defect,reason", [
     ("live_alias", "must not overlap"),
     ("output_alias", "must be disjoint"),

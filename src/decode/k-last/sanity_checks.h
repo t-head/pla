@@ -261,14 +261,16 @@ inline void sanity_k_last_inputs(
     if (is_kda && mtp)
         c.check(reinterpret_cast<uintptr_t>(dt_bias.data_ptr()) % 16 == 0, "MTP KDA dt_bias requires 16-byte alignment");
     c.check(!parent || (cache && cache_indices && is_sglang), "parent tree requires the SGLang intermediate cache");
-    // MTP can load the cache index even on vLLM paths, so supplied metadata
-    // must have the native int32 [B] ABI. Cache payload is only consumed by
-    // SGLang with indices; absent indices leave cache_idx=-1 in the kernel.
+    // MTP can read cache indices even on vLLM paths. SGLang GDN verification
+    // may supply a pool-sized map, of which only the first B entries are read.
     if (cache_indices) {
         c.tensor(*cache_indices, "intermediate_state_indices");
+        const bool pool_map = is_sglang && !is_kda && disable_state_update && cache.has_value();
         c.check(cache_indices->scalar_type() == at::kInt && cache_indices->dim() == 1 &&
-                cache_indices->numel() == B && cache_indices->is_contiguous(),
-                "intermediate_state_indices must be contiguous int32 [B]");
+                cache_indices->is_contiguous() &&
+                (pool_map ? cache_indices->numel() >= B : cache_indices->numel() == B),
+                "intermediate_state_indices must be contiguous int32 with ",
+                pool_map ? "at least " : "exactly ", B, " entries");
     }
     const bool cache_payload_used = cache && cache_indices && is_sglang;
     int64_t cache_requests = 0;

@@ -89,7 +89,8 @@ state and checkpoint pools. It supports 2, 4, 8 or 16 local Q/K heads with
 
 For a batch of B requests, allocate space for 4 × B packed tokens and pass
 contiguous int32 offsets of length B + 1. Each request may contain zero
-through four active tokens. Use one int32 index per request for each pool.
+through four active tokens. Pass B live indices and at least B scratch indices
+as contiguous int32 vectors. Only the first B scratch indices are used.
 Requests can share live state. Give each active writer a unique scratch slot
 in a separate buffer shaped `[slots, steps, HV, 128, 128]` with at least four
 steps. The caller commits the accepted prefix. Tree verification and vLLM

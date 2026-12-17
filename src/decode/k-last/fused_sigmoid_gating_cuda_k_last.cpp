@@ -496,10 +496,14 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last(
         check_verify_buffers(o, *intermediate_states_buffer,
                              {&q, &k, &v, &a, &b, &dt_bias, &A_log, &*initial_state_source,
                               &*cu_seqlens, &*initial_state_indices, &*intermediate_state_indices});
-        for (const auto* ids : {&*initial_state_indices, &*intermediate_state_indices})
-            TORCH_CHECK(ids->dim() == 1 && ids->is_contiguous() && ids->numel() == B &&
-                        ids->scalar_type() == at::kInt,
-                        "GDN verify requires one contiguous slot index per request (int32)");
+        const auto slot_vector = [](const torch::Tensor& ids) {
+            return ids.dim() == 1 && ids.is_contiguous() && ids.scalar_type() == at::kInt;
+        };
+        // SGLang can reuse a pool-sized scratch map. Only its first B entries
+        // belong to this batch, whereas live slots are request-local.
+        TORCH_CHECK(slot_vector(*initial_state_indices) && initial_state_indices->numel() == B &&
+                    slot_vector(*intermediate_state_indices) && intermediate_state_indices->numel() >= B,
+                    "GDN verify requires one contiguous slot index per request (int32)");
         check_verify_gate(a, a.dim() == 4 ? 1 : a.dim() - 2, 4 * B, HV);
         check_verify_gate(b, b.dim() - 2, 4 * B, HV);
         TORCH_CHECK(intermediate_states_buffer->size(1) >= 4,
