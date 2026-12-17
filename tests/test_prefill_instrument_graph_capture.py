@@ -130,7 +130,10 @@ def check_records(text, family, show):
         prefix = "[KDA]:[P][3,200]" if family.startswith("kda") else "[GDN]:[P][3,200]"
         assert eager[0].startswith(prefix) and capture[0].startswith(prefix), text
         assert "cu_seqlens_q:[0,17,17,65]" in eager[0], text
-        assert "cu_seqlens_q:" not in capture[0], text
+        if family.startswith("kda"):
+            assert "cu_seqlens_q:[0,17,17,65]" in capture[0], text
+        else:
+            assert "cu_seqlens_q:" not in capture[0], text
 
 
 def main():

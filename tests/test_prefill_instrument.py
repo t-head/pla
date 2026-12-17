@@ -163,6 +163,24 @@ int main(int argc, char** argv) {
     setenv("PPU_LIB_PERF_INSTRUMENT", perf ? "0" : "1", 1);
     setenv("PPU_LIB_SHOW_PARAMS", show ? "0" : "1", 1);
     at::Tensor cu{{0, 17, 17, 49}};
+    const std::vector<int64_t> raw{0, 17, 17, 49};
+    if (is_kda) {
+        auto kda = [&](const std::vector<int64_t>& host) {
+            return generate_ut_tag(3, 64, 128, 128, 12, 12, "bf16", true,
+                                   &cu, -3.0f, true, "", -1, &host);
+        };
+        assert(kda(raw).find("cu_seqlens_q:[0,17,17,49]") != std::string::npos);
+        assert(kda({0, 17, 49}).empty());
+        assert(kda({1, 17, 17, 49}).empty());
+        assert(kda({0, 17, 16, 49}).empty());
+        assert(kda({0, 17, 17, 65}).empty());
+        assert(copies == 0 && queries == 0);
+        if (!show) {
+            pla::instrument::PrefillRange missing(
+                3, 64, 128, 128, 12, 12, "bf16", true, &cu);
+            assert(depth == 0 && pushes == 0 && copies == 0 && queries == 0);
+        }
+    }
     const int batch = fixed ? 1 : 3;
     const int heads = is_kda ? 12 : 2;
     std::ostringstream sink;
@@ -170,7 +188,7 @@ int main(int argc, char** argv) {
     try {
         const pla::instrument::PrefillRange range(
             batch, 64, 128, 128, heads, 12, "bf16", is_kda,
-            fixed ? nullptr : &cu, -3.0f);
+            fixed ? nullptr : &cu, -3.0f, "", is_kda && !fixed ? &raw : nullptr);
         assert(depth == int(perf));
         if (perf) {
             assert(last_tag.find(is_kda ? "[KDA]:[P][" : "[GDN]:[P][") == 0);
@@ -179,7 +197,7 @@ int main(int argc, char** argv) {
             assert(last_tag.find("dtype:bf16") != std::string::npos);
             assert((last_tag.find("gate_lower_bound:-3.0") != std::string::npos) == is_kda);
             if (fixed) assert(last_tag.find("cu_seqlens_q:[0,64]") != std::string::npos);
-            else if (show && capture_mode == 0)
+            else if (is_kda || (show && capture_mode == 0))
                 assert(last_tag.find("cu_seqlens_q:[0,17,17,49]") != std::string::npos);
             else assert(last_tag.find("cu_seqlens_q:") == std::string::npos);
         }
@@ -190,13 +208,13 @@ int main(int argc, char** argv) {
     }
     std::cout.rdbuf(saved);
     assert(depth == 0 && pushes == int(perf) && pops == int(perf));
-    assert(copies == int(show && !fixed && capture_mode == 0));
-    assert(queries == int(show && !fixed));
+    assert(copies == int(show && !is_kda && !fixed && capture_mode == 0));
+    assert(queries == int(show && !is_kda && !fixed));
     assert(sink.str().empty() == !show);
     if (show) {
         assert(sink.str().find(is_kda ? "[KDA]:[P][" : "[GDN]:[P][") == 0);
         assert((sink.str().find("cu_seqlens_q:") != std::string::npos) ==
-               (fixed || capture_mode == 0));
+               (fixed || is_kda || capture_mode == 0));
     }
 }
 '''
@@ -256,12 +274,13 @@ class PrefillInstrumentTests(unittest.TestCase):
         for family in ("gdn", "gdn-packed", "kda-legacy", "kda-fla"):
             prefix = "[KDA]:[P][3,200]" if family.startswith("kda") else "[GDN]:[P][3,200]"
             tag = prefix + "op:head_dim_qk:128,dtype:bf16"
+            captured = tag + (",cu_seqlens_q:[0,17,17,65]" if family.startswith("kda") else "")
             text = (f"@@PHASE eager\n{tag},cu_seqlens_q:[0,17,17,65].\n"
-                    f"@@PHASE capture\n{tag}.\n@@PHASE replay\n@@PHASE end\n")
+                    f"@@PHASE capture\n{captured}.\n@@PHASE replay\n@@PHASE end\n")
             module.check_records(text, family, True)
             module.check_records("@@PHASE eager\n@@PHASE capture\n@@PHASE replay\n@@PHASE end\n",
                                  family, False)
-            for invalid in (text.replace(f"{tag}.", f"{tag},cu_seqlens_q:[0,72]."),
+            for invalid in (text.replace(f"{captured}.", f"{tag},cu_seqlens_q:[0,72]."),
                             text.replace("@@PHASE replay\n", f"@@PHASE replay\n{tag}.\n"),
                             text.replace("@@PHASE end\n", "")):
                 with self.assertRaises(AssertionError):

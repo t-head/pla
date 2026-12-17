@@ -173,7 +173,7 @@ inline __attribute__((visibility("hidden"))) int show_params() {
 // varlen input.  Dedicated prefill APIs pass force_prefill=true; a fixed-length
 // single-sequence call with no cu_seqlens is then represented as [0,T].
 //
-// Under graph capture the offsets are unreadable (see
+// Under graph capture device-only offsets are unreadable (see
 // op_forge_stream_is_capturing) and are left out: the record then carries only
 // the shapes, which is exactly right for the captured decode step and merely
 // incomplete for anything else.
@@ -185,7 +185,8 @@ static inline std::string generate_ut_tag(
     float gate_lower_bound = -5.0f,
     bool force_prefill = false,
     const std::string& ssm_dtype = "",
-    int64_t packed_tokens = -1
+    int64_t packed_tokens = -1,
+    const std::vector<int64_t>* kda_offsets = nullptr
 ) {
     const auto& metadata = pla::instrument::gdn_metadata();
     std::vector<int64_t> offsets;
@@ -206,7 +207,15 @@ static inline std::string generate_ut_tag(
                 if (host[i] != static_cast<int64_t>(i) * T) return {};
         }
     }
-    if (!is_kda && force_prefill && metadata.second.size() == static_cast<size_t>(B + 1)
+    if (is_kda && force_prefill && have_cu_seqlens && kda_offsets) {
+        // Trusted host mirror. Empty requests and a padded launch tail are valid.
+        if (B <= 0 || kda_offsets->size() != static_cast<size_t>(B) + 1 ||
+            kda_offsets->front() != 0 || kda_offsets->back() > T ||
+            !std::is_sorted(kda_offsets->begin(), kda_offsets->end())) return {};
+        offsets = *kda_offsets;
+    } else if (is_kda && force_prefill && have_cu_seqlens && !read_offsets) {
+        return {};
+    } else if (!is_kda && force_prefill && metadata.second.size() == static_cast<size_t>(B + 1)
             && metadata.second.front() == 0 && metadata.second.back() <= T
             && std::is_sorted(metadata.second.begin(), metadata.second.end())) {
         offsets = metadata.second;
