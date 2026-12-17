@@ -68,7 +68,11 @@
 #endif
 #ifdef FF_BODY_FOLDED
   const int seq_idx = folded_sequence;
+#ifdef FF_BODY_PREPARE
   const int head_idx = blockIdx.y;
+#else
+  const int head_idx = folded_head;
+#endif
 #elif defined(FF_BODY_HEAD_MAJOR)
   const int seq_idx  = blockIdx.y;
   const int head_idx = blockIdx.x;
@@ -225,6 +229,10 @@
   const int dv_base = Geometry::dv_base(prepare_task, gid);
   const int FF_VBASE = Geometry::v_base(gid);
   constexpr int FF_VPITCH = Geometry::VPitch;
+  constexpr bool vector_v = FF_REG_CHAIN && FF_GEMM_REORDER &&
+                            !FF_PREPARE_MODE && Hg_TPL == 16 &&
+                            (H_TPL == 32 || H_TPL == 48 || H_TPL == 128);
+  static_assert(!vector_v || (FF_CS == 32 && FF_VPITCH == 64 && FF_DVH == 64 && NGRP == 1));
   constexpr int AElements = Geometry::AElements;
   const int v_load_offset = dv_base - FF_VBASE;
 #else
@@ -236,7 +244,7 @@
 
   auto preload = [&](int count, int start, int slot, int warp, int lane) {
 #ifdef FF_BODY_FOLDED
-    folded_preload_chunks<Element, Hg, NGRP, FF_PREPARE_MODE>(
+    folded_preload_chunks<Element, Hg, NGRP, FF_PREPARE_MODE, vector_v>(
         count, start, slot, seq_end, warp, lane, Q_all, K_all, V_all, A_all, g_all,
         q, k, v, a, g, beta, kv_head_idx, head_idx, v_token_stride,
         compute_mt, num_tokens, v_load_offset);
@@ -447,7 +455,7 @@
       // the single flat group and drain immediately.
       if (tx == 0) {
 #ifdef FF_BODY_FOLDED
-        folded_load_tail<Element, FF_PREPARE_MODE, FF_VPITCH>(
+        folded_load_tail<Element, FF_PREPARE_MODE, FF_VPITCH, vector_v>(
             K_buf, V_buf, Q_buf, A_buf, g_buf, q, k, v, a, g, beta, Hg, kv_head_idx,
             head_idx, v_token_stride, num_tokens, v_load_offset, chunk_start, actual, compute_mt);
 #else
@@ -771,6 +779,20 @@
     // layouts are identical, so h^T, W^T and Vd^T become the next GEMM's A
     // fragments with lane-local packing and no cross-lane shuffle.
 
+    uint32_t v_frag[FF_CS / 16][4];
+    if constexpr (vector_v) {
+      // A fragment of V^T. Each warp owns 16 DV rows and reads two 16-token tiles.
+      using VLoad = cute::PPU0015_TSM_LD_SWZL<
+          typename fq::ElementTraits<Element>::CuteType, 32, 32,
+          /*Swap=*/false, /*Trans=*/true, /*InstNum=*/2>;
+      const int warp_v = l / 32;
+      CUTE_UNROLL
+      for (int n = 0; n < FF_CS / 16; ++n) {
+        VLoad::copy(v_frag[n],
+                    reinterpret_cast<void*>(fq::ff_swzl_read_base<Element>(V_buf)),
+                    16 * n, (warp_v % 2) * 16, warp_v / 2, 0);
+      }
+    }
 #if defined(FLASHQLA_ARCH_150) && defined(FF_VD_INPLACE)
     if constexpr (ff_early_qk) {
     } else
@@ -836,10 +858,21 @@
           int dv0 = cute::get<0>(crd0), cs0 = cute::get<1>(crd0);
           int dv1 = cute::get<0>(crd1), cs1 = cute::get<1>(crd1);
 #ifdef FF_BODY_FOLDED
-          const float w0 = folded_residual<Element, FF_PREPARE_MODE>(
-              V_buf, cs0 * FF_VPITCH + FF_VBASE + dv0, g_exp[cs0], rU(2 * i, 0, kt), compute_mt);
-          const float w1 = folded_residual<Element, FF_PREPARE_MODE>(
-              V_buf, cs1 * FF_VPITCH + FF_VBASE + dv1, g_exp[cs1], rU(2 * i + 1, 0, kt), compute_mt);
+          float w0, w1;
+          if constexpr (vector_v) {
+            const uint32_t packed_v = v_frag[kt][i];
+            const float v0 = fq::element_to_float<Element>(
+                fq::element_from_bits16<Element>(fq::get_b16_from_pack(packed_v, 0)));
+            const float v1 = fq::element_to_float<Element>(
+                fq::element_from_bits16<Element>(fq::get_b16_from_pack(packed_v, 1)));
+            w0 = v0 - g_exp[cs0] * rU(2 * i, 0, kt);
+            w1 = v1 - g_exp[cs1] * rU(2 * i + 1, 0, kt);
+          } else {
+            w0 = folded_residual<Element, FF_PREPARE_MODE>(
+                V_buf, cs0 * FF_VPITCH + FF_VBASE + dv0, g_exp[cs0], rU(2 * i, 0, kt), compute_mt);
+            w1 = folded_residual<Element, FF_PREPARE_MODE>(
+                V_buf, cs1 * FF_VPITCH + FF_VBASE + dv1, g_exp[cs1], rU(2 * i + 1, 0, kt), compute_mt);
+          }
 #else
           float w0 = fq::element_to_float<Element>(
 #if defined(FLASHQLA_ARCH_100)

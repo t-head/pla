@@ -1429,6 +1429,21 @@ def folded_prefill_reference(q, k, v, g, beta, offsets, initial_state):
         for h, hg in sorted(SUPPORTED_HEAD_CONFIGS)
     ]
     + [
+        (*case, heads, 16)
+        for heads in (32, 48, 128)
+        for case in [
+            ((512,), 512, True, True, True),
+            ((511,), 511, True, True, False),
+            ((257, 767), 1024, True, True, True),
+            ((256, 256), 512, True, True, True),
+            ((255, 256), 511, True, True, False),
+            ((1,) * 7 + (2041,), 2048, True, True, heads == 48),
+            ((1, 1, 511, 511), 1024, True, True, True),
+            ((4095, 4097), 8192, True, True, True),
+            ((32768,), 32768, True, True, True),
+        ]
+    ]
+    + [
         ((32749,), 32768, True, True, False, 12, 4),
         ((32749,), 32768, False, True, True, 12, 4),
         ((4095, 8192), 12288, True, True, False, 32, 8),
@@ -1674,7 +1689,69 @@ def test_folded_cp_keeps_small_segment_decays(folded_precision, heads, qk_heads,
     assert torch.all(pool[[0, 2]] == 1)
 
 
-@pytest.mark.parametrize("heads,qk_heads", [(24, 8), (12, 4)])
+@torch.inference_mode()
+def test_folded_inverse_requires_coefficients(folded_precision):
+    from pla.prefill.flashqla import _C
+
+    k = torch.zeros(1, 32, 16, D, device="cuda", dtype=torch.bfloat16)
+    v = torch.zeros(1, 32, 32, D, device="cuda", dtype=k.dtype)
+    g = torch.zeros(1, 32, 32, device="cuda")
+    cu = torch.tensor([0, 32], device="cuda", dtype=torch.int32)
+    chunks = torch.zeros(1, 2, device="cuda", dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="two-stage folded solve requires A"):
+        _C.folded_coefficients(k, k, g, g, cu, chunks, 1.0, precise=False, export_inverse=False)
+    inverse = torch.empty(1, 32, 32, 0, device="cuda", dtype=k.dtype)
+    warmup = torch.ones(1, device="cuda", dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="prepare_h expects A|PLA_SANITY_CHECK"):
+        _C.prepare_h(k, v, inverse, g, g, cu, warmup, 32, 16)
+
+
+@pytest.mark.parametrize("heads", [32, 48, 128])
+@torch.inference_mode()
+def test_folded_inference_skips_inverse(folded_precision, heads, monkeypatch):
+    from pla.prefill.flashqla import _C
+
+    torch.manual_seed(20261216)
+    tokens = 1024
+    offsets = (0, 257, tokens)
+    cu = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+    slots = torch.tensor([3, 1], device="cuda", dtype=torch.int32)
+    pool = torch.randn(4, heads, D, D, device="cuda") * 0.01
+    initial = pool.clone()
+    qkv = torch.randn(tokens, (32 + heads) * D, dtype=torch.bfloat16, device="cuda")
+    a, b = torch.randn(tokens, 2 * heads, device="cuda", dtype=qkv.dtype).chunk(2, dim=1)
+    alog = torch.linspace(-4, -2, heads, device="cuda")
+    widths = []
+    prepare = _C.folded_coefficients
+
+    def record(*args, **kwargs):
+        inverse, coefficients = prepare(*args, **kwargs)
+        widths.append(inverse.size(-1))
+        return inverse, coefficients
+
+    monkeypatch.setattr(_C, "folded_coefficients", record)
+
+    def run(inference):
+        return gdn_prefill_packed_qkv_fwd(
+            qkv, a, b, alog, torch.zeros_like(alog), cu, num_qk_heads=16, num_v_heads=heads,
+            initial_state=pool, initial_state_indices=slots, raw_cu_seqlens=offsets,
+            is_inference=inference, output_final_state=True,
+        )
+
+    legacy = run(False)
+    assert legacy[1].shape == (1, tokens, heads, 32)
+    assert torch.isfinite(legacy[1]).all()
+    expected_pool = pool.clone()
+    pool.copy_(initial)
+    result = run(True)
+    assert widths == [32, 0]
+    assert all(result[i].numel() == 0 for i in (0, 1, 3, 4))
+    assert torch.equal(result[2], legacy[2])
+    assert torch.equal(pool, expected_pool)
+    assert torch.equal(pool[::2], initial[::2])
+
+
+@pytest.mark.parametrize("heads,qk_heads", [(24, 8), (12, 4), (32, 16), (48, 16), (128, 16)])
 @torch.inference_mode()
 def test_folded_packed_weak_gate_decay(folded_precision, heads, qk_heads):
     tokens = 32768
@@ -1866,3 +1943,75 @@ def test_large_repair_preserves_live_initial_state(folded_precision, monkeypatch
     assert torch.equal(actual[2], expected[2])
     assert torch.equal(actual[4], expected[4])
     assert torch.equal(actual_pool, expected_pool)
+
+
+@pytest.mark.parametrize("tokens,expected_folded", [(1023, False), (1024, True), (8193, True), (32768, True)])
+@torch.inference_mode()
+def test_qwen4_zero_start_prefill(folded_precision, tokens, expected_folded):
+    from pla.prefill.flashqla.ops import flashqla_cute as native
+
+    torch.manual_seed(1712)
+    q = torch.randn(1, tokens, 16, D, device="cuda", dtype=torch.bfloat16) * 0.1
+    k = torch.randn_like(q)
+    v = torch.randn(1, tokens, 32, D, device="cuda", dtype=q.dtype) * 0.1
+    g = F.logsigmoid(torch.randn(1, tokens, 32, device="cuda")) / 16
+    g[..., ::4] = 0
+    beta = torch.randn_like(g).sigmoid()
+    offsets = (0, tokens)
+    cu = torch.tensor(offsets, dtype=torch.int32, device="cuda")
+    with patch.object(native, "folded_coefficients", wraps=native.folded_coefficients) as solve:
+        result = chunk_gated_delta_rule_fwd(
+            q, k, v, g, beta, cu_seqlens=cu, raw_cu_seqlens=offsets,
+            normalize_qk=True, is_inference=True,
+        )
+    assert solve.call_count == int(expected_folded)
+    assert all(result[i].numel() == 0 for i in (0, 1, 3, 4))
+    h0 = torch.zeros(1, 32, D, D, device="cuda")
+    expected, _ = folded_prefill_reference(q, k, v, g, beta, offsets, h0)
+    assert_folded_close(result[2], expected)
+
+
+@pytest.mark.parametrize("raw", [False, True])
+@torch.inference_mode()
+def test_qwen4_packed_repair(folded_precision, raw):
+    from pla.prefill.flashqla.ops import flashqla_cute as native
+
+    # A short first row and unaligned sequence boundaries exercise ownership
+    # of 32-token windows that straddle multiple requests.
+    offsets = (0, 3, 1025, 3071, 8192)
+    tokens = offsets[-1]
+    torch.manual_seed(20261217)
+    cu = torch.tensor(offsets, dtype=torch.int32, device="cuda")
+    slots = torch.tensor([6, 1, 4, 2], dtype=torch.int32, device="cuda")
+    pool = torch.randn(8, 32, D, D, device="cuda") * 0.02
+    initial = pool.clone()
+    qkv = torch.randn(tokens, 64 * D, device="cuda", dtype=torch.bfloat16) * 0.1
+    q, k, v = [x.view(1, tokens, -1, D) for x in qkv.split([16 * D, 16 * D, 32 * D], -1)]
+    a, b = torch.randn(tokens, 64, device="cuda", dtype=qkv.dtype).chunk(2, dim=1)
+    b[1024, 2] = 60
+    b[3071, 5] = 60
+    alog = torch.full((32,), -3.0, device="cuda")
+    bias = torch.randn_like(alog)
+    g = (-alog.exp() * F.softplus(a.float() + bias))[None].contiguous()
+    beta = b.float().sigmoid()[None].contiguous()
+    common = dict(initial_state=pool, initial_state_indices=slots,
+                  raw_cu_seqlens=offsets, is_inference=True)
+    with patch.object(native, "_precision_repair", wraps=native._precision_repair) as repair:
+        if raw:
+            result = gdn_prefill_packed_qkv_fwd(
+                qkv, a, b, alog, bias, cu, num_qk_heads=16, num_v_heads=32, **common,
+            )
+        else:
+            result = chunk_gated_delta_rule_fwd(
+                q.contiguous(), k.contiguous(), v.contiguous(), g, beta,
+                cu_seqlens=cu, normalize_qk=True, **common,
+            )
+    assert repair.call_args.kwargs["live_initial"] is pool
+    flags = repair.call_args.kwargs["flags"]
+    assert flags[0].all() and flags[1, 1] and flags[3, 2] and not flags[2].any()
+    expected, final = folded_prefill_reference(
+        q, k, v, g, beta, offsets, initial[slots].transpose(-1, -2).contiguous(),
+    )
+    assert_folded_close(result[2], expected)
+    assert_folded_close(pool[slots], final.transpose(-1, -2))
+    assert torch.equal(pool[[0, 3, 5, 7]], initial[[0, 3, 5, 7]])

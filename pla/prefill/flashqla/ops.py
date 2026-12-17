@@ -527,10 +527,17 @@ def chunk_gated_delta_rule_fwd(
     force_precision = os.environ.get("PLA_FLASHQLA_FORCE_PRECISION_REPAIR") == "1"
     folded_max_local_chunks = None
     complete_layout = valid_num_tokens == num_tokens
+    # The folded scan initializes its register tile to zero when both state
+    # pointers are null. This route neither reads nor returns a pool.
+    folded_zero_start = (
+        is_inference and initial_state is None and not output_final_state
+        and state_dtype == torch.float32 and not use_raw_gating and normalize_qk
+        and (H, Hg) == (32, 16) and batch == 1 and complete_layout
+        and 1024 <= num_tokens <= 32768)
     if (os.environ.get("PLA_FLASHQLA_TC02_FOLDED", "1") != "0"
             and not direct_precision and not force_precision
-            and q.dtype == torch.bfloat16 and indexed_state
-            and initial_state.dtype == torch.float32
+            and q.dtype == torch.bfloat16 and state_dtype == torch.float32
+            and (indexed_state or folded_zero_start)
             and overlap_warmup_threshold is None and not force_tc01_cp_candidate
             and (normalize_qk or (q.is_contiguous() and k.is_contiguous()))
             and (not use_raw_gating or auto_cp and complete_layout)
@@ -664,8 +671,12 @@ def chunk_gated_delta_rule_fwd(
                          and max(lengths) <= 384 and 1 <= prefill_rows <= 7)
             tc02_live_pnd = (min(lengths) > 0 and 2 * decode_rows >= batch
                              and (long_pnd or short_pnd))
+        # The folded writer skips heads selected for repair. Reading those
+        # heads in place avoids a state-sized snapshot for packed requests.
+        folded_live = (use_folded and indexed_state and complete_layout
+                       and (H, Hg) == (32, 16) and 1024 <= num_tokens <= 32768 and batch <= 32)
         if (initial_state is not None and not force_precision and not direct_precision
-                and (tc01_live_indexed or tc02_live_pnd
+                and (folded_live or tc01_live_indexed or tc02_live_pnd
                      or batch * H * DK * DV * 4 > _MAX_REPAIR_SNAPSHOT_BYTES)):
             # Fast kernels skip selected heads. Their original state remains
             # available to FP64 repair even if the other heads update in place.
@@ -736,7 +747,8 @@ def chunk_gated_delta_rule_fwd(
     coefficients = None
     if use_folded:
         A, coefficients = flashqla_cute.folded_coefficients(
-            q, k, beta, g_cum_32, cu32, chunk_indices, float(scale), precise_folded)
+            q, k, beta, g_cum_32, cu32, chunk_indices, float(scale), precise_folded,
+            export_inverse=not (is_inference and precise_folded and Hg == 16 and H in (32, 48, 128)))
     elif packed_mode == 1:
         A, pg, ag, exp, rev = flashqla_cute._packed_coefficients_tc01(
             q, k, beta, g_cum_32, cu32, chunk_indices, H, float(scale))
@@ -771,7 +783,7 @@ def chunk_gated_delta_rule_fwd(
             tc01_packed_raw_gate=use_raw_gating,
             folded_prefill=use_folded,
             folded_max_local_chunks=folded_max_local_chunks or 0,
-        ) if auto_cp else None
+        ) if auto_cp and not (folded_zero_start and use_folded) else None
     )
 
     # Step 3: CP decision + state reconstruction. The established path computes

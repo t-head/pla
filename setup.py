@@ -175,6 +175,7 @@ if "pla.decode" in NAMESPACES:
         # host-only: no device code, so g++ compiles it and it may keep using torch
         'src/decode/k-last/fused_sigmoid_gating_cuda_k_last.cpp',
         'src/decode/k-last/fused_sigmoid_gating_cuda_k_last_packed.cpp',
+        'src/decode/k-last/gdn_verify.cu',
         'src/decode/k-last/fused_kda_decode_kernel_ref.cu',
         # host halves of the two TUs above: they hold the tensor unpacking, which
         # cannot live in a device TU compiled against the native headers

@@ -137,6 +137,18 @@ inline void sanity_token_rows(const pla::sanity::Context& c,
             name, " addressing exceeds the kernel's int32 offset domain");
 }
 
+// Only the general and tunable kernels use vector loads for Q/K/V.
+// Verify-4 reads individual BF16 elements from potentially padded rows.
+inline void sanity_k_last_vector_alignment(const torch::Tensor& q, const torch::Tensor& k,
+                                           const torch::Tensor& v) {
+    const pla::sanity::Context c("k_last", q);
+    if (!c) return;
+    for (const auto* t : {&q, &k, &v})
+        c.check(reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 == 0 &&
+                (t->stride(1)*t->element_size()) % 16 == 0,
+                "q/k/v bases and token strides require 16-byte alignment");
+}
+
 inline void sanity_k_last_inputs(
     const torch::Tensor& A_log, const torch::Tensor& a, const torch::Tensor& dt_bias,
     float softplus_beta, float softplus_threshold,
@@ -176,10 +188,6 @@ inline void sanity_k_last_inputs(
     sanity_token_rows(c, q, "q", 1, H*K, tokens);
     sanity_token_rows(c, k, "k", 1, H*K, tokens);
     sanity_token_rows(c, v, "v", 1, HV*V, tokens);
-    for (const auto* t : {&q, &k, &v})
-        c.check(reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 == 0 &&
-                (t->stride(1)*t->element_size()) % 16 == 0,
-                "q/k/v bases and token strides require 16-byte alignment");
     const int a_axis = a.dim() == 4 ? 1 :
         (is_kda && a.dim() == 3 && a.size(1) == HV && a.size(2) == K ? 0 : a.dim()-2);
     sanity_token_rows(c, a, "a", a_axis, HV*(is_kda ? K : 1), tokens);
@@ -261,14 +269,16 @@ inline void sanity_k_last_inputs(
     if (is_kda && mtp)
         c.check(reinterpret_cast<uintptr_t>(dt_bias.data_ptr()) % 16 == 0, "MTP KDA dt_bias requires 16-byte alignment");
     c.check(!parent || (cache && cache_indices && is_sglang), "parent tree requires the SGLang intermediate cache");
-    // MTP can load the cache index even on vLLM paths, so supplied metadata
-    // must have the native int32 [B] ABI. Cache payload is only consumed by
-    // SGLang with indices; absent indices leave cache_idx=-1 in the kernel.
+    // MTP can read cache indices even on vLLM paths. SGLang GDN verification
+    // may supply a pool-sized map, of which only the first B entries are read.
     if (cache_indices) {
         c.tensor(*cache_indices, "intermediate_state_indices");
+        const bool pool_map = is_sglang && !is_kda && disable_state_update && cache.has_value();
         c.check(cache_indices->scalar_type() == at::kInt && cache_indices->dim() == 1 &&
-                cache_indices->numel() == B && cache_indices->is_contiguous(),
-                "intermediate_state_indices must be contiguous int32 [B]");
+                cache_indices->is_contiguous() &&
+                (pool_map ? cache_indices->numel() >= B : cache_indices->numel() == B),
+                "intermediate_state_indices must be contiguous int32 with ",
+                pool_map ? "at least " : "exactly ", B, " entries");
     }
     const bool cache_payload_used = cache && cache_indices && is_sglang;
     int64_t cache_requests = 0;

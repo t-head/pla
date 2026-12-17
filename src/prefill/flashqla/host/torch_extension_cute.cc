@@ -128,7 +128,7 @@ void launch_chunk_local_cumsum_qk_norm_cute(
     const float* g, const int* cu_seqlens, const int* chunk_indices,
     float* g_cum, const void* q, const void* k, void* q_norm, void* k_norm,
     int num_chunks, int T, int H, int Hg, int dtype_tag,
-    hggcStream_t stream, bool stage_g);
+    hggcStream_t stream, bool stage_g, bool one_row);
 
 void launch_chunk_local_cumsum_qk_norm_gated_cute(
     const void* a, const void* b, const float* A_log, const float* dt_bias,
@@ -138,7 +138,7 @@ void launch_chunk_local_cumsum_qk_norm_gated_cute(
     int num_chunks, int T, int H, int Hg,
     int64_t stride_a, int64_t stride_b,
     int64_t stride_q, int64_t stride_k, int dtype_tag,
-    hggcStream_t stream);
+    hggcStream_t stream, bool four_rows);
 
 // Folded kernels use the same extension, stream and tensor ownership as the
 // established stages. Coefficients are an optional internal workspace.
@@ -498,12 +498,16 @@ std::vector<torch::Tensor> chunk_local_cumsum_qk_norm(
          (g.size(1) == 48 && ((q.size(2) == 16 &&
            (g.size(2) == 48 || g.size(2) == 64 || g.size(2) == 128)) ||
            (q.size(2) == 8 && g.size(2) == 64))))));
+    const bool one_row = norm_device.compute_capability == 89 && norm_device.num_cu == 39 &&
+        q.scalar_type() == torch::kBFloat16 && g.size(2) == 32 && q.size(2) == 16 &&
+        g.size(1) >= 1024 && g.size(1) <= 32768 &&
+        (reinterpret_cast<uintptr_t>(q.data_ptr()) | reinterpret_cast<uintptr_t>(k.data_ptr())) % 4 == 0;
     launch_chunk_local_cumsum_qk_norm_cute(
         g.data_ptr<float>(), cu_seqlens.data_ptr<int>(),
         chunk_indices.data_ptr<int>(), g_cum.data_ptr<float>(),
         data_ptr_b16(q), data_ptr_b16(k), data_ptr_b16(q_norm),
         data_ptr_b16(k_norm), chunk_indices.size(0), g.size(1), g.size(2),
-        q.size(2), dtype_tag(q), stream, stage_g);
+        q.size(2), dtype_tag(q), stream, stage_g, one_row);
     return {g_cum, q_norm, k_norm};
 }
 
@@ -613,15 +617,21 @@ std::vector<torch::Tensor> chunk_local_cumsum_qk_norm_gated(
             g_cum.data_ptr<float>(), beta.data_ptr<float>(), q.data_ptr(), k.data_ptr(),
             q_norm.data_ptr(), k_norm.data_ptr(), chunk_indices.size(0), qk_tokens,
             a.size(1), q.size(2), a.stride(0), b.stride(0), q.stride(1), k.stride(1), stream);
-    } else launch_chunk_local_cumsum_qk_norm_gated_cute(
-        data_ptr_b16(a), data_ptr_b16(b), A_log.data_ptr<float>(),
-        dt_bias.data_ptr<float>(), cu_seqlens.data_ptr<int>(),
-        chunk_indices.data_ptr<int>(), g_cum.data_ptr<float>(),
-        beta.data_ptr<float>(), data_ptr_b16(q), data_ptr_b16(k),
-        data_ptr_b16(q_norm), data_ptr_b16(k_norm),
-        chunk_indices.size(0), qk_tokens, a.size(1), q.size(2),
-        a.stride(0), b.stride(0), q.stride(1), k.stride(1),
-        dtype_tag(q), stream);
+    } else {
+        const auto device = logical_device_info(q);
+        const bool four_rows = device.compute_capability == 89 && device.num_cu == 39 &&
+            q.scalar_type() == torch::kBFloat16 && a.size(1) == 32 && q.size(2) == 16 &&
+            qk_tokens >= 1024 && qk_tokens <= 32768;
+        launch_chunk_local_cumsum_qk_norm_gated_cute(
+            data_ptr_b16(a), data_ptr_b16(b), A_log.data_ptr<float>(),
+            dt_bias.data_ptr<float>(), cu_seqlens.data_ptr<int>(),
+            chunk_indices.data_ptr<int>(), g_cum.data_ptr<float>(),
+            beta.data_ptr<float>(), data_ptr_b16(q), data_ptr_b16(k),
+            data_ptr_b16(q_norm), data_ptr_b16(k_norm),
+            chunk_indices.size(0), qk_tokens, a.size(1), q.size(2),
+            a.stride(0), b.stride(0), q.stride(1), k.stride(1),
+            dtype_tag(q), stream, four_rows);
+    }
     return {g_cum, beta, q_norm, k_norm};
 }
 
@@ -841,11 +851,14 @@ void check_folded_coefficients(torch::Tensor const& reference, torch::Tensor con
 }
 
 std::tuple<torch::Tensor, torch::Tensor> folded_coefficients(torch::Tensor q, torch::Tensor k,
-    torch::Tensor beta, torch::Tensor g, torch::Tensor cu, torch::Tensor chunks, double scale, bool precise) {
+    torch::Tensor beta, torch::Tensor g, torch::Tensor cu, torch::Tensor chunks, double scale,
+    bool precise, bool export_inverse) {
+    TORCH_CHECK(precise || export_inverse, "the two-stage folded solve requires A");
+    const int width = export_inverse ? 32 : 0;
     if (pla::bypass::enabled()) {
         if (pla::instrument::show_params()) pla::instrument::dump_metadata("flashqla.folded_coefficients",
             {{"q", &q}, {"k", &k}, {"beta", &beta}, {"g", &g}, {"cu", &cu}, {"chunks", &chunks}});
-        return {pla::bypass::output({1, q.size(1), beta.size(2), 32}, q.options()),
+        return {pla::bypass::output({1, q.size(1), beta.size(2), width}, q.options()),
                 pla::bypass::output({1, q.size(1), beta.size(2), 162}, q.options())};
     }
     TORCH_CHECK(q.is_cuda() && q.dim() == 4 && q.size(0) == 1 && q.size(3) == 128 &&
@@ -855,7 +868,7 @@ std::tuple<torch::Tensor, torch::Tensor> folded_coefficients(torch::Tensor q, to
     check_same_b16_dtype(q, k, "k");
     TORCH_CHECK(beta.dim() == 3 && beta.size(2) > 0, "beta must be [1,T,H]");
     const int H = beta.size(2), Hg = q.size(2);
-    TORCH_CHECK(Hg > 0 && H % Hg == 0 && (precise || (H == 24 && Hg == 8)),
+    TORCH_CHECK(is_supported_head_config(H, Hg) && (precise || (H == 24 && Hg == 8)),
                 "unsupported folded coefficient head configuration");
     for (const auto& tensor : {beta, g}) {
         check_same_cuda_device(q, tensor, "gate");
@@ -872,11 +885,12 @@ std::tuple<torch::Tensor, torch::Tensor> folded_coefficients(torch::Tensor q, to
                 chunks.size(1) == 2, "invalid folded sequence metadata");
     at::cuda::CUDAGuard device_guard(q.device());
     // SoA storage: BF16 R[H,T,128], BF16 M[H,T,32], FP32 decay[H,T].
-    auto a = torch::empty({1, q.size(1), H, 32}, q.options());
+    auto a = torch::empty({1, q.size(1), H, width}, q.options());
     auto coefficients = torch::empty({1, q.size(1), H, 162}, q.options());
     check_folded_coefficients(q, coefficients, H);
-    launch_folded_coefficients_cute(q.data_ptr(), k.data_ptr(), a.data_ptr(),
-        beta.data_ptr<float>(), g.data_ptr<float>(), coefficients.data_ptr(), cu.data_ptr<int>(),
+    launch_folded_coefficients_cute(q.data_ptr(), k.data_ptr(),
+        export_inverse ? a.data_ptr() : nullptr, beta.data_ptr<float>(), g.data_ptr<float>(),
+        coefficients.data_ptr(), cu.data_ptr<int>(),
         cu.numel() == 2 ? nullptr : chunks.data_ptr<int>(), chunks.size(0),
         q.size(1), H, Hg, (float)scale, precise, pla::current_stream());
     return {a, coefficients};
@@ -1143,7 +1157,7 @@ std::vector<torch::Tensor> prepare_h_impl(
         sanity.check(Hg > 0 && H % Hg == 0, "H must be divisible by positive Hg");
         sanity_feature(sanity, k, "k", k.size(1), Hg, 128);
         sanity_feature(sanity, v, "v", k.size(1), H, 128, true);
-        sanity_feature(sanity, a, "a", k.size(1), H, 32);
+        sanity_feature(sanity, a, "a", k.size(1), H, coefficients_opt && !a.numel() ? 0 : 32);
         sanity_gate(sanity, g, "g", k.size(1), H);
         sanity_gate(sanity, beta, "beta", k.size(1), H);
         const auto cu = sp::offsets(sanity, cu_seqlens, k.size(1));
@@ -1185,6 +1199,9 @@ std::vector<torch::Tensor> prepare_h_impl(
     int T = k.size(1);
     int batch_size = cu_seqlens.size(0) - 1;
     TORCH_CHECK(k.size(3) == DK, "prepare_h expects DK=128");
+    TORCH_CHECK(a.dim() == 4 && a.size(0) == 1 && a.size(1) == T && a.size(2) == H &&
+                (a.size(3) == 32 || (coefficients_opt && a.size(3) == 0)),
+                "prepare_h expects A [1,T,H,32] or [1,T,H,0] with folded coefficients");
     TORCH_CHECK(v.dim() == 4 && v.size(0) == 1 && v.size(1) == T &&
                     v.size(2) == H && v.size(3) == DV &&
                     v.stride(3) == 1 && v.stride(2) == DV &&
@@ -1502,8 +1519,9 @@ std::vector<torch::Tensor> fused_fwd(
                 v.size(2) == H && v.size(3) == DV,
                 "v must be [1,T,H,128] and match q's token dimension");
     TORCH_CHECK(a.size(0) == 1 && a.size(1) == T &&
-                a.size(2) == H && a.size(3) == CS,
-                "a must be [1,T,H,32] and match q's token dimension");
+                a.size(2) == H && (a.size(3) == CS ||
+                    (coefficients_opt && !packed_pg_opt && a.size(3) == 0)),
+                "a must be [1,T,H,32] or [1,T,H,0] with folded coefficients");
     TORCH_CHECK(beta.size(0) == 1 && beta.size(1) == T && beta.size(2) == H,
                 "beta must be [1,T,H]");
     TORCH_CHECK(g.size(0) == 1 && g.size(1) == T && g.size(2) == H,
@@ -1694,9 +1712,12 @@ std::vector<torch::Tensor> fused_fwd(
     } else if (coefficients_opt.has_value()) {
         auto coefficients = coefficients_opt.value();
         check_folded_coefficients(q, coefficients, H);
-        TORCH_CHECK(raw_state_ptr && raw_state_indices_ptr &&
+        const bool zero_start = !raw_state_opt && !raw_state_indices_opt && !h0_ptr &&
+            !cp_seq_map_ptr && !output_final_state && !raw_state_input_ptr && raw_batch == 1 &&
+            H == 32 && Hg == 16;
+        TORCH_CHECK((zero_start || (raw_state_ptr && raw_state_indices_ptr)) &&
                     !final_state_bf16 && !num_warmup_ptr,
-                    "folded forward requires an indexed FP32 state pool without overlap replay");
+                    "folded forward requires indexed FP32 state or zero-start inference without a final state");
         launch_folded_fwd_cute(o.data_ptr(), q.data_ptr(), k.data_ptr(), v.data_ptr(),
             coefficients.data_ptr(), cu_seqlens.data_ptr<int>(), cp_seq_map_ptr,
             raw_cu_seqlens.data_ptr<int>(), static_cast<const float*>(h0_ptr),
@@ -1756,6 +1777,7 @@ torch::Tensor precision_guard(torch::Tensor k, torch::Tensor cu, bool include_em
     const bool tc02_underfilled_packed = k.scalar_type() == torch::kBFloat16 && beta &&
         n > 3 && t >= 8192 &&
         (guard_tasks <= device.num_cu ||
+         (complete_layout && heads == 32 && hg == 16 && t >= n * 512) ||
          (complete_layout && heads == 8 && hg == 2 && n >= 40 && n <= 48 &&
           t >= 16384 && t <= 20480));
     const bool tc02_windows = device.compute_capability == 89 && device.num_cu == 39 &&
@@ -2147,7 +2169,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("folded_coefficients", &folded_coefficients,
           "FlashQLA M890P folded coefficient workspace",
           py::arg("q"), py::arg("k"), py::arg("beta"), py::arg("g"),
-          py::arg("cu_seqlens"), py::arg("chunk_indices"), py::arg("scale"), py::arg("precise") = false);
+          py::arg("cu_seqlens"), py::arg("chunk_indices"), py::arg("scale"), py::arg("precise") = false,
+          py::arg("export_inverse") = true);
     m.def("correct_h0", &correct_h0,
           "FlashQLA CuTe correct_h0; raw_h0_indices must index raw_h0 slots",
           py::arg("ht_buffer"), py::arg("mt_buffer"), py::arg("fallback_mask"),

@@ -79,21 +79,37 @@ For API signatures, tensor contracts, environment variables, and detailed usage,
 see the [PLA API Reference](docs/readme.md). Prefill implementation details are
 available in the [prefill guide](docs/prefill_readme.md).
 
+### M890P GDN four-token verification
+
+On 39-CU M890P devices, the k-last SGLang entry can verify four BF16 draft
+tokens per request with in-kernel Q/K normalization and FP32 state. The fast
+path requires a linear chain, `disable_state_update=True`, and contiguous
+state and checkpoint pools. It supports 2, 4, 8 or 16 local Q/K heads with
+2, 3 or 8 value heads per Q/K head. Both head dimensions are 128.
+
+For a batch of B requests, allocate space for 4 × B packed tokens and pass
+contiguous int32 offsets of length B + 1. Each request may contain zero
+through four active tokens. Pass B live indices and at least B scratch indices
+as contiguous int32 vectors. Only the first B scratch indices are used.
+Requests can share live state. Give each active writer a unique scratch slot
+in a separate buffer shaped `[slots, steps, HV, 128, 128]` with at least four
+steps. The caller commits the accepted prefix. Tree verification and vLLM
+slot tables keep their existing dispatch.
+
 ### M890P GDN long prefill
 
 The standard `pla.prefill.flashqla` build includes folded prefill kernels for
-39-CU M890P devices with BF16 inputs, head dimension 128, and an indexed FP32
-state pool. Pre-activated inputs use the tc02 length thresholds and measured
-layout overrides. Packed raw inputs use folded prefill for measured, unpadded
-layouts with auto-CP enabled. `FOLDED_TC02_PACKED_RAW` keys admission by value
-heads, Q/K heads, and the complete sequence offsets. It includes measured
-single-sequence and mixed-batch layouts from the GDN prefill case lists.
+39-CU M890P devices with BF16 inputs, head dimension 128 and indexed FP32
+state. Single-sequence inference with 16 Q/K heads and 32 value heads can
+also start from zero without a pool when Q/K normalization is enabled and
+the pre-activated input has 1,024 to 32,768 tokens.
 
-Packed raw keeps the established FP32 sigmoid for the FP64 repair guard.
-Other packed layouts use the established dispatch, including the calibrated
-single-sequence 8K CP kernels for 6 and 12 value heads. Folded prefill uses
-FP32 coefficient preparation and CP transitions for long weak-decay
-recurrences. CP retains the full prefix history across segments.
+Packed raw gating uses folded prefill for eligible unpadded layouts with
+automatic context parallelism enabled. The dispatch policy in
+[`tc02_folded_policy.py`](pla/prefill/flashqla/private/tc02_folded_policy.py)
+uses head counts and sequence lengths. The FP64 repair guard uses FP32
+sigmoid values. Long weak-decay sequences use FP32 coefficient preparation
+and context-parallel transitions to preserve prefix history.
 
 ### KDA prefill state precision
 

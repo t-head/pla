@@ -5,11 +5,16 @@ from functools import lru_cache
 
 def _raw_admitted(heads, key_heads, lengths, tokens):
     batch = len(lengths)
+    if key_heads == 16 and heads in (32, 48, 128):
+        if batch > 32 or not max(512, 256 * batch) <= tokens <= 32768:
+            return False
+        # A few long requests can hide many short ones in the average.
+        # For the two- and eight-value-head groups, the extra state work
+        # outweighs the folded scan when most rows are short.
+        return heads == 48 or 2 * sum(length >= 256 for length in lengths) >= batch
     if batch == 1:
         if (heads, key_heads) == (12, 4):
             return 24576 <= tokens <= 32768
-        if (heads, key_heads) == (32, 16):
-            return 512 <= tokens <= 24576
         if (heads, key_heads) == (64, 8):
             return 1024 <= tokens <= 12288
         return ((heads, key_heads) in ((8, 2), (8, 4), (16, 4), (24, 8))
