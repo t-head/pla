@@ -1795,14 +1795,6 @@ bool verify_tc02_39cu_at(int device) {
   return verify_cc8_minor_at(device) == 9 && verify_compute_units_at(device) == 39;
 }
 
-bool verify_s4_eager_grid(int64_t ctas) {
-  return ctas > 60 && ctas <= 192;
-}
-
-bool verify_s8_eager_grid(int64_t ctas) {
-  return ctas >= 60 && ctas <= 6 * 39;
-}
-
 template <int STEPS>
 bool verify_steps_eager_tc02(int64_t ctas, bool norm, int device, bool tc02_39cu,
                              bool float_aligned_l16) {
@@ -1817,13 +1809,13 @@ bool verify_steps_eager_tc02(int64_t ctas, bool norm, int device, bool tc02_39cu
     } else if constexpr (STEPS == 3) {
       if (!norm && ctas >= 232 && ctas <= 312) return true;
     } else if constexpr (STEPS == 4) {
-      if (norm && verify_s4_eager_grid(ctas)) return true;
+      if (norm && ctas > 60 && ctas <= 192) return true;
       if (ctas > 468 && ctas <= 546) return false;
     } else if constexpr (STEPS == 6) {
       if (!norm && ctas > 468) return false;
     } else if constexpr (STEPS == 8) {
       if (norm) {
-        if (verify_s8_eager_grid(ctas)) return true;
+        if (ctas >= 60 && ctas <= 6 * 39) return true;
         if (ctas > 390) return false;
       }
     }
@@ -1951,6 +1943,9 @@ void launch_verify_typed(
         PLA_VERIFY_STEPS_MODES(STEPS, 1, false, Out::kNorm)                    \
       break;                                                                   \
   }
+    const bool tc02_norm = tc02_39cu && norm && float_aligned_l16;
+    const bool auto_tc02_norm = tc02_norm && verify_split_override() == 0 &&
+                                verify_eager_override() == 0;
     bool launched = true;
     switch (t_loop) {
       case 1: PLA_VERIFY_STEPS_LAUNCH(1); break;
@@ -1958,17 +1953,12 @@ void launch_verify_typed(
         if constexpr (std::is_same_v<StateT, float>) {
           const int64_t ctas = static_cast<int64_t>(H) * N;
           // A wide CTA owns the entire head, so no split epilogue is needed.
-          if (norm && tc02_39cu && float_aligned_l16 && ctas <= 48 &&
-              verify_split_override() == 0 && verify_eager_override() == 0 &&
-              steps_packed_cache(H, 2, strides)) {
+          if (auto_tc02_norm && split > 1 && steps_packed_cache(H, 2, strides)) {
             verify_steps_kernel<2, 1, true, Out::kNormTc02S2, false, StateT, OnormArgs>
                 <<<dim3(H, N), 256, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
             return;
           }
-          if (norm && split == 1 && ring_len == 16 && strides.replay.state_aligned &&
-              ctas > 512 &&
-              verify_split_override() == 0 && verify_eager_override() == 0 &&
-              tc02_39cu) {
+          if (auto_tc02_norm && split == 1 && ctas > 512) {
             if (steps_packed(H, 2, strides) && onorm.gate_stride == static_cast<long>(H) * DIM) {
               verify_steps_kernel<2, 1, false, Out::kNormTc02S2, false, StateT, OnormArgs>
                   <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
@@ -2013,9 +2003,9 @@ void launch_verify_typed(
       case 4:
         if constexpr (sizeof(StateT) == sizeof(float)) {
           const int64_t ctas = static_cast<int64_t>(H) * N;
-          if (norm && tc02_39cu && float_aligned_l16 && verify_split_override() == 0 &&
-              verify_eager_override() == 0 && (split > 1 || verify_s4_eager_grid(ctas)) &&
-              steps_packed_cache(H, 4, strides)) {
+          const bool eager = tc02_39cu && float_aligned_l16 && split == 1 &&
+              verify_steps_eager_tc02<4>(ctas, norm, device, tc02_39cu, float_aligned_l16);
+          if (auto_tc02_norm && (split > 1 || eager) && steps_packed_cache(H, 4, strides)) {
             if (split > 1) {
               verify_steps_kernel<4, 1, true, Out::kNormTc02S4, false, StateT, OnormArgs>
                   <<<dim3(H, N), 256, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
@@ -2032,8 +2022,7 @@ void launch_verify_typed(
               strides.replay.rawk.row == strides.replay.rawv.row &&
               strides.replay.rawk.row == strides.replay.gate.row;
           if (tc02_39cu && split == 1 && float_aligned_l16 && shared_ring_pitch &&
-              (norm ? ctas >= 200 : ctas > 468) &&
-              !verify_steps_eager_tc02<4>(ctas, norm, device, tc02_39cu, float_aligned_l16)) {
+              (norm ? ctas >= 200 : ctas > 468) && !eager) {
             if (norm)
               verify_steps_kernel<4, 1, false, Out::kNormTc02S4, false, StateT, OnormArgs>
                   <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
@@ -2094,28 +2083,25 @@ void launch_verify_typed(
       case 8:
         if constexpr (sizeof(StateT) == sizeof(float)) {
           const int64_t ctas = static_cast<int64_t>(H) * N;
-          if (tc02_39cu && norm && split == 8 && float_aligned_l16 &&
-              verify_split_override() == 0 && verify_eager_override() == 0 &&
-              steps_packed(H, 8, strides)) {
+          if (auto_tc02_norm && split == 8 && steps_packed(H, 8, strides)) {
             verify_steps_kernel<8, 8, false, Out::kStageTc02S8, false, StateT, OnormArgs>
                 <<<dim3(H, N, 8), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
             break;
           }
-          if (tc02_39cu && norm && split == 1 && float_aligned_l16 &&
-              steps_packed(H, 8, strides) && onorm.gate_stride == static_cast<long>(H) * DIM &&
+          if (tc02_norm && split == 1 &&
               verify_steps_eager_tc02<8>(ctas, norm, device, tc02_39cu, float_aligned_l16)) {
-            verify_steps_kernel<8, 1, true, Out::kNormTc02S8Eager, false, StateT, OnormArgs>
-                <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
-            break;
-          }
-          if (tc02_39cu && norm && split == 1 && float_aligned_l16 &&
-              verify_s8_eager_grid(ctas) && verify_split_override() == 0 &&
-              verify_eager_override() == 0 && strides.x_q == strides.x_k &&
-              strides.x_q == strides.x_v && strides.x_q == onorm.gate_stride &&
-              strides.g == static_cast<long>(H) * DIM && steps_packed_cache(H, 8, strides)) {
-            verify_steps_kernel<8, 1, true, Out::kNormTc02Strided, false, StateT, OnormArgs>
-                <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
-            break;
+            if (steps_packed(H, 8, strides) && onorm.gate_stride == static_cast<long>(H) * DIM) {
+              verify_steps_kernel<8, 1, true, Out::kNormTc02S8Eager, false, StateT, OnormArgs>
+                  <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
+              break;
+            }
+            if (auto_tc02_norm && strides.x_q == strides.x_k && strides.x_q == strides.x_v &&
+                strides.x_q == onorm.gate_stride && strides.g == static_cast<long>(H) * DIM &&
+                steps_packed_cache(H, 8, strides)) {
+              verify_steps_kernel<8, 1, true, Out::kNormTc02Strided, false, StateT, OnormArgs>
+                  <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
+              break;
+            }
           }
         }
         PLA_VERIFY_STEPS_LAUNCH(8); break;
