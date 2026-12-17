@@ -195,9 +195,9 @@ def indices(values, dtype=torch.int64):
     return torch.tensor(values, device="cuda", dtype=dtype)
 
 
-def mega_case():
+def mega_case(heads=12, batch=2):
     # H=12 is shared by the PPU and reference dispatch tables (ref excludes 6).
-    heads, batch, slots, dim = 12, 2, 4, 12 * 128
+    slots, dim = batch + 2, heads * 128
     args = dict(
         x=zeros(batch, 3 * dim + 7)[:, :3 * dim],
         weight=zeros(3, 4, dim, dtype=torch.float32), bias=None,
@@ -206,7 +206,7 @@ def mega_case():
         raw_beta=zeros(1, batch, heads + 1)[:, :, :heads],
         a_log=zeros(heads, dtype=torch.float32),
         dt_bias=zeros(dim, dtype=torch.float32),
-        state_indices=indices([1, 2], torch.int32),
+        state_indices=indices(list(range(1, batch + 1)), torch.int32),
         state=zeros(slots, heads, 128, 128, dtype=torch.float32),
         out=zeros(1, batch, heads, 128), lower_bound=-5.0,
         output_gate=None, norm_weight=None, norm_eps=1e-5,

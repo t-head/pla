@@ -187,8 +187,10 @@ __device__ __forceinline__ void decode_body(
     const float update = (static_cast<float>(shared_v[v]) -
                           __shfl_sync(0xffffffff, delta, 0)) * beta;
     // Empty groups retain the same final wait depth as real copies.
-    if (i + Stages < Rows)
+    if (i + Stages < Rows) {
+      __ppu_wait_tsmcnt(0);
       PLA_PIPE_MEMCPY_ASYNC(staged, h0 + (v + Stages * Warps) * KeyDim, 16);
+    }
     PLA_PIPE_COMMIT();
     h.x += k.x * update;
     h.y += k.y * update;

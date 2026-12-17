@@ -608,7 +608,12 @@ __global__ void fused_sigmoid_gating_delta_kernel(
                     // skip this entirely — the empty commit/wait pair was
                     // pure issue-bandwidth waste there.
                     int next_task = task_idx + STAGE_NUM;
-                    issue_async_stage(next_task, next_task % STAGE_NUM, next_task < TOTAL_TASKS);
+                    const bool refill = next_task < TOTAL_TASKS;
+#ifdef __HGGC_ARCH__
+                    // Finish reading this state before cp.async overwrites the same stage.
+                    if (use_initial_state && refill) __ppu_wait_tsmcnt(0);
+#endif
+                    issue_async_stage(next_task, next_task % STAGE_NUM, refill);
                     cp_async_commit();
                 }
 
@@ -1519,6 +1524,8 @@ __device__ __forceinline__ void decode_rows(
             int const next0 = v_pair + kStages;
             int const next1 = next0 + 1;
             if (next0 < kRowsPerWarp) {
+                // Both state reads must finish before the pair of stages is reused.
+                __ppu_wait_tsmcnt(0);
                 float const *src0 = state_head + (row_base + next0 * kWarps + warp) * kD + k0;
                 copy16(stage_ptr0, src0);
             }

@@ -368,7 +368,12 @@ __global__ void fused_sigmoid_gating_delta_kernel_packed(
                 float v_new = (v_val - v_delta) * b_beta;
 
                 int next = task_idx + STAGE_NUM;
-                issue_fp32(next, next % STAGE_NUM, next < TOTAL_TASKS);
+                const bool refill = next < TOTAL_TASKS;
+#ifdef __HGGC_ARCH__
+                // Finish reading this state before cp.async overwrites the same stage.
+                if (use_initial_state && refill) __ppu_wait_tsmcnt(0);
+#endif
+                issue_fp32(next, next % STAGE_NUM, refill);
                 cp_async_commit();
 
                 h_val.x += k_vec.x * v_new; h_val.y += k_vec.y * v_new;
@@ -547,6 +552,9 @@ __global__ void fused_sigmoid_gating_delta_kernel_packed(
                 // Issue next pair into the now-free stage.
                 if constexpr (use_initial_state) {
                     int next_base = task_idx + (STAGE_NUM - 1) * 2;
+#ifdef __HGGC_ARCH__
+                    if (next_base < TOTAL_TASKS) __ppu_wait_tsmcnt(0);
+#endif
                     issue_pair(next_base, stage);
                     cp_async_commit();
                 }
