@@ -1980,7 +1980,12 @@ void flashkda_fwd_impl(
         !std::getenv("PLA_FLASHKDA_TC02_INVERSE_REPAIR") &&
         !std::getenv("PLA_FLASHKDA_TC02_PREFIX_REPAIR")) {
         const int tiles = int((int64_t(T_total) + 15LL * N) / 16);
-        const int error = flashkda::launch_ppukda_c16(*conditioned, stream, ws.data_ptr(), tiles);
+        const int parts = flashkda::c16_parts(T_total, H, N);
+        torch::Tensor boundaries;
+        if (parts > 1)
+            boundaries = torch::empty({int64_t(N) * parts * 2, H, 128, 128}, q.options().dtype(torch::kFloat));
+        const int error = flashkda::launch_ppukda_c16(*conditioned, stream, ws.data_ptr(), tiles,
+            parts > 1 ? boundaries.data_ptr<float>() : nullptr);
         TORCH_CHECK(error == int(hggcSuccess), "FlashKDA C16 launch failed: ", error);
         c16_launches.fetch_add(1, std::memory_order_relaxed);
         return;

@@ -718,7 +718,10 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
     uint8_t const w_flag =
         (uint8_t(!__all_sync(0xffffffff, lane_finite)) << 0) |
         (uint8_t(__any_sync(0xffffffff, lane_high_order)) << 1) |
-        (uint8_t(__any_sync(0xffffffff, lane_cond_bad)) << 2);
+        (uint8_t(__any_sync(0xffffffff, lane_cond_bad)) << 2) |
+        // The first four warps cover all 128 channels. Keep bit 2 in the
+        // tile word separate from the mandatory repair bit.
+        (uint8_t(__any_sync(0xffffffff, tid < 128 && sm.gt[tid & 127] > .5f)) << 3);
     if (lane == 0) warp_inv_flags[warp] = w_flag;
     __syncthreads();
     // Publish once after all warps complete inverse conditioning certification;
@@ -731,6 +734,7 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
         bool const tile_high_order = (tile_flags_acc & 2u) != 0;
         bool const tile_cond_bad = (tile_flags_acc & 4u) != 0;
         if (tile_nonfinite || (tile_high_order && tile_cond_bad)) condition |= 1;
+        if (tile_flags_acc & 8u) condition |= 4;
         *flag = condition;
         if (tile_flags) tile_flags[int64_t(head) * tiles + tile] = condition;
     }

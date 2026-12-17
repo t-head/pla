@@ -139,6 +139,107 @@ def test_ppukda_c16_indexed_graph(monkeypatch, heads):
             assert torch.equal(actual[slot].view(torch.int32), initial[slot].view(torch.int32))
 
 
+@pytest.mark.parametrize("heads", [3, 8, 12])
+def test_c16_verified_windows(monkeypatch, heads):
+    """A weak gate must retain the initial state across every speculative cut."""
+    from pla.prefill.flashkdapro import _C
+    if torch.cuda.get_device_properties(0).multi_processor_count != 39:
+        pytest.skip("C16 launch policy requires 39 CUs")
+    for key in list(os.environ):
+        if key.startswith("PLA_FLASHKDA_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("PLA_FLASHKDA_TC02_C16", "1")
+    rng = torch.Generator().manual_seed(412)
+    t = 3089
+    x = (torch.randn(t, 3, heads, 128, generator=rng) * .15).bfloat16()
+    q, k, v = x.cuda().unbind(1)
+    query, key = _normalize_qk(x[:, 0], x[:, 1])
+    gate = torch.zeros_like(q, memory_format=torch.contiguous_format)
+    beta = torch.zeros(t, heads + 3, device="cuda", dtype=torch.bfloat16)[:, :heads]
+    alog = torch.zeros(heads, device="cuda")
+    bias = torch.zeros(heads, 128, device="cuda")
+    out = torch.empty_like(gate)
+    initial = torch.randn(6, heads, 128, 128, generator=rng) * .1
+    pool = initial.cuda()
+    cu = torch.tensor([0, 2, 3072, t], dtype=torch.int32, device="cuda")
+    idx = torch.tensor([3, 0, 4], dtype=torch.int32, device="cuda")
+
+    def run():
+        flashkda_fwd(q, k, v, gate, beta, alog, bias, out, state_pool=pool,
+                     state_indices=idx, cu_seqlens=cu, raw_cu_seqlens=(0, 2, 3072, t))
+
+    before = _C._c16_launch_count()
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    assert _C._c16_launch_count() == before + 2
+    for offsets, slots, gate_raw, beta_raw in (
+        ([0, 2, 3072, t], [3, 0, 4], 0., 0.),
+        ([0, 0, 1517, t], [2, 5, 1], -30., -100.),
+        ([0, 2053, 2054, t], [4, 2, 0], -2., 0.),
+    ):
+        cu.copy_(torch.tensor(offsets, dtype=torch.int32))
+        idx.copy_(torch.tensor(slots, dtype=torch.int32))
+        gate.fill_(gate_raw)
+        beta.fill_(beta_raw)
+        pool.copy_(initial)
+        out.fill_(float("nan"))
+        graph.replay()
+        decay = torch.exp(-5. * torch.sigmoid(torch.tensor(gate_raw, dtype=torch.float64)))
+        weight = torch.sigmoid(torch.tensor(beta_raw, dtype=torch.float64))
+        expected, states = _reference(query, key, x[:, 2].double(), initial[slots],
+                                      offsets, decay, weight)
+        got = pool.cpu()
+        _assert_relative(out.cpu().double(), expected, (0, 2))
+        _assert_relative(got[slots].double(), states, (2, 3))
+        if beta_raw == -100.:
+            torch.testing.assert_close(got, initial, atol=0, rtol=0)
+        for i in set(range(len(pool))) - set(slots):
+            assert torch.equal(got[i], initial[i])
+
+
+@pytest.mark.parametrize("heads,tokens", [(3, 32), (3, 2048), (16, 2048)])
+def test_c16_repaired_head_preserves_projection(monkeypatch, heads, tokens):
+    """A saturated tile in either direction must protect persistent state."""
+    from pla.prefill.flashkdapro import _C
+    if torch.cuda.get_device_properties(0).multi_processor_count != 39:
+        pytest.skip("C16 launch policy requires 39 CUs")
+    for key in list(os.environ):
+        if key.startswith("PLA_FLASHKDA_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("PLA_FLASHKDA_TC02_C16", "1")
+    q = torch.zeros(tokens, heads, 128, dtype=torch.bfloat16, device="cuda")
+    k, v, gate = torch.ones_like(q), torch.zeros_like(q), torch.full_like(q, -100.)
+    beta = torch.full((tokens, heads), -100., dtype=q.dtype, device=q.device)
+    alog = torch.zeros(heads, device=q.device)
+    bias = torch.zeros(heads, 128, device=q.device)
+    initial = torch.ones(2, heads, 128, 128, device=q.device)
+    initial[..., 0] = 1.003
+    cu = torch.tensor([0, tokens], dtype=torch.int32, device=q.device)
+    idx = torch.tensor([1], dtype=torch.int32, device=q.device)
+    # All updates are zero. Normalized Q exposes the two entries of
+    # the FP32 carry that both round to 1 in a BF16 matrix product.
+    expected = (initial[1, :, :, 0].double() - 1.) / ((2. + 1e-6) * 128.)**.5
+    for mark, probe in [(0, 16), (tokens - 16, 0)]:
+        k.fill_(1.)
+        k[::16, :, 0] = 2.
+        k[mark:mark + 16] = 0.
+        beta.fill_(-100.)
+        beta[mark] = 100.
+        q.zero_()
+        q[probe, :, 0], q[probe, :, 1] = 1., -1.
+        pool = initial.clone()
+        out = torch.full_like(v, float("nan"))
+        before = _C._c16_launch_count()
+        flashkda_fwd(q, k, v, gate, beta, alog, bias, out, state_pool=pool,
+                     state_indices=idx, cu_seqlens=cu, raw_cu_seqlens=(0, tokens))
+        assert _C._c16_launch_count() == before + 1
+        torch.testing.assert_close(out[probe].double(), expected, rtol=.02, atol=0.)
+        assert torch.count_nonzero(out).item() == heads * 128
+        assert torch.equal(pool, initial)
+
+
 def test_native_resident_precision_selector_is_removed():
     from pla.prefill.flashkdapro import _C
 

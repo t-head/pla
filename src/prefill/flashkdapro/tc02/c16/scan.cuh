@@ -59,7 +59,8 @@ struct Arguments {
     int tokens, heads, sequences, tiles;
     int64_t v_stride;
     bool fp32;
-    int32_t* repair_flags = nullptr;
+    float* boundaries = nullptr;
+    int parts = 1;
     ConditionedArguments repair;
 };
 
@@ -145,8 +146,15 @@ CUTE_DEVICE int serial_tile_base(const Arguments& a, int seq, int bos, int eos) 
     return tile_base;
 }
 
+// Each noninitial window computes a provisional FP32 carry from an
+// overlapping prefix, starting from zero. No decay assumption is made.
+constexpr int Overlap = 4;
+CUTE_DEVICE int window_count(const Arguments& a, int nt) {
+    return max(1, min(a.parts, nt / 16));
+}
+
 template <int Rows, int Stages, int PublicState = -1, bool Track = false,
-          bool LocalRepair = false, bool DirectOutput = false, bool ShortFp32 = false>
+          bool LocalRepair = false, bool DirectOutput = false, bool ShortFp32 = false, bool Window = false>
 CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& sm, int seq, int value_slice,
                                  const TrackState* track = nullptr) {
 #if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 150
@@ -164,12 +172,34 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
     int const lane = tid % 32;
     int const warp = cutlass::canonical_warp_idx_sync();
     int const head = int(blockIdx.y);
-    const int bos = a.cu ? a.cu[seq] : seq * (a.tokens / a.sequences);
-    const int eos = a.cu ? a.cu[seq + 1] : (seq + 1) * (a.tokens / a.sequences);
-    const int tile_base = serial_tile_base(a, seq, bos, eos);
-    const int input_slot = a.input_indices ? a.input_indices[seq] : seq;
-    const int output_slot = a.output_indices ? a.output_indices[seq] : seq;
-    int const nt = (eos - bos + 15) / 16;
+    int bos = a.cu ? a.cu[seq] : seq * (a.tokens / a.sequences);
+    int eos = a.cu ? a.cu[seq + 1] : (seq + 1) * (a.tokens / a.sequences);
+    int tile_base = serial_tile_base(a, seq, bos, eos);
+    int input_slot = a.input_indices ? a.input_indices[seq] : seq;
+    int output_slot = a.output_indices ? a.output_indices[seq] : seq;
+    int nt = (eos - bos + 15) / 16;
+    const int head_start = tile_base, head_tiles = nt;
+    int overlap = 0;
+    float* published = static_cast<float*>(a.final);
+    if constexpr (Window) {
+        const int part = int(blockIdx.z);
+        const int count = window_count(a, nt);
+        if (part >= count) return;
+        if (count > 1) {
+            // States at 2*p and 2*p+1 are the provisional input and actual
+            // final state. Keep original indexed slots intact until verification.
+            const int left = int(int64_t(part) * nt / count);
+            const int right = int(int64_t(part + 1) * nt / count);
+            overlap = part ? Overlap : 0;
+            if (part) input_slot = -1;
+            if (part + 1 < count) eos = bos + right * 16;
+            bos += (left - overlap) * 16;
+            tile_base += left - overlap;
+            nt = right - left + overlap;
+            published = a.boundaries;
+            output_slot = 2 * (seq * a.parts + part) + 1;
+        }
+    }
     const int track_boundary = Track ? conditioned::track_token(*track, seq, eos - bos) : -1;
     {
         if (nt == 0) {
@@ -187,79 +217,10 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                     a.repair, seq, head, value_slice * Rows + r, lane, prepared);
             return;
         }
-        // Each CTA independently classifies its complete request. The loop
-        // also handles mutable device offsets that outgrow the host hint.
-        bool selected = Track && eos - bos <= KDA_DIRECT_MAX_TOKENS;
-        int risky_tiles = 0;
-        // A short CTA needs only a Boolean decision. Each warp votes over
-        // the same live tile flags, so all warps agree without a CTA reduction.
-        static_assert(!ShortFp32 || (PublicState == 1 && !Track && !LocalRepair));
-        const bool warp_classify = ShortFp32 && !a.repair.defer_repair &&
-            nt <= 8 && bos >= 0 && eos >= bos && eos <= a.tokens;
-        if (warp_classify) {
-            bool risky = false;
-            if (lane < nt) {
-                const int64_t record = int64_t(head) * a.tiles + tile_base + lane;
-                const int pending = *reinterpret_cast<const int32_t*>(
-                    a.ws + record * WS_SLOT_UNITS + WS_OFF_CONDITION_U);
-                risky = (pending & 1) != 0;
-            }
-            selected = __any_sync(0xffffffff, risky);
-        } else {
-            if constexpr (Track)
-                if (a.repair_flags) selected |= a.repair_flags[seq * a.heads + head] != 0;
-            // Stripe flags over the CTA. The last warp votes with
-            // false for out-of-range lanes, preserving exact repair counts.
-            for (int first = 32 * warp; first < nt && !(Track && a.repair_flags)
-                     && !(Track && eos - bos <= KDA_DIRECT_MAX_TOKENS);
-                 first += 32 * (Workers + 2)) {
-                const int tile = first + lane;
-                bool risky = false;
-                if (tile < nt) {
-                    const int64_t record = int64_t(head) * a.tiles + tile_base + tile;
-                    const int pending = *reinterpret_cast<const int32_t*>(
-                        a.ws + record * WS_SLOT_UNITS + WS_OFF_CONDITION_U);
-                    risky = (pending & 1) != 0;
-                }
-                const unsigned flags = __ballot_sync(0xffffffff, risky);
-                selected |= flags != 0;
-                if constexpr (!Track) risky_tiles += __popc(flags);
-            }
-            if (lane == 0) {
-                if constexpr (Track) sm.nonzero[warp] = int(selected);
-                else sm.nonzero[warp] = a.repair.defer_repair ? risky_tiles : int(selected);
-            }
-            __syncthreads();
-            if constexpr (Track) {
-                for (int i = 0; i < Workers + 2; ++i) selected |= sm.nonzero[i] != 0;
-            } else {
-                risky_tiles = 0;
-                for (int i = 0; i < Workers + 2; ++i) {
-                    selected |= sm.nonzero[i] != 0;
-                    risky_tiles += sm.nonzero[i];
-                }
-                if (a.repair.defer_repair) {
-                    if (tid == 0 && value_slice == 0)
-                        a.repair.repair_counts[seq * a.heads + head] = risky_tiles;
-                    if (conditioned::dense_mma_repair(int64_t(eos) - bos, risky_tiles)) return;
-                }
-            }
-        }
-        if (selected && !((Track || LocalRepair) && eos - bos > KDA_DIRECT_MAX_TOKENS)) {
-            // The ordinary classifier publishes counts before the shared
-            // local kernel runs, without another classification launch.
-            if constexpr (!Track && !LocalRepair)
-                if (a.repair.defer_repair) return;
-            // Valid mandatory short repairs are handled by recurrence() from
-            // the producer's prepared tokens. Other selected requests retain
-            // the same standalone precision arithmetic, without a second cache.
-            const int first_row = value_slice * Rows;
-            for (int row = first_row + warp; row < first_row + Rows; row += Workers + 2)
-                conditioned::repair_value<float, Track>(a.repair, seq, head, row, lane, nullptr, track);
-            return;
-        }
     }
-    if (nt == 0) return;
+    // K1 may leave factors unwritten on flagged tiles. Rebuild them locally
+    // using normalized Q/K and continue from this CTA's FP32 master.
+    static_assert(!Track && !DirectOutput && !ShortFp32);
     int const dv_cta = value_slice * Rows;
     // The masked MMA coordinate exposes the same legal worker range as
     // FlashKDA, without specializing any public tensor dimensions.
@@ -379,16 +340,41 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
         AiuTileLoader<BF16, 16, 64, (Rows + 63) / 64> lv;
         lv.init(a.v + head * 128 + (dv_cta / 64) * 64, eos, 128 - (dv_cta / 64) * 64,
                 a.v_stride);
+        unsigned mask = 0;
+        int protect = -1;
         for (int t = 0; t < nt; ++t) {
             int const st = t % Stages;
             sm.pipe.producer_acquire(st, t);
             auto &z = sm.in[st];
             BF16 const *slot = a.ws + (int64_t(head) * a.tiles + tile_base + t) * WS_SLOT_UNITS;
-            bool local_repair = false;
-            if constexpr (Track || LocalRepair) {
-                local_repair = (*reinterpret_cast<const int32_t*>(slot + WS_OFF_CONDITION_U) & 1) != 0;
-                if (lane == 0) z.raw.condition = int(local_repair);
+            // Stripe metadata fetches across lanes. All lanes consume the
+            // same ballot before the stage is published to the MMA warps.
+            if (LocalRepair && (t & 31) == 0) {
+                int flags = 0;
+                if (lane < nt - t) {
+                    const BF16* f = slot + lane * WS_SLOT_UNITS + WS_OFF_CONDITION_U;
+                    flags = *reinterpret_cast<const int32_t*>(f);
+                }
+                mask = __ballot_sync(0xffffffff, flags & 1);
+                if constexpr (LocalRepair) {
+                    // A marked tile can be before or after the projection,
+                    // even in another window. Check the live, unsplit head
+                    // at most once per producer warp and only on weak decay.
+                    const unsigned weak = __ballot_sync(0xffffffff, flags & 4);
+                    if (weak && protect < 0) {
+                        bool mandatory = false;
+                        for (int i = lane; i < head_tiles; i += 32) {
+                            const BF16* f = a.ws + (int64_t(head) * a.tiles + head_start + i)
+                                * WS_SLOT_UNITS + WS_OFF_CONDITION_U;
+                            mandatory |= (*reinterpret_cast<const int32_t*>(f) & 1) != 0;
+                        }
+                        protect = int(__any_sync(0xffffffff, mandatory));
+                    }
+                    if (protect == 1) mask |= weak;
+                }
             }
+            const bool local_repair = (mask >> (t & 31)) & 1u;
+            if (LocalRepair && lane == 0) z.raw.condition = int(local_repair);
             if (local_repair) {
                 if constexpr (LocalRepair && !Track) {
                     // Ordinary K1 may leave selected transforms unwritten.
@@ -440,7 +426,7 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                 for (int packet = lane; packet < 16 * Rows / 8; packet += 32) {
                     const int row = packet / (Rows / 8), col = (packet % (Rows / 8)) * 8;
                     const int64_t token = int64_t(bos) + int64_t(t) * 16 + row;
-                    if (token < eos) {
+                    if (t >= overlap && token < eos) {
                         const int64_t off = token * a.heads * 128
                             + head * 128 + dv_cta + col;
                         *reinterpret_cast<uint4 *>(a.out + off) =
@@ -567,15 +553,17 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
 
                 }
             }
-            if constexpr (Track) {
-                if ((t + 1) * 16 == track_boundary) {
+            if constexpr (Window) {
+                if (t + 1 == overlap) {
                     CUTE_UNROLL
                     for (int k = 0; k < 8; ++k) {
                         CUTE_UNROLL
-                        for (int j = 0; j < decltype(size(state[k]))::value; ++j) {
+                        for (int j = 0; j < decltype(size(state[0]))::value; j += 2) {
                             const auto c = frag_coord_mn(lane, j);
-                            const int64_t offset = ((int64_t(seq) * a.heads + head) * 128 + dv + c.m) * 128 + k * 16 + c.n;
-                            { track->state[offset] = master[k](j); }
+                            const int64_t off = ((int64_t(output_slot - 1) * a.heads + head) * 128
+                                + dv + c.m) * 128 + k * 16 + c.n;
+                            *reinterpret_cast<float2*>(published + off) =
+                                make_float2(master[k](j), master[k](j + 1));
                         }
                     }
                 }
@@ -597,7 +585,7 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                         + int64_t(dv + c.m) * 128 + k * 16 + c.n;
                     BF16 pair[2] = {state[k](2 * j), state[k](2 * j + 1)};
                     if (public_state_fp32) {
-                        *reinterpret_cast<float2*>(static_cast<float*>(a.final) + off) =
+                        *reinterpret_cast<float2*>(published + off) =
                             make_float2(master[k](2 * j), master[k](2 * j + 1));
                     } else {
                         *reinterpret_cast<uint32_t *>(static_cast<BF16 *>(a.final) + off) =

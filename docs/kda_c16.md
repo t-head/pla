@@ -18,6 +18,41 @@ padded-tail initialization. Requests of one to three tokens inside a batch
 consume the producer's cached repair tokens. Explicit inverse and prefix
 repair settings preserve the established implementation and its controls.
 
+## Local repair and verified windows
+
+Enable with `PLA_FLASHKDA_TC02_C16=1` on TC02. The default stays off.
+The producer marks mandatory repairs in bit 0 of the tile's condition word.
+The consumer reconstructs normalized inputs for those tiles and applies
+the recurrence to its live FP32 master. Never read an incomplete transform
+as a valid factor. A single marked tile no longer forces a long, strongly
+decaying request through token-by-token repair for the entire head.
+
+BF16 projection can lose a small difference between persistent FP32 values.
+Bit 2 marks tiles with a per-channel decay product greater than 0.5, the
+threshold used in the passive-channel check. If any mandatory repair exists
+in the same sequence and head, these tiles also use local repair. The producer
+warp consults the entire head on demand, including tiles in other windows
+and on either side of the current tile. This guard is a numerical heuristic.
+It does not guarantee FP64 equivalence of arbitrary BF16 projections.
+
+For small grids, `c16_parts` budgets parallel windows using only the static
+token, head and sequence counts. Scratch holds two FP32 matrices per head
+and window, with a maximum of 512 pairs (64 MiB). Actual window bounds
+depend on the live sequence offsets. Empty and short sequences retain their
+dedicated paths. The first window starts at the true input state. Later
+windows replay four overlapping C16 tiles from zero to propose a carry
+and suppress output writes in the overlap.
+
+On the same stream a verifier compares each proposed FP32 carry bit for
+bit with the preceding window's end state. Equality at every cut establishes
+equivalence to an unsplit scan by induction for that value slice. Otherwise
+the verifier recomputes the full slice from the original input. For split
+sequences all final-state stores to user buffers are deferred until this
+step, so in-place indexed pools are safe. This check covers segmentation,
+independently of the accuracy of the underlying C16 arithmetic. Weak decay
+can make replay expensive. The policy excludes larger grids that already
+provide enough independent work.
+
 ## Verification on a 39-CU TC02
 
 Build the flashkdapro namespace and run from outside the checkout with the
@@ -45,7 +80,10 @@ python "$ROOT/scripts/prefill/generalized_prefill_replay.py" \
 ```
 
 The independent FP64 tests include indexed mutable graphs, empty slots, tiny
-requests and a switch between the C16 and prefix-repair paths. The list sweep
+requests and a switch between the C16 and prefix-repair paths. The window
+tests change sequence boundaries, pool indices and decay on graph replay.
+The projection tests place the only saturated tile before and after a
+cancelling query, with both split and unsplit inputs. The list sweep
 uses the same build's serial path as a differential check. The public tests
 also exercise fallback paths. A successful test count alone gives no measure
 of C16 coverage.

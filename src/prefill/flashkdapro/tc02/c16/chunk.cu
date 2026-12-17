@@ -15,13 +15,79 @@ template <int Rows> constexpr int Threads = 32 * (Rows / 16 + 2);
 template <int Rows>
 __global__ __launch_bounds__(Threads<Rows>, BlocksPerUnit) void scan(Args a) {
     __shared__ pla_c16_bf16::RecurrenceStorage<Rows, Stages> storage;
-    pla_c16_bf16::recurrence_body<Rows, Stages, 1, false, false, Direct>(
+    const int seq = blockIdx.x / (128 / Rows);
+    const int slice = blockIdx.x % (128 / Rows);
+    const int bos = a.cu ? a.cu[seq] : seq * (a.tokens / a.sequences);
+    const int eos = a.cu ? a.cu[seq + 1] : (seq + 1) * (a.tokens / a.sequences);
+    const int nt = (eos - bos + 15) / 16;
+    const int tile = pla_c16_bf16::serial_tile_base(a, seq, bos, eos);
+    const int t = int(threadIdx.x);
+    bool flagged = false;
+    for (int i = t; i < nt; i += Threads<Rows>) {
+        auto* slot = a.ws + (int64_t(blockIdx.y) * a.tiles + tile + i) * flashkda::WS_SLOT_UNITS;
+        flagged |= (*reinterpret_cast<const int32_t*>(slot + flashkda::WS_OFF_CONDITION_U) & 1) != 0;
+    }
+    const bool any = __any_sync(0xffffffff, flagged);
+    if ((t & 31) == 0) storage.nonzero[t/32] = int(any);
+    __syncthreads();
+    int repair = 0;
+    #pragma unroll
+    for (int i = 0; i < Threads<Rows>/32; ++i) repair |= storage.nonzero[i];
+    // Retain an independent uncomplicated pipeline for unflagged inputs.
+    if (repair)
+        pla_c16_bf16::recurrence_body<Rows, Stages, 1, false, true, Direct>(a, storage, seq, slice);
+    else
+        pla_c16_bf16::recurrence_body<Rows, Stages, 1, false, false, Direct>(a, storage, seq, slice);
+}
+template <int Rows>
+__global__ __launch_bounds__(Threads<Rows>, BlocksPerUnit) void windows(Args a) {
+    __shared__ pla_c16_bf16::RecurrenceStorage<Rows, Stages> storage;
+    pla_c16_bf16::recurrence_body<Rows, Stages, 1, false, true, false, false, true>(
         a, storage, blockIdx.x / (128 / Rows), blockIdx.x % (128 / Rows));
+}
+
+// A CTA verifies all boundaries for its disjoint V slice. Equality of
+// consecutive FP32 carries proves correctness by induction, including the
+// rounded MMA view. On mismatch recompute from the untouched input slot.
+template <int Rows>
+__global__ __launch_bounds__(Threads<Rows>, BlocksPerUnit) void verify(Args a) {
+    constexpr int Slices = 128 / Rows;
+    const int seq = blockIdx.x / Slices, slice = blockIdx.x % Slices, head = blockIdx.y;
+    const int len = a.cu ? a.cu[seq+1] - a.cu[seq] : a.tokens / a.sequences;
+    const int count = pla_c16_bf16::window_count(a, (len + 15) / 16);
+    if (count <= 1) return;
+    __shared__ pla_c16_bf16::RecurrenceStorage<Rows, Stages> storage;
+    const int t = int(threadIdx.x);
+    constexpr int Vecs = Rows * 128 / 4;
+    const int stride = a.heads * 128 * 128 / 4;
+    const auto* states = reinterpret_cast<const uint4*>(a.boundaries)
+        + (2 * seq * a.parts + 1) * stride + (head * Slices + slice) * Vecs;
+    unsigned diff = 0;
+    for (int i = t; i < (count - 1) * Vecs; i += Threads<Rows>) {
+        const int off = 2 * (i / Vecs) * stride + i % Vecs;
+        const uint4 x = states[off], y = states[off + stride];
+        diff |= (x.x ^ y.x) | (x.y ^ y.y) | (x.z ^ y.z) | (x.w ^ y.w);
+    }
+    const bool mismatch = __any_sync(0xffffffff, diff != 0);
+    if ((t & 31) == 0) storage.nonzero[t / 32] = int(mismatch);
+    __syncthreads();
+    int replay = 0;
+    #pragma unroll
+    for (int i = 0; i < Threads<Rows>/32; ++i) replay |= storage.nonzero[i];
+    if (replay) {
+        pla_c16_bf16::recurrence_body<Rows, Stages, 1, false, true, Direct>(a, storage, seq, slice);
+    } else {
+        const int slot = a.output_indices ? a.output_indices[seq] : seq;
+        if (slot < 0) return;
+        auto* dst = reinterpret_cast<uint4*>(a.final)
+            + int64_t(slot) * stride + (head * Slices + slice) * Vecs;
+        for (int i = t; i < Vecs; i += Threads<Rows>) dst[i] = states[2*(count-1)*stride + i];
+    }
 }
 } // namespace ppukda
 
 int flashkda::launch_ppukda_c16(const ConditionedArguments& args, hggcStream_t stream,
-                      void* workspace, int tiles) {
+                      void* workspace, int tiles, float* scratch) {
     using namespace ppukda;
     static_assert(flashkda::WS_SLOT_UNITS == 7040);
     const int heads = args.heads, n = args.sequences, tokens = args.tokens;
@@ -44,6 +110,16 @@ int flashkda::launch_ppukda_c16(const ConditionedArguments& args, hggcStream_t s
     a.cu = cu; a.tokens = tokens; a.heads = heads; a.sequences = n;
     a.tiles = tiles; a.v_stride = args.v_stride; a.fp32 = true;
     a.repair = args; a.tile_prefix = prefix;
+    if (scratch) {
+        constexpr int R = 32;
+        a.parts = flashkda::c16_parts(tokens, heads, n);
+        a.boundaries = scratch;
+        ppukda::windows<R><<<dim3(n * (128/R), heads, a.parts), Threads<R>, 0, stream>>>(a);
+        const auto err = hggcGetLastError();
+        if (err != hggcSuccess) return int(err);
+        ppukda::verify<R><<<dim3(n * (128/R), heads), Threads<R>, 0, stream>>>(a);
+        return int(hggcGetLastError());
+    }
     // Each value slice retains an FP32 master and scans its own chunk factors.
     // Only a single sequence guarantees equal scan lengths across the grid.
     // Estimate waves at the launch target, assuming factor sharing reduces
