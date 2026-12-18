@@ -6,6 +6,7 @@ The committed fixture is the audited 2092-token, 8-head prefix of the full
 bitwise identical to the original OperatorsForge checkpoint audit.
 """
 
+import gc
 import hashlib
 import math
 from pathlib import Path
@@ -526,6 +527,119 @@ def test_qwen38_real_gate_raw_indexed_state_prefill(auto_cp):
     untouched = torch.tensor([0, 2, 4, 5], dtype=torch.long, device="cuda")
     assert torch.equal(raw_pool[untouched], base_pool[untouched])
     assert torch.equal(activated_pool[untouched], base_pool[untouched])
+
+
+@pytest.mark.parametrize("tokens,heads,key_heads,mode", [
+    (512, 8, 2, 1),       # Short fused KKT.
+    (4095, 16, 2, 2),     # Packed coefficients without split output.
+    (4096, 16, 2, 3),     # Two CTAs per V head still leave CUs idle.
+    (4096, 32, 8, 3),     # One full wave, four V heads per QK head.
+    (4096, 32, 4, 0),
+    (4096, 64, 16, 0),
+    (31584, 48, 16, 3),   # The next partial chunk crosses the 2 GiB budget.
+    (31585, 48, 16, 0),
+])
+def test_tc01_packed_coefficients_mode(tokens, heads, key_heads, mode):
+    from pla.prefill.flashqla.private.packed_coefficients import tc01_packed_coefficients_mode
+
+    assert tc01_packed_coefficients_mode(
+        8, 0, tokens, heads, key_heads, batch_size=1, indexed_state=True,
+        full_sequence=True, split_cus=64) == mode
+
+
+@pytest.mark.parametrize("override", [
+    dict(batch_size=2), dict(indexed_state=False), dict(full_sequence=False),
+    dict(force_cp=True), dict(group_override=True), dict(available=False),
+    dict(split_cus=0), dict(minor=9),
+])
+def test_tc01_split_output_exclusions(override):
+    from pla.prefill.flashqla.private.packed_coefficients import tc01_packed_coefficients_mode
+
+    options = dict(major=8, minor=0, num_tokens=4097, heads=6, key_heads=2,
+                   batch_size=1, indexed_state=True, full_sequence=True, split_cus=64)
+    assert tc01_packed_coefficients_mode(**options) == 3
+    assert tc01_packed_coefficients_mode(**(options | override)) == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a PPU device")
+@pytest.mark.parametrize("tokens,heads,key_heads,state_dtype,dispatch", [
+    (4095, 6, 2, torch.float32, "serial"),
+    (4096, 6, 2, torch.float32, "split"),
+    (4097, 6, 2, torch.float32, "split"),
+    (4097, 6, 2, torch.bfloat16, "serial"),
+    (4097, 32, 8, torch.float32, "split"),
+    (4097, 32, 4, torch.float32, "serial"),
+    (8192, 32, 8, torch.float32, "tile_oom"),
+    (8192, 32, 8, torch.float32, "coefficient_oom"),
+])
+@torch.inference_mode()
+def test_tc01_split_output_dispatch(monkeypatch, tokens, heads, key_heads, state_dtype, dispatch):
+    from pla.prefill.flashqla import _C, ops
+
+    device = torch.cuda.get_device_properties(0)
+    if (device.major, device.minor, device.multi_processor_count) != (8, 0, 64):
+        pytest.skip("split output requires 64-CU tc01")
+    if dispatch != "serial" and not ops._packed_coefficients_available:
+        pytest.skip("split output requires packed coefficients")
+    monkeypatch.delenv("FF_TC01_NGRP2", raising=False)
+    torch.manual_seed(72439)
+    qkv = torch.randn(tokens, (2 * key_heads + heads) * D, device="cuda", dtype=torch.bfloat16)
+    a = torch.randn(tokens, heads, device="cuda", dtype=qkv.dtype)
+    # Preserve enough initial state to detect a duplicate update on fallback.
+    b = torch.randn_like(a) - 5.0
+    bias = torch.zeros(heads, device="cuda", dtype=torch.float32)
+    a_log = torch.full_like(bias, -8.0)
+    cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
+    indices = torch.tensor([1], device="cuda", dtype=torch.int32)
+    initial = torch.randn(3, heads, D, D, device="cuda", dtype=state_dtype)
+
+    def run(pool):
+        return gdn_prefill_packed_qkv_fwd(
+            qkv, a, b, a_log, bias, cu, num_qk_heads=key_heads, num_v_heads=heads,
+            initial_state=pool, initial_state_indices=indices, output_final_state=False,
+            raw_cu_seqlens=(0, tokens))[2]
+
+    native_fwd = _C.fused_fwd
+
+    def limited_fwd(*args, **kwargs):
+        # Isolate the native allocations from cached blocks left by QKV preparation.
+        # In MiB, the output needs 64, the tiles 320 and each BF16 coefficient 16.
+        gc.collect()
+        torch.cuda.empty_cache()
+        budget_mib = 192 if dispatch == "tile_oom" else 408
+        limit = (torch.cuda.memory_reserved() + (budget_mib << 20)) / device.total_memory
+        previous = torch.cuda.get_per_process_memory_fraction()
+        before = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        try:
+            torch.cuda.set_per_process_memory_fraction(limit)
+            with torch.cuda.use_mem_pool(torch.cuda.MemPool()):
+                result = native_fwd(*args, **kwargs)
+        finally:
+            torch.cuda.set_per_process_memory_fraction(previous)
+        peak = torch.cuda.max_memory_allocated() - before
+        if dispatch == "coefficient_oom":
+            # The tiles and first coefficient must have been allocated before OOM.
+            assert peak >= (400 << 20)
+        else:
+            assert peak == result[0].nbytes
+        assert torch.cuda.memory_allocated() - before == result[0].nbytes
+        return result
+
+    reference_pool = initial.clone()
+    with patch.object(ops, "_packed_coefficients_available", False):
+        reference = run(reference_pool)
+    pool = initial.clone()
+    expect_oom = dispatch in ("tile_oom", "coefficient_oom")
+    ooms = torch.cuda.memory_stats()["num_ooms"]
+    with patch.object(_C, "fused_fwd", wraps=limited_fwd if expect_oom else native_fwd) as fused:
+        output = run(pool)
+    assert torch.cuda.memory_stats()["num_ooms"] == ooms + int(expect_oom)
+    fused.assert_called_once()
+    assert (fused.call_args.kwargs["split_chunks"] is not None) == (dispatch != "serial")
+    assert torch.equal(output.view(torch.uint8), reference.view(torch.uint8))
+    assert torch.equal(pool.view(torch.uint8), reference_pool.view(torch.uint8))
+    assert torch.equal(pool[::2], initial[::2])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a PPU device")

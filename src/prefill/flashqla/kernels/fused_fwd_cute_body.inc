@@ -40,8 +40,10 @@
   constexpr int FF_NThreads = FF_WG * NGRP;
 #if defined(FF_BODY_PACKED_TC01)
   constexpr bool FF_PACKED_TC01 = true;
+  constexpr bool FF_SPLIT_O = SplitO;
 #else
   constexpr bool FF_PACKED_TC01 = false;
+  constexpr bool FF_SPLIT_O = false;
 #endif
 #if defined(FLASHQLA_ARCH_100) && defined(FF_VD_INPLACE)
   constexpr bool FF_REUSE_VD = true;
@@ -402,7 +404,7 @@
     // The H12 specialization issues chunk c+1 after chunk c's drain barrier
     // (see below), so its prologue seeds only the first chunk.
 #if defined(FF_BODY_PACKED_TC01)
-    ff_preload_packed_chunks_tc01<Element, H, Hg, NGRP>(
+    ff_preload_packed_chunks_tc01<Element, H, Hg, NGRP, SplitO>(
         1, seq_start, 0, seq_end, warp, lane,
         Q_all, K_all, V_all, A_all, g_all, b_all,
         q, k, v, a, g, beta, kv_head_idx, head_idx, v_token_stride,
@@ -440,6 +442,32 @@
     float*  g_buf = g_all + p * FF_CS;   // g/beta for chunk c: prefetched by the
     float*  b_buf = b_all + p * FF_CS;   // prior iteration (or prologue for c=0).
 
+#if defined(FF_BODY_PACKED_TC01)
+    uint32_t early_h[FF_DK / 16][1][4];
+    if constexpr (SplitO) {
+      // Keep this schedule local to SplitO. Sharing the packing lambda
+      // changes HGCC scheduling for the 8-head kernel.
+      CUTE_UNROLL
+      for (int kt = 0; kt < FF_DK / 16; ++kt) {
+        uint32_t h_c_regs[4];
+        CUTE_UNROLL
+        for (int i = 0; i < 4; ++i) {
+          uint32_t lo = fq::element_bits16<Element>(
+              fq::float_to_element<Element>(rHreg(2 * i, 0, kt)));
+          uint32_t hi = fq::element_bits16<Element>(
+              fq::float_to_element<Element>(rHreg(2 * i + 1, 0, kt)));
+          h_c_regs[i] = fq::pack_b16x2_u32(lo, hi);
+        }
+        fq::cfrag_to_afrag_mma_u32<Element>(h_c_regs, early_h[kt][0], l & 31);
+      }
+      auto& tile = tiles[(c * H + head_idx) * 2 + blockIdx.z];
+      CUTE_UNROLL
+      for (int i = 0; i < FF_DK / 16; ++i) {
+        const auto* a = early_h[i][0];
+        tile.h[i][l] = make_uint4(a[0], a[1], a[2], a[3]);
+      }
+    }
+#endif
     // ================= PHASE A: drain the active chunk's DMA =====================
     if (!is_aux) {
     if (actual == FF_CS) {
@@ -483,6 +511,16 @@
 
     // ============ PHASE A-tail: g_exp / g_rev / stable g snapshot =========
     __syncthreads();  // publish AIU-drained chunk data (K/V/Q/A/g/b) to all
+#if defined(FF_BODY_PACKED_TC01)
+    // Stage only full chunks. The prologue and partial tail use their original loads.
+    float next_exp = 0.0f, next_rev = 0.0f;
+    const bool stage_g = SplitO && c + 1 < full_chunks && (tx >> 5) == 3;
+    if (stage_g) {
+      const int64_t j = (int64_t)(chunk_start + FF_CS + (tx & 31)) * H + head_idx;
+      next_exp = g[j];
+      next_rev = beta[j];
+    }
+#endif
     if constexpr (FF_TC02_GVA_SPEC || FF_PACKED_TC01) {
       // Every thread has finished chunk c-1 at this barrier, and after the
       // drain barrier the register chain only reads shared memory.  Slot
@@ -493,7 +531,7 @@
         const int warp = tx >> 5;
         const int lane = tx & 31;
 #if defined(FF_BODY_PACKED_TC01)
-        ff_preload_packed_chunks_tc01<Element, H, Hg, NGRP>(
+        ff_preload_packed_chunks_tc01<Element, H, Hg, NGRP, SplitO, SplitO>(
             1, chunk_start + FF_CS, (c + 1) % FF_NBUF, seq_end, warp, lane,
             Q_all, K_all, V_all, A_all, g_all, b_all,
             q, k, v, a, g, beta, kv_head_idx, head_idx, v_token_stride,
@@ -810,6 +848,11 @@
     auto o_acc = fq::make_acc<FF_DVH, FF_CS, MmaO, Element>(l);
     auto u_acc = fq::make_acc<FF_DVH, FF_CS, MmaO, Element>(l);
 #endif
+#if defined(FF_BODY_PACKED_TC01)
+    if constexpr (SplitO) {
+      ff_gemm_regA_qkB_m4<Element, false>(early_h, Q_buf, K_buf, l, o_acc, u_acc);
+    } else
+#endif
     {
     // Register h^T -> architecture-native A fragments, one tile at a time.
     uint32_t h_a_regs[FF_DK / 16][1][4];
@@ -831,6 +874,14 @@
     ff_gemm_regA_qkB_m4<Element>(
         h_a_regs, Q_buf, K_buf, l, o_acc, u_acc);
     }
+#if defined(FF_BODY_PACKED_TC01)
+    // The next drain barrier publishes these coefficients to all warps.
+    if (stage_g) {
+      const int j = ((c + 1) % FF_NBUF) * FF_CS + (tx & 31);
+      g_all[j] = next_exp;
+      b_all[j] = next_rev;
+    }
+#endif
     auto rO = cute::recast<float>(o_acc);
     CUTE_UNROLL
     for (int m = 0; m < cute::size<1>(tc_csdv); ++m) {
@@ -951,6 +1002,16 @@
       }
     }
 
+#if defined(FF_BODY_PACKED_TC01)
+    if constexpr (SplitO) {
+      auto& tile = tiles[(c * H + head_idx) * 2 + blockIdx.z];
+      CUTE_UNROLL
+      for (int i = 0; i < FF_CS / 16; ++i) {
+        const auto* a = vd_a_regs[i][0];
+        tile.vd[i][l] = make_uint4(a[0], a[1], a[2], a[3]);
+      }
+    }
+#endif
     if constexpr (FF_REUSE_VD) {
     // Consume the unscaled Vd fragment before reusing its A registers for gVd.
     ff_gemm_regA_swzlB_m4<FF_CS, FF_CS, Element>(
@@ -995,15 +1056,16 @@
       ff_gemm_regA_ktB_m4_acc<Element>(vd_a_regs, K_buf, l, h_reg);
     } else {
       ff_gemm_regA_ktB_m4_acc<Element>(gvd_a_regs, K_buf, l, h_reg);
-      ff_gemm_regA_swzlB_m4<FF_CS, FF_CS, Element>(
-          vd_a_regs, Pg_g, l, o_acc, /*clear_acc=*/false);
+      if constexpr (!FF_SPLIT_O)
+        ff_gemm_regA_swzlB_m4<FF_CS, FF_CS, Element>(
+            vd_a_regs, Pg_g, l, o_acc, /*clear_acc=*/false);
     }
 
     // The DV-major fragment owns a [DV16,CS32] O^T tile per warp.  Transpose it
     // once in registers and publish two aligned int4 vectors per lane.  This
     // removes the Wswz_g scatter, group barrier and TSM reload from the final
     // output path without reintroducing scalar/uncoalesced global stores.
-    if (chunk_start >= output_start) {
+    if (!FF_SPLIT_O && chunk_start >= output_start) {
       Element* O_ptr = o + (int64_t)chunk_start * H * FF_DV
                        + head_idx * FF_DV;
       ff_store_ot_register_direct<Element>(

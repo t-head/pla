@@ -21,4 +21,4 @@ void launch_gdn_packed_fwd_tc01(
     void* raw_state, const int* raw_state_indices, bool state_bf16,
     const int* cu, int tokens, int H, int Hg, float scale, int dtype,
     int64_t v_token_stride, const int* precision_flags,
-    int device_index, hggcStream_t stream);
+    void* output_tiles, int device_index, hggcStream_t stream);

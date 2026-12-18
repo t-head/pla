@@ -725,14 +725,16 @@ def chunk_gated_delta_rule_fwd(
     packed = None
     packed_mode = 0
     if q.is_cuda and not direct_precision:
-        major, minor, _ = _cuda_device_properties(q.device.index)
+        major, minor, cu_count = _cuda_device_properties(q.device.index)
         packed_mode = tc01_packed_coefficients_mode(
             major, minor, valid_num_tokens, H, Hg,
             batch_size=batch, indexed_state=indexed_state,
             full_sequence=(raw_cu == (0, num_tokens) and valid_num_tokens == num_tokens),
             force_cp=force_tc01_cp_candidate,
             group_override=os.environ.get("FF_TC01_NGRP2", "")[:1] in ("0", "1"),
-            available=_packed_coefficients_available)
+            available=_packed_coefficients_available,
+            split_cus=cu_count if (cu_count == 64 and use_raw_gating and normalize_qk
+                                    and q.dtype == torch.bfloat16 and state_dtype == torch.float32) else 0)
     coefficients = None
     if use_folded:
         A, coefficients = flashqla_cute.folded_coefficients(
@@ -895,7 +897,8 @@ def chunk_gated_delta_rule_fwd(
             initial_state_indices if indexed_state else None,
             output_final_state, state_dtype == torch.bfloat16,
             None, None, None, *packed_argument, precision_flags=forward_flags, coefficients=coefficients,
-            skip_folded_repair_heads=skip_folded_heads)
+            skip_folded_repair_heads=skip_folded_heads,
+            split_chunks=chunk_indices if packed_mode == 3 else None)
 
     if precision_inputs is not None:
         apply_precision(o, initial_state if indexed_state else (ht if output_final_state else None))

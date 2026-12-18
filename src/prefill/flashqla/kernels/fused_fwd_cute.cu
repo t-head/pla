@@ -476,7 +476,7 @@ __device__ __forceinline__ void ff_gemm_kt_regB_n4_acc(
 // Transposed register-chain helpers for the 4x1 warp layout. The caller
 // supplies architecture-correct A fragments. Swizzled B loads use the native
 // copy traits on tc01 and the compact direct TSM sequence on tc02.
-template <typename Element, typename TC0, typename TC1>
+template <typename Element, bool WithQ = true, bool WithK = true, typename TC0, typename TC1>
 __device__ __forceinline__ void ff_gemm_regA_qkB_m4(
     const uint32_t h_regs[FF_DK / 16][1][4],
     const Element* Qswz, const Element* Kswz, int tidx,
@@ -514,14 +514,18 @@ __device__ __forceinline__ void ff_gemm_regA_qkB_m4(
   cute::clear(hk_acc);
   CUTE_UNROLL
   for (int kt = 0; kt < FF_DK / 16; ++kt) {
-    cute::copy(scpB, tQsB(cute::_, cute::_, kt),
-               tBrB(cute::_, cute::_, kt));
-    cute::gemm(mma, rA_full(cute::_, cute::_, kt),
-               rB_full(cute::_, cute::_, kt), hq_acc);
-    cute::copy(scpB, tKsB(cute::_, cute::_, kt),
-               tBrB(cute::_, cute::_, kt));
-    cute::gemm(mma, rA_full(cute::_, cute::_, kt),
-               rB_full(cute::_, cute::_, kt), hk_acc);
+    if constexpr (WithQ) {
+      cute::copy(scpB, tQsB(cute::_, cute::_, kt),
+                 tBrB(cute::_, cute::_, kt));
+      cute::gemm(mma, rA_full(cute::_, cute::_, kt),
+                 rB_full(cute::_, cute::_, kt), hq_acc);
+    }
+    if constexpr (WithK) {
+      cute::copy(scpB, tKsB(cute::_, cute::_, kt),
+                 tBrB(cute::_, cute::_, kt));
+      cute::gemm(mma, rA_full(cute::_, cute::_, kt),
+                 rB_full(cute::_, cute::_, kt), hk_acc);
+    }
   }
 #else
   (void)tidx;
@@ -1008,7 +1012,8 @@ constexpr int FF_NBUF = 2;
 #endif
 
 // ---- Multi-warp split AIU preload helper ----
-template <typename Element, int H, int Hg, int NGRP>
+template <typename Element, int H, int Hg, int NGRP, bool SplitO = false,
+          bool DeferG = false>
 __device__ __forceinline__ void ff_preload_chunks_split_aiu(
     int n_chunks, int start, int first_slot, int seq_end,
     int warp, int lane,
@@ -1054,7 +1059,7 @@ __device__ __forceinline__ void ff_preload_chunks_split_aiu(
     constexpr int a_warp = NGRP == 1 ? 2 : 5;
     constexpr int g_warp = NGRP == 1 ? 3 : 2;
     constexpr int b_warp = NGRP == 1 ? 3 : 6;
-    if (warp == 0 && lane == 0)
+    if (!SplitO && warp == 0 && lane == 0)
       ff_aiu_swzl_write_kq_cs32<Element>(
           Q_all + slot * FF_KELEMS, Qs, Hg * FF_DK, FF_CS);
     if (warp == k_warp && lane == 0)
@@ -1074,7 +1079,7 @@ __device__ __forceinline__ void ff_preload_chunks_split_aiu(
       ff_aiu_load_2d_b16(A_all + slot * FF_AELEMS, As, FF_CS, FF_CS,
                          (int64_t)H * FF_CS * 2);
 #endif
-    if (warp == g_warp)
+    if (!DeferG && warp == g_warp)
 #if defined(FLASHQLA_ARCH_100)
       g_all[slot * FF_CS + lane] = gs[(int64_t)lane * H];
 #else
@@ -1083,7 +1088,7 @@ __device__ __forceinline__ void ff_preload_chunks_split_aiu(
                          reinterpret_cast<const __half*>(gs), 2, FF_CS,
                          (int64_t)H * 4);
 #endif
-    if (warp == b_warp)
+    if (!DeferG && warp == b_warp)
 #if defined(FLASHQLA_ARCH_100)
       b_all[slot * FF_CS + lane] = bs[(int64_t)lane * H];
 #else
@@ -1444,7 +1449,8 @@ enum class FfStateMode : int {
 // unrolled body and measurably slows the fp32 path down. With the dtype fixed
 // here the fp32 instantiation generates exactly the fp32-only code it replaces.
 // Packed coefficients are copied without another gate/Element conversion.
-template <typename Element, int H, int Hg, int NGRP>
+template <typename Element, int H, int Hg, int NGRP, bool SplitO = false,
+          bool DeferG = false>
 __device__ __forceinline__ void ff_preload_packed_chunks_tc01(
     int n_chunks, int start, int first_slot, int seq_end, int warp, int lane,
     Element* Q, Element* K, Element* V, Element* A, float* g, float* b,
@@ -1456,11 +1462,11 @@ __device__ __forceinline__ void ff_preload_packed_chunks_tc01(
     if (min(FF_CS, seq_end - begin) < FF_CS) return;
     const int slot = (first_slot + i) % FF_NBUF;
 #if defined(FLASHQLA_ARCH_100)
-    if (warp == 0 && lane == 0)
+    if (!SplitO && warp == 0 && lane == 0)
       ff_load_a_tile_tc01<Element>(Pg + slot * FF_AELEMS,
           pg + ((int64_t)begin * H + head) * FF_CS, H * FF_CS, FF_CS);
 #endif
-    ff_preload_chunks_split_aiu<Element, H, Hg, NGRP>(
+    ff_preload_chunks_split_aiu<Element, H, Hg, NGRP, SplitO, DeferG>(
         1, begin, slot, seq_end, warp, lane, Q, K, V, A, g, b,
         q, k, v, a, ex, rev, kh, head, v_stride);
   }
@@ -1523,15 +1529,78 @@ fused_fwd_cp_cute_indexed_kernel(
 #undef FF_BODY_INDEXED_TC01
 }
 
+// Preserve the BF16 MMA operand bits, including the partial last chunk.
+// Adjacent lanes store adjacent 16-byte vectors. The live state stays FP32.
+struct FfOutputTile {
+  uint4 h[FF_DK / 16][FF_WG];
+  uint4 vd[FF_CS / 16][FF_WG];
+};
+static_assert(sizeof(FfOutputTile) == FF_DVH * (FF_DK + FF_CS) * 2);
+
+template <typename Element, int H, int Hg>
+__global__ void __launch_bounds__(FF_WG, 1) packed_output_tc01_kernel(
+    Element* o, const Element* q, const Element* pg, const float* ex,
+    const int* cu, float scale, const int* precision_flags, const FfOutputTile* tiles) {
+#if defined(FLASHQLA_ARCH_100) && FF_REG_CHAIN && FF_GEMM_REORDER
+  const int c = blockIdx.x, head = blockIdx.y, kh = head / (H / Hg);
+  if (precision_flags && precision_flags[kh]) return;
+  const int start = cu[0] + c * FF_CS;
+  const int actual = min(FF_CS, cu[1] - start);
+  if (actual <= 0) return;
+  const int l = threadIdx.x;
+  extern __shared__ char smem[];
+  Element* Q = reinterpret_cast<Element*>(smem);
+  Element* P = Q + FF_KELEMS;
+  float* g_exp = reinterpret_cast<float*>(P + FF_AELEMS);
+  if (l == 0)
+    ff_load_qk_tile_tc01<Element>(Q, q + (start * Hg + kh) * FF_DK, Hg * FF_DK, actual);
+  if (l == 32)
+    ff_load_a_tile_tc01<Element>(P, pg + (start * H + head) * FF_CS, H * FF_CS, actual);
+  if (l < FF_CS) g_exp[l] = l < actual ? ex[(start + l) * H + head] : 0.0f;
+  ff_aiu_commit();
+
+  const auto& tile = tiles[(c * H + head) * 2 + blockIdx.z];
+  uint32_t h[FF_DK / 16][1][4], vd[FF_CS / 16][1][4];
+  CUTE_UNROLL
+  for (int i = 0; i < FF_DK / 16; ++i) {
+    const uint4 a = tile.h[i][l];
+    h[i][0][0] = a.x; h[i][0][1] = a.y; h[i][0][2] = a.z; h[i][0][3] = a.w;
+  }
+  CUTE_UNROLL
+  for (int i = 0; i < FF_CS / 16; ++i) {
+    const uint4 a = tile.vd[i][l];
+    vd[i][0][0] = a.x; vd[i][0][1] = a.y; vd[i][0][2] = a.z; vd[i][0][3] = a.w;
+  }
+  ff_aiu_wait_group<0>();
+  __syncthreads();
+
+  using Mma = FfMmaM4T<Element>;
+  auto acc = fq::make_acc<FF_DVH, FF_CS, Mma, Element>(l);
+  auto unused = fq::make_acc<FF_DVH, FF_CS, Mma, Element>(l);
+  ff_gemm_regA_qkB_m4<Element, true, false>(h, Q, Q, l, acc, unused);
+  Mma mma;
+  auto coords = mma.get_thread_slice(l).partition_C(cute::make_identity_tensor(
+      cute::make_shape(cute::Int<FF_DVH>{}, cute::Int<FF_CS>{})));
+  auto rO = cute::recast<float>(acc);
+  CUTE_UNROLL
+  for (int i = 0; i < cute::size(coords); ++i)
+    rO(i) *= scale * g_exp[cute::get<1>(coords(i))];
+  ff_gemm_regA_swzlB_m4<FF_CS, FF_CS, Element>(vd, P, l, acc, false);
+  ff_store_ot_register_direct<Element>(acc, o + (start * H + head) * FF_DV,
+                                      H * FF_DV, blockIdx.z * FF_DVH, l, actual);
+#endif
+}
+
 // The same state/output arithmetic as the ordinary indexed body. Only the
 // independent Pg/Ag/Exp/Rev preparation and its publication are replaced.
-template <typename Element, int H_TPL, int Hg_TPL, bool STATE_BF16>
+template <typename Element, int H_TPL, int Hg_TPL, bool STATE_BF16, bool SplitO>
 __global__ void __launch_bounds__(128, 1) fused_fwd_packed_tc01_kernel(
     Element* o, const Element* q, const Element* k, const Element* v,
     const Element* a, const float* beta, const float* g,
     const Element* precomputed_pg, fq::StatePool<STATE_BF16>* raw_state,
     const int* raw_state_indices, const int* cu_seqlens,
-    int num_tokens, float scale, int64_t v_token_stride, const int* precision_flags) {
+    int num_tokens, float scale, int64_t v_token_stride, const int* precision_flags,
+    FfOutputTile* tiles) {
 #if defined(FLASHQLA_ARCH_100) && FF_REG_CHAIN && FF_GEMM_REORDER
   constexpr int NGRP = 1, DVH_TPL = 64;
   constexpr bool AUX_P_TPL = false;
@@ -2112,26 +2181,27 @@ void launch_fused_fwd_cp_cute(
       else { FF_LAUNCH_E(ElementType, HV, HGV, 2, 64); }                         \
     }
 
-#define FF_DISPATCH_ALL(ElementType) \
-  FF_DISPATCH_E(ElementType, 128, 16) \
-  FF_DISPATCH_E(ElementType,  64, 16) \
-  FF_DISPATCH_E(ElementType,  64,  8) \
-  FF_DISPATCH_E(ElementType,  48, 16) \
-  FF_DISPATCH_E(ElementType,  32, 16) \
-  FF_DISPATCH_E(ElementType,  32,  8) \
-  FF_DISPATCH_E(ElementType,  32,  4) \
-  FF_DISPATCH_E(ElementType,  24,  8) \
-  FF_DISPATCH_E(ElementType,  16, 16) \
-  FF_DISPATCH_E(ElementType,  16,  8) \
-  FF_DISPATCH_E(ElementType,  16,  4) \
-  FF_DISPATCH_E(ElementType,  16,  2) \
-  FF_DISPATCH_E(ElementType,  12,  4) \
-  FF_DISPATCH_E(ElementType,   8,  4) \
-  FF_DISPATCH_E(ElementType,   8,  2) \
-  FF_DISPATCH_E(ElementType,   8,  1) \
-  FF_DISPATCH_E(ElementType,   6,  2) \
-  FF_DISPATCH_E(ElementType,   4,  2)
+#define FF_FOR_HEADS(APPLY, ElementType) \
+  APPLY(ElementType, 128, 16) \
+  APPLY(ElementType,  64, 16) \
+  APPLY(ElementType,  64,  8) \
+  APPLY(ElementType,  48, 16) \
+  APPLY(ElementType,  32, 16) \
+  APPLY(ElementType,  32,  8) \
+  APPLY(ElementType,  32,  4) \
+  APPLY(ElementType,  24,  8) \
+  APPLY(ElementType,  16, 16) \
+  APPLY(ElementType,  16,  8) \
+  APPLY(ElementType,  16,  4) \
+  APPLY(ElementType,  16,  2) \
+  APPLY(ElementType,  12,  4) \
+  APPLY(ElementType,   8,  4) \
+  APPLY(ElementType,   8,  2) \
+  APPLY(ElementType,   8,  1) \
+  APPLY(ElementType,   6,  2) \
+  APPLY(ElementType,   4,  2)
 
+#define FF_DISPATCH_ALL(ElementType) FF_FOR_HEADS(FF_DISPATCH_E, ElementType)
   if (dtype_tag == 0) { FF_DISPATCH_ALL(__half) }
   else { FF_DISPATCH_ALL(__ppu_bfloat16) }
 
@@ -2166,14 +2236,15 @@ void launch_gdn_packed_fwd_tc01(
     void* raw_state, const int* raw_state_indices, bool state_bf16,
     const int* cu, int tokens, int H, int Hg, float scale, int dtype,
     int64_t v_token_stride, const int* precision_flags,
-    int device_index, hggcStream_t stream) {
+    void* output_tiles, int device_index, hggcStream_t stream) {
   if (!gdn_packed_coefficients_tc01_enabled())
     throw std::runtime_error("packed GDN requires the register-chain reordered schedule");
   const dim3 grid(1, H, 2), block(128);
   constexpr int shared = flashqla_cute::FF_TOTAL_TC01;
-#define PACKED_LAUNCH(E, HV, HGV, SBF) do { \
+  auto* tiles = static_cast<flashqla_cute::FfOutputTile*>(output_tiles);
+#define PACKED_LAUNCH(E, HV, HGV, SBF, SPLIT) do { \
     using S = flashqla::StatePool<SBF>; \
-    auto kernel = flashqla_cute::fused_fwd_packed_tc01_kernel<E,HV,HGV,SBF>; \
+    auto kernel = flashqla_cute::fused_fwd_packed_tc01_kernel<E,HV,HGV,SBF,SPLIT>; \
     auto configure = [&]() { \
       const auto status = hggcFuncSetAttribute(kernel, \
           hggcFuncAttributeMaxDynamicSharedMemorySize, 130 * 1024); \
@@ -2182,18 +2253,33 @@ void launch_gdn_packed_fwd_tc01(
     static std::once_flag done[32]; \
     if (device_index >= 0 && device_index < 32) \
       std::call_once(done[device_index], configure); else configure(); \
-    flashqla_cute::fused_fwd_packed_tc01_kernel<E,HV,HGV,SBF> \
+    flashqla_cute::fused_fwd_packed_tc01_kernel<E,HV,HGV,SBF,SPLIT> \
       <<<grid,block,shared,stream>>>( \
         static_cast<E*>(o), static_cast<const E*>(q), static_cast<const E*>(k), \
         static_cast<const E*>(v), static_cast<const E*>(ag), rev, ex, \
         static_cast<const E*>(pg), static_cast<S*>(raw_state), raw_state_indices, \
-        cu, tokens, scale, v_token_stride, precision_flags); \
+        cu, tokens, scale, v_token_stride, precision_flags, tiles); \
+    if constexpr (SPLIT) { \
+      constexpr int cs = flashqla_cute::FF_CS; \
+      constexpr int bytes = cs * ((flashqla_cute::FF_DK + cs) * sizeof(E) + sizeof(float)); \
+      flashqla_cute::packed_output_tc01_kernel<E,HV,HGV> \
+          <<<dim3((tokens + cs - 1) / cs, HV, 2), block, bytes, stream>>>( \
+              static_cast<E*>(o), static_cast<const E*>(q), static_cast<const E*>(pg), \
+              ex, cu, scale, precision_flags, tiles); \
+    } \
     return; \
   } while (0)
 #define PACKED_STATE(E, HV, HGV) do { \
-    if (state_bf16) { PACKED_LAUNCH(E,HV,HGV,true); } \
-    else { PACKED_LAUNCH(E,HV,HGV,false); } \
+    if (state_bf16) { PACKED_LAUNCH(E,HV,HGV,true,false); } \
+    else { PACKED_LAUNCH(E,HV,HGV,false,false); } \
   } while (0)
+  if (tiles) {
+#define SPLIT_HEADS(E, HV, HGV) if (H == HV && Hg == HGV) { PACKED_LAUNCH(E,HV,HGV,false,true); }
+    FF_FOR_HEADS(SPLIT_HEADS, __ppu_bfloat16)
+#undef SPLIT_HEADS
+    throw std::runtime_error("unsupported packed head configuration");
+  }
+#undef FF_FOR_HEADS
 #define PACKED_HEADS(E) \
   if (H == 8 && Hg == 2) { PACKED_STATE(E,8,2); } \
   if (H == 8 && Hg == 4) { PACKED_STATE(E,8,4); } \
