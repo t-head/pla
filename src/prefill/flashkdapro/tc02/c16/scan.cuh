@@ -491,6 +491,8 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                 clear(r);
                 clear(o);
                 int const kqbase = __ppu_read_firstlane(unsigned(uintptr_t(z.input.kq.data()) / 16));
+                constexpr int Elements = decltype(size(r))::value;
+                BF16 slice_v[Elements];
                 CUTE_UNROLL
                 for (int k = 0; k < 8; ++k) {
                     // Queue both independent operands before consuming either.
@@ -499,16 +501,33 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                     AF qa;
                     TsmOps<PreparedRows, 64, 2>::load_b(&kb(0), kqbase, k, 0);
                     TsmOps<PreparedRows, 64, 2>::load_a(&qa(0), kqbase, k, 16);
+                    if constexpr (SelfStore) {
+                        // Issue the compact V reads alongside the last K/Q
+                        // loads, before either projection consumes its operand.
+                        if (k == 7) {
+                            CUTE_UNROLL
+                            for (int j = 0; j < Elements; ++j) {
+                                const auto c = frag_coord_mn(lane, j);
+                                slice_v[j] = z.input.v.values[c.n * 24 + c.m];
+                            }
+                        }
+                    }
                     cute::gemm(thr, state[k], kb, r);
                     cute::gemm(thr, qa, as_B(state[k]), o);
                 }
                 if constexpr (SelfStore) {
-                    // Match load_bt: the residual fragment is [value, token].
+                    // Each group of four covers the same two tokens in two
+                    // value rows. Reuse their FP32 betas in fragment order.
+                    static_assert(Elements == 8);
                     CUTE_UNROLL
-                    for (int j = 0; j < decltype(size(r))::value; ++j) {
-                        const auto c = frag_coord_mn(lane, j);
-                        r(j) = float(z.input.v.values[c.n * 24 + c.m]) - r(j);
-                        r(j) *= z.raw.beta[c.n];
+                    for (int base = 0; base < Elements; base += 4) {
+                        const float beta[2] = {z.raw.beta[frag_coord_mn(lane, base).n],
+                                               z.raw.beta[frag_coord_mn(lane, base + 1).n]};
+                        CUTE_UNROLL
+                        for (int i = 0; i < 4; ++i) {
+                            r(base + i) = float(slice_v[base + i]) - r(base + i);
+                            r(base + i) *= beta[i & 1];
+                        }
                     }
                 } else {
                     BF vt;
@@ -537,8 +556,10 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                 }
                 // KR is independent of the output projection. Start its first
                 // load here and keep one fragment ahead of the state update.
+                constexpr bool PrefetchKR = !(Window && Rows == 32);
                 BF kr[2];
-                TsmOps<PreparedRows, 64, 2>::load_bt(&kr[0](0), kqbase, 0, KeyRows);
+                if constexpr (PrefetchKR)
+                    TsmOps<PreparedRows, 64, 2>::load_bt(&kr[0](0), kqbase, 0, KeyRows);
                 {
                     Tensor m = make_tensor(make_smem_ptr(z.mqk),
                         Layout<Shape<_16, _16>, Stride<Int<24>, _1>>{});
@@ -565,12 +586,19 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                 }
                 CUTE_UNROLL
                 for (int k = 0; k < 8; ++k) {
-                    if (k + 1 < 8)
-                        TsmOps<PreparedRows, 64, 2>::load_bt(
-                            &kr[(k + 1) & 1](0), kqbase, k + 1, KeyRows);
                     AC delta;
-                    clear(delta);
-                    cute::gemm(thr, residual, kr[k & 1], delta);
+                    if constexpr (PrefetchKR) {
+                        if (k + 1 < 8)
+                            TsmOps<PreparedRows, 64, 2>::load_bt(
+                                &kr[(k + 1) & 1](0), kqbase, k + 1, KeyRows);
+                        clear(delta);
+                        cute::gemm(thr, residual, kr[k & 1], delta);
+                    } else {
+                        BF w;
+                        TsmOps<PreparedRows, 64, 2>::load_bt(&w(0), kqbase, k, KeyRows);
+                        clear(delta);
+                        cute::gemm(thr, residual, w, delta);
+                    }
                     // Keep each already-rounded BF16 pair in one register word.
                     // Decay, FMA accumulation and rounding remain FP32/BF16 as
                     // before; checkpoints consume the same word without another

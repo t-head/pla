@@ -97,16 +97,57 @@ __global__ __launch_bounds__(Threads<Rows>, BlocksPerUnit) void verify(Args a) {
     __shared__ pla_c16_bf16::RecurrenceStorage<Rows, Stages> storage;
     const int t = int(threadIdx.x);
     constexpr int Vecs = Rows * 128 / 4;
+    constexpr int Step = Threads<Rows>;
+    constexpr int Steps = Vecs / Step;
+    constexpr int Half = Steps / 2;
     const int stride = a.heads * 128 * 128 / 4;
-    const auto* states = reinterpret_cast<const uint4*>(a.boundaries)
-        + (2 * seq * a.parts + 1) * stride + (head * Slices + slice) * Vecs;
-    unsigned diff = 0;
-    for (int i = t; i < (count - 1) * Vecs; i += Threads<Rows>) {
-        const int off = 2 * (i / Vecs) * stride + i % Vecs;
-        const uint4 x = states[off], y = states[off + stride];
-        diff |= (x.x ^ y.x) | (x.y ^ y.y) | (x.z ^ y.z) | (x.w ^ y.w);
+    const int64_t stride2 = int64_t(stride) * 2;
+    const int slice_off = (head * Slices + slice) * Vecs + t;
+    const int slot = a.output_indices ? a.output_indices[seq] : seq;
+    const uint4* __restrict__ p = reinterpret_cast<const uint4*>(a.boundaries)
+        + (int64_t(2 * seq) * a.parts + 1) * stride + slice_off;
+    const uint4* __restrict__ q = p + stride;
+    uint4 cx[Half], cy[Half], nx[Half], ny[Half];
+    #pragma unroll
+    for (int k = 0; k < Half; ++k) { cx[k] = p[k * Step]; cy[k] = q[k * Step]; }
+    unsigned d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+    for (int w = 2; w < count; ++w) {
+        #pragma unroll
+        for (int k = 0; k < Half; ++k) { nx[k] = p[(Half + k) * Step]; ny[k] = q[(Half + k) * Step]; }
+        #pragma unroll
+        for (int k = 0; k < Half; ++k) {
+            d0 |= cx[k].x ^ cy[k].x; d1 |= cx[k].y ^ cy[k].y;
+            d2 |= cx[k].z ^ cy[k].z; d3 |= cx[k].w ^ cy[k].w;
+        }
+        p += stride2;
+        q += stride2;
+        #pragma unroll
+        for (int k = 0; k < Half; ++k) { cx[k] = p[k * Step]; cy[k] = q[k * Step]; }
+        #pragma unroll
+        for (int k = 0; k < Half; ++k) {
+            d0 |= nx[k].x ^ ny[k].x; d1 |= nx[k].y ^ ny[k].y;
+            d2 |= nx[k].z ^ ny[k].z; d3 |= nx[k].w ^ ny[k].w;
+        }
     }
-    const bool mismatch = __any_sync(0xffffffff, diff != 0);
+    #pragma unroll
+    for (int k = 0; k < Half; ++k) { nx[k] = p[(Half + k) * Step]; ny[k] = q[(Half + k) * Step]; }
+    #pragma unroll
+    for (int k = 0; k < Half; ++k) {
+        d0 |= cx[k].x ^ cy[k].x; d1 |= cx[k].y ^ cy[k].y;
+        d2 |= cx[k].z ^ cy[k].z; d3 |= cx[k].w ^ cy[k].w;
+    }
+    p += stride2;
+    uint4 last[Steps];
+    if (slot >= 0) {
+        #pragma unroll
+        for (int k = 0; k < Steps; ++k) last[k] = p[k * Step];
+    }
+    #pragma unroll
+    for (int k = 0; k < Half; ++k) {
+        d0 |= nx[k].x ^ ny[k].x; d1 |= nx[k].y ^ ny[k].y;
+        d2 |= nx[k].z ^ ny[k].z; d3 |= nx[k].w ^ ny[k].w;
+    }
+    const bool mismatch = __any_sync(0xffffffff, (d0 | d1 | d2 | d3) != 0);
     if ((t & 31) == 0) storage.nonzero[t / 32] = int(mismatch);
     __syncthreads();
     int replay = 0;
@@ -114,12 +155,11 @@ __global__ __launch_bounds__(Threads<Rows>, BlocksPerUnit) void verify(Args a) {
     for (int i = 0; i < Threads<Rows>/32; ++i) replay |= storage.nonzero[i];
     if (replay) {
         pla_c16_bf16::recurrence_body<Rows, Stages, 1, false, true, Direct>(a, storage, seq, slice);
-    } else {
-        const int slot = a.output_indices ? a.output_indices[seq] : seq;
-        if (slot < 0) return;
-        auto* dst = reinterpret_cast<uint4*>(a.final)
-            + int64_t(slot) * stride + (head * Slices + slice) * Vecs;
-        for (int i = t; i < Vecs; i += Threads<Rows>) dst[i] = states[2*(count-1)*stride + i];
+    } else if (slot >= 0) {
+        uint4* __restrict__ dst = reinterpret_cast<uint4*>(a.final)
+            + int64_t(slot) * stride + slice_off;
+        #pragma unroll
+        for (int k = 0; k < Steps; ++k) dst[k * Step] = last[k];
     }
 }
 } // namespace ppukda
@@ -182,7 +222,11 @@ int flashkda::launch_ppukda_c16(const ConditionedArguments& args, hggcStream_t s
         ppukda::verify<R><<<dim3(n * (128/R), heads), Threads<R>, 0, stream>>>(a);
         return int(hggcGetLastError());
     }
-    const int rows = slice_rows(a, n);
+    // Amortize the narrow scan's duplicate factor loads over at least 16 tiles.
+    // Keep factor sharing when even one 32-row CTA per CU is out of reach.
+    int rows = slice_rows(a, n);
+    if (rows == 16 && (int64_t(heads) * (128 / 32) < ComputeUnits || tokens < 16 * 16))
+        rows = 32;
     const dim3 grid(n * (128 / rows), heads);
     if (rows == 16)
         ppukda::scan<16><<<grid, Threads<16>, 0, stream>>>(a);

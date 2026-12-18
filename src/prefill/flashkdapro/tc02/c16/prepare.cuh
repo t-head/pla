@@ -116,6 +116,22 @@ CUTE_DEVICE void solve_finite_rows(float (&inverse)[256 / Threads], float const 
     }
 }
 
+// Two warps per four-row band. Keep one copy of each pivot in the
+// instruction stream so later bands share the same descending suffix.
+template <int High, int Low>
+CUTE_DEVICE float solve_finite_band(float value, float const *lower, int column,
+                                    int lane, int row) {
+    CUTE_UNROLL
+    for (int pivot = High; pivot >= Low; --pivot) {
+        const float factor = lower[pivot * 20 + column];
+        // Before the first update column 15 is still the identity column.
+        const float x = pivot == 15 ? float(row == 15)
+            : __shfl_sync(0xffffffff, value, (lane & 16) + pivot);
+        value = fmaf(-factor, x, value);
+    }
+    return value;
+}
+
 #if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 150
 // All lanes agree on the set of candidate rows and vote before moving on.
 CUTE_DEVICE bool nonzero_prefix_query(const BF16* q, int64_t stride, unsigned rows, int lane) {
@@ -671,15 +687,16 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
         inv[r] = first_row + r * (Threads / 16) == column ? 1.f : 0.f;
     if (isfinite(sm.gram.lower[16])) {
         if constexpr (Threads == 256) {
-            // Match the upstream eight-warp solve: a common instruction
-            // sequence keeps every independent inverse row ready together.
-            // Extra pivots above each finite row are exact zero updates.
-            CUTE_UNROLL
-            for (int pivot = 15; pivot > 0; --pivot) {
-                const float factor = sm.gram.lower[pivot * 20 + column];
-                const float x = __shfl_sync(0xffffffff, inv[0], (lane & 16) + pivot);
-                inv[0] = fmaf(-factor, x, inv[0]);
+            // Above both rows the pivot broadcasts +0 and finite factors
+            // leave the identity unchanged. Each branch is warp-uniform.
+            if (warp >= 4) {
+                if (warp >= 6)
+                    inv[0] = solve_finite_band<15, 12>(inv[0], sm.gram.lower, column, lane, first_row);
+                inv[0] = solve_finite_band<11, 8>(inv[0], sm.gram.lower, column, lane, first_row);
             }
+            if (warp >= 2)
+                inv[0] = solve_finite_band<7, 4>(inv[0], sm.gram.lower, column, lane, first_row);
+            inv[0] = solve_finite_band<3, 1>(inv[0], sm.gram.lower, column, lane, first_row);
         } else {
             if (warp == 0) solve_finite_rows<Threads, 0>(inv, sm.gram.lower, column, lane);
             else if (warp == 1) solve_finite_rows<Threads, 1>(inv, sm.gram.lower, column, lane);
