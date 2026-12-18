@@ -58,7 +58,7 @@ constexpr PrefillSchedule select_prefill_schedule(int heads, int sequences, int 
   const bool narrow = ((heads == 3 || heads == 4) && sequences == 2) ||
       (heads <= 12 && tokens <= 1024);
   return {ShortPrefill::None, narrow ? PackedPrefill::Bv16 : PackedPrefill::Bv32,
-          false, false, heads >= 64 && sequences >= 9 && tokens >= 4096};
+          false, false, heads >= 64 && tokens >= 4096};
 }
 
 }  // namespace fla_runtime

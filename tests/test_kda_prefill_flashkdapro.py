@@ -524,7 +524,7 @@ def case_prepare_diagonal(rep, layout, threads, chunks_per_cta):
 
 
 def case_tc01_reference(rep, heads, lengths, state_dtype, seed, reference_mode,
-                        cp_mode="auto", graph=False):
+                        cp_mode="auto", graph=False, compare_packed=False):
     """Validate both implementations against an independent natural-log recurrence."""
     from unittest.mock import patch
     import bench_vs_fla as bench
@@ -574,8 +574,14 @@ def case_tc01_reference(rep, heads, lengths, state_dtype, seed, reference_mode,
                       use_qk_l2norm_in_kernel=True, cu_seqlens=cu,
                       A_log=a_log, dt_bias=bias, lower_bound=-5.)
     failures = []
+    separate = None
 
     def check(name, output, pool):
+        if separate is not None:
+            if not torch.equal(output, separate[0]):
+                failures.append(f"{name}: output differs from separate buffers")
+            if not torch.equal(pool, separate[1]):
+                failures.append(f"{name}: state pool differs from separate buffers")
         for seq, (begin, end) in enumerate(zip(offsets, offsets[1:])):
             slot = int(slots[seq])
             for head in range(heads):
@@ -602,6 +608,9 @@ def case_tc01_reference(rep, heads, lengths, state_dtype, seed, reference_mode,
 
             invoke()
             check(f"pla_trusted{int(trusted)}", output, pool)
+            if compare_packed and not trusted:
+                # Device-only offsets keep Kn and Kg separate. Trusted offsets allow in-place recompute.
+                separate = output.clone(), pool.clone()
             if graph:
                 side = torch.cuda.Stream()
                 side.wait_stream(torch.cuda.current_stream())
@@ -614,6 +623,7 @@ def case_tc01_reference(rep, heads, lengths, state_dtype, seed, reference_mode,
                     invoke()
                 for replay in range(2):
                     pool.copy_(initial)
+                    output.fill_(float("nan"))
                     captured.replay()
                     check(f"pla_graph{replay}_trusted{int(trusted)}", output, pool)
     return failures
@@ -747,6 +757,9 @@ def main():
     if args.phase in ("all", "tc01-reference"):
         if torch.cuda.get_device_capability() == (8, 0):
             plan.append(("tc01_reference_chunk_indices", case_tc01_chunk_indices, ()))
+            for dtype in (torch.bfloat16, torch.float32):
+                plan.append((f"tc01_packed_workspace_{_dt_tag(dtype)}", case_tc01_reference,
+                             (64, (2049, 2047), dtype, 2, "auto", "auto", True, True)))
             for heads in (4, 6, 8):
                 for lengths in ((19,), (64,), (65,), (4096,), (0, 19, 65)):
                     for dtype in (torch.bfloat16, torch.float32):

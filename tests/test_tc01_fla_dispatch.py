@@ -487,6 +487,7 @@ class BuildTests(unittest.TestCase):
         source = r'''
 #include "cp_plan.h"
 #include "prefill_schedule.h"
+#include "workspace_layout.h"
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
@@ -499,9 +500,6 @@ struct Launchers {
   void (*cp_recurrence_output)();
   Launchers(bool available) : cp_recurrence_output(available ? +[]{} : nullptr) {}
 };
-void require(bool ok, const char* message) {
-  if (!ok) throw std::invalid_argument(message);
-}
 struct CpSelection {
 ''' + selectors + r'''
 int main() {
@@ -546,7 +544,21 @@ int main() {
   assert(select_prefill_schedule(8, 3, 1024).packed == PackedPrefill::Bv16);
   assert(select_prefill_schedule(8, 3, 1025).packed == PackedPrefill::Bv32);
   assert(select_prefill_schedule(96, 9, 4096).packed_tokens);
-  assert(!select_prefill_schedule(96, 8, 4096).packed_tokens);
+  assert(!select_prefill_schedule(48, 2, 4096).packed_tokens);
+  for (int h : {64, 96}) {
+    assert(!select_prefill_schedule(h, 1, 4096).packed_tokens);
+    assert(!select_prefill_schedule(h, 2, 4095).packed_tokens);
+    assert(select_prefill_schedule(h, 2, 4096).packed_tokens);
+    assert(select_prefill_schedule(h, 8, 32768).packed_tokens);
+    assert(!select_prefill_schedule(h, 8, 32769).packed_tokens);
+    const WorkspaceLayout packed(4096, h, 2, 64, false, 0, true, true);
+    const WorkspaceLayout separate(4096, h, 2, 64, false, 0, true, false);
+    const WorkspaceLayout unfused(4096, h, 2, 64, false, 0, false, true);
+    assert(packed.kg.offset == packed.kn.offset);
+    assert(separate.kg.offset != separate.kn.offset);
+    assert(unfused.kg.offset != unfused.kn.offset);
+    assert(packed.bytes + packed.kn.bytes == separate.bytes);
+  }
   for (int h : {4, 6, 8}) {
     assert(select_fla_cp_auto_split(h, 0) == 0);
     assert(select_fla_cp_auto_split(h, -1) == 0);
