@@ -61,6 +61,9 @@ struct KLastDecodeArgs {
 KLastDecodePlan k_last_decode_plan(int device, int batch, int heads, bool bf16_state,
                                    int fallback_rows);
 void launch_k_last_decode(const KLastDecodeArgs& args, KLastDecodePlan plan, hggcStream_t stream);
+void launch_gdn_chain_verify(const KLastDecodeArgs& args, int value_heads, int max_steps,
+                             void* cache, const int32_t* cache_indices, int cache_steps,
+                             hggcStream_t stream);
 
 // The dense chain owns a private FP32 state; storage dtype applies only to
 // initial reads and checkpoint writes. Pool pitches remain caller supplied.

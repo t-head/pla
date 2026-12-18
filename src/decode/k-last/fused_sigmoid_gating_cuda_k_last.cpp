@@ -426,9 +426,9 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last(
     TunedParams tp = mtp_verify ? get_tuned_k_last_mtp(B, H, HV, K, V, retrieve_parent_token.has_value())
                                 : get_tuned_k_last(B, H, HV, K, V);
 
-    // Shared vector and state-pool contract for KDA row kernels.
+    // Shared vector and state-pool contract for row kernels.
     auto row_inputs = [&] {
-        return H == HV && q.scalar_type() == at::kBFloat16
+        return (!is_kda || H == HV) && q.scalar_type() == at::kBFloat16
         && A_log.scalar_type() == at::kFloat && A_log.is_contiguous()
         && a.is_contiguous() && b.is_contiguous() && dt_bias.is_contiguous()
         && initial_state_source && initial_state_indices
@@ -446,21 +446,39 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last(
         && initial_state_source->stride(0)*initial_state_source->element_size() % 16 == 0;
     };
 
+    auto row_args = [&] {
+        return pla::KLastDecodeArgs{
+            q.data_ptr(), k.data_ptr(), v.data_ptr(), a.data_ptr(), b.data_ptr(), dt_bias.data_ptr(),
+            A_log.data_ptr<float>(), initial_state_source->data_ptr(), o.data_ptr(),
+            cu_seqlens ? cu_seqlens->data_ptr<int32_t>() : nullptr,
+            initial_state_indices->data_ptr<int32_t>(), initial_state_source->stride(0),
+            stride_q, stride_k, stride_v, stride_a, stride_b,
+            B, H, static_cast<int>(initial_state_source->size(0)),
+            static_cast<int>(q.size(0)*q.size(1)), scale_val,
+            softplus_beta_or_lower_bound, softplus_threshold, lower_bound.has_value(),
+            use_qk_l2norm_in_kernel, is_sglang_val, state_dtype == at::kBFloat16};
+    };
+    // M890P reports 39 CUs and the TC02 capability bit even on SDKs
+    // that return an unknown device name.
+    constexpr int m890p = 2 * 39 + 1;
+    if (!is_kda && is_sglang_val && disable_state_update && !retrieve_parent_token
+        && T_max >= 3 && T_max <= 5 && row_inputs()
+        && intermediate_states_buffer && intermediate_state_indices
+        && intermediate_state_indices->dim() == 1 && intermediate_state_indices->is_contiguous()
+        && intermediate_states_buffer->dim() == 5 && intermediate_states_buffer->is_contiguous()
+        && intermediate_states_buffer->size(1) >= T_max
+        && pla::k_last_device_data(q.get_device()) == m890p) {
+        pla::launch_gdn_chain_verify(row_args(), HV, T_max, intermediate_states_buffer->data_ptr(),
+            intermediate_state_indices->data_ptr<int32_t>(), intermediate_states_buffer->size(1),
+            pla::current_stream());
+        return o;
+    }
+
     if (is_kda && !mtp_verify && row_inputs()) {
         const auto plan = pla::k_last_decode_plan(
             q.get_device(), B, H, state_dtype == at::kBFloat16, tp.bv);
         if (plan.kind != pla::KLastDecodePlan::Kind::Fallback) {
-            const pla::KLastDecodeArgs args{
-                q.data_ptr(), k.data_ptr(), v.data_ptr(), a.data_ptr(), b.data_ptr(), dt_bias.data_ptr(),
-                A_log.data_ptr<float>(), initial_state_source->data_ptr(), o.data_ptr(),
-                cu_seqlens ? cu_seqlens->data_ptr<int32_t>() : nullptr,
-                initial_state_indices->data_ptr<int32_t>(), initial_state_source->stride(0),
-                stride_q, stride_k, stride_v, stride_a, stride_b,
-                B, H, static_cast<int>(initial_state_source->size(0)),
-                static_cast<int>(q.size(0)*q.size(1)), scale_val,
-                softplus_beta_or_lower_bound, softplus_threshold, lower_bound.has_value(),
-                use_qk_l2norm_in_kernel, is_sglang_val, state_dtype == at::kBFloat16};
-            pla::launch_k_last_decode(args, plan, pla::current_stream());
+            pla::launch_k_last_decode(row_args(), plan, pla::current_stream());
             return o;
         }
     }

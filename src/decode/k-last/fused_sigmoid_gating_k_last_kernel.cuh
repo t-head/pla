@@ -129,7 +129,7 @@ __device__ __forceinline__ void k_last_prefetch_state4(
     }
 }
 
-template <typename alog_t, typename scalar_t, int WARP_NUM, int BV, int HV_PER_CTA, int STAGE_NUM, bool IS_KDA, bool USE_LOWER_BOUND, bool MTP_VERIFY, bool use_initial_state=true, typename state_t=float>
+template <typename alog_t, typename scalar_t, int WARP_NUM, int BV, int HV_PER_CTA, int STAGE_NUM, bool IS_KDA, bool USE_LOWER_BOUND, bool MTP_VERIFY, bool use_initial_state=true, typename state_t=float, bool GDN_CHAIN_16=false>
 __global__ void fused_sigmoid_gating_delta_kernel(
     const alog_t* __restrict__ A_log,
     const scalar_t* __restrict__ a,
@@ -859,6 +859,80 @@ __global__ void fused_sigmoid_gating_delta_kernel(
 #else
                 __syncthreads();
 #endif
+            }
+
+            if constexpr (GDN_CHAIN_16) {
+                static_assert(!IS_KDA && MTP_VERIFY && use_initial_state && HV_PER_CTA == 1);
+                static_assert(BV % (2 * WARP_NUM) == 0);
+                // Two V rows per warp. Pair the original lanes i and i+16
+                // locally to preserve the first level of the FP32 reduction.
+                constexpr int rows = V_ITERS / 2;
+                const int lane = lane_id % 16;
+                const int first_row = warp_id + (lane_id / 16) * WARP_NUM;
+                float4 h[rows][2];
+                #pragma unroll
+                for (int r = 0; r < rows; ++r) {
+                    const int row = first_row + r * 2 * WARP_NUM;
+                    #pragma unroll
+                    for (int p = 0; p < 2; ++p)
+                        h[r][p] = k_last_load_state4(h0_cta_base - k_idx + row * 128 + p * 64 + lane * 4);
+                }
+                // The slot pitch uses the allocated step count, even for shorter chains.
+                const int64_t first_offset = (int64_t(cache_idx) * cache_steps * HV + i_hv) * 16384
+                    + (v_base + first_row) * 128 + lane * 4;
+                for (int t = 0; t < T; ++t) {
+                    float outputs[rows];
+                    float4 qv[2], kv[2];
+                    #pragma unroll
+                    for (int p = 0; p < 2; ++p) {
+                        const int idx = t * 128 + p * 64 + lane * 4;
+                        qv[p] = *reinterpret_cast<const float4*>(smem_q_mtp + idx);
+                        kv[p] = *reinterpret_cast<const float4*>(smem_k_mtp + idx);
+                    }
+                    const float beta = smem_beta_mtp[t], g = smem_bg_mtp[t];
+                    const int64_t step = first_offset + int64_t(t) * HV * 16384;
+                    #pragma unroll
+                    for (int r = 0; r < rows; ++r) {
+                        const int row = first_row + r * 2 * WARP_NUM;
+                        const float val = static_cast<float>(smem_v_mtp[t * BV + row]);
+                        float d[2], y[2];
+                        #pragma unroll
+                        for (int p = 0; p < 2; ++p) {
+                            float4& u = h[r][p];
+                            u.x *= g; u.y *= g; u.z *= g; u.w *= g;
+                            d[p] = 0.f;
+                            d[p] += u.x * kv[p].x; d[p] += u.y * kv[p].y;
+                            d[p] += u.z * kv[p].z; d[p] += u.w * kv[p].w;
+                        }
+                        float dot = d[0] + d[1];
+                        #pragma unroll
+                        for (int i = 8; i; i /= 2) dot += __shfl_xor_sync(0xffffffff, dot, i);
+                        const float delta = (val - dot) * beta;
+                        #pragma unroll
+                        for (int p = 0; p < 2; ++p) {
+                            float4& u = h[r][p];
+                            u.x += kv[p].x * delta; u.y += kv[p].y * delta;
+                            u.z += kv[p].z * delta; u.w += kv[p].w * delta;
+                            if (cache_idx >= 0)
+                                k_last_store_state4(intermediate_states_buffer + step
+                                    + r * 2 * WARP_NUM * 128 + p * 64, u);
+                            y[p] = 0.f;
+                            y[p] += u.x * qv[p].x; y[p] += u.y * qv[p].y;
+                            y[p] += u.z * qv[p].z; y[p] += u.w * qv[p].w;
+                        }
+                        float result = y[0] + y[1];
+                        #pragma unroll
+                        for (int i = 8; i; i /= 2) result += __shfl_down_sync(0xffffffff, result, i, 16);
+                        outputs[r] = result;
+                    }
+                    if (lane == 0) {
+                        const int out_base = ((bos + t) * HV + i_hv) * 128 + v_base + first_row;
+                        #pragma unroll
+                        for (int r = 0; r < rows; ++r)
+                            o[out_base + r * 2 * WARP_NUM] = static_cast<scalar_t>(outputs[r]);
+                    }
+                }
+                return;
             }
 
             for (int t = 0; t < T; ++t) {

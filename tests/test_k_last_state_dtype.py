@@ -205,6 +205,25 @@ def test_k_last_state_dtype(state_dtype, activation_dtype, is_kda, mode, H, HV):
 
 
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("T", [3, 4, 5])
+def test_gdn_chain_verify_masked_cache(state_dtype, T):
+    """A valid request without a snapshot slot still produces every output row."""
+    args, backing, lengths, state_ids, cache_ids = make_case(
+        state_dtype, torch.bfloat16, False, "verify", H=2, HV=6, T=T)
+    cache_ids[1] = -1
+    args["intermediate_state_indices"][1] = -1
+    before = backing.clone()
+    expected_out, _, expected_cache = reference(args, lengths, state_ids, cache_ids)
+    out = forward(**args)
+    cache = args["intermediate_states_buffer"]
+    torch.testing.assert_close(out, expected_out, atol=1e-3, rtol=1e-2)
+    torch.testing.assert_close(cache, expected_cache, atol=2e-3, rtol=8e-3)
+    assert torch.equal(backing, before)
+    untouched = expected_cache == -7.0
+    assert torch.equal(cache[untouched], expected_cache[untouched])
+
+
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("mode", ["decode", "verify"])
 def test_kda_flat_state_source(state_dtype, mode):
     """Row dispatch preserves the documented flat pool with a padded slot pitch."""

@@ -772,6 +772,32 @@ void launch_k_last_decode(const KLastDecodeArgs& args, KLastDecodePlan plan, hgg
 }
 
 
+void launch_gdn_chain_verify(const KLastDecodeArgs& args, int value_heads, int max_steps,
+                             void* cache, const int32_t* cache_indices, int cache_steps,
+                             hggcStream_t stream) {
+    using k_last::BF16;
+    constexpr int BV = 64, warps = 8, stages = 4;
+    const KLastSharedLayout layout(stages, 128, warps, BV, 1, false, true, max_steps);
+    const dim3 grid(128 / BV, value_heads / args.heads, args.batch * args.heads);
+    auto launch = [&](auto* state) {
+        using State = std::remove_pointer_t<decltype(state)>;
+        fused_sigmoid_gating_delta_kernel<float, BF16, warps, BV, 1, stages,
+                                          false, false, true, true, State, true>
+            <<<grid, dim3(32, warps), layout.total_bytes, stream>>>(
+                args.a_log, static_cast<const BF16*>(args.gate), static_cast<const BF16*>(args.dt_bias),
+                args.softplus_beta_or_lower_bound, args.softplus_threshold,
+                static_cast<const BF16*>(args.q), static_cast<const BF16*>(args.k),
+                static_cast<const BF16*>(args.v), static_cast<const BF16*>(args.beta),
+                static_cast<BF16*>(args.out), state, args.cu_seqlens, static_cast<State*>(cache),
+                args.state_indices, cache_indices, cache_steps, nullptr, 0, 0,
+                args.scale, max_steps, args.gate_stride, args.q_stride, args.k_stride, args.v_stride,
+                args.beta_stride, args.state_stride, args.batch, args.heads, value_heads, 128, 128,
+                true, false, args.use_qk_l2norm, true, nullptr, 0, true);
+    };
+    if (args.bf16_state) launch(static_cast<BF16*>(args.state));
+    else launch(static_cast<float*>(args.state));
+}
+
 void launch_k_last_verify(const KLastVerifyArgs& args, int splits, hggcStream_t stream) {
     if (args.bf16_state) {
         if (splits == 16) k_last::launch_verify<k_last::BF16, 16>(args, stream);
