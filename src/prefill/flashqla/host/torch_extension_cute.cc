@@ -143,7 +143,8 @@ void launch_chunk_local_cumsum_qk_norm_gated_cute(
 // Folded kernels use the same extension, stream and tensor ownership as the
 // established stages. Coefficients are an optional internal workspace.
 void launch_folded_coefficients_cute(const void*, const void*, void*, const float*,
-    const float*, void*, const int*, const int*, int, int, int, int, float, bool, hggcStream_t);
+    const float*, void*, const int*, const int*, int, int, int, int, float,
+    const int*, int, hggcStream_t);
 void launch_folded_prepare_h_cute(const void*, const void*, const void*, const int*,
     const int*, void*, void*, int, int, int, int, int64_t, bool, hggcStream_t,
     const float*, const int*, float*);
@@ -838,6 +839,9 @@ std::vector<torch::Tensor> packed_coefficients_tc01(
     return {a,pg,ag,ex,rev};
 }
 
+// Three 32-column BF16 matrices (U_hi, U_lo, M) and one FP32 cumulative gate.
+constexpr int kFoldedWidth = 3 * 32 + 2;
+
 void check_folded_coefficients(torch::Tensor const& reference, torch::Tensor const& coefficients, int H) {
     check_same_cuda_device(reference, coefficients, "coefficients");
     TORCH_CHECK(reference.dtype() == torch::kBFloat16 && H > 0 && reference.size(2) > 0 &&
@@ -847,19 +851,19 @@ void check_folded_coefficients(torch::Tensor const& reference, torch::Tensor con
     TORCH_CHECK(coefficients.dtype() == torch::kBFloat16 && coefficients.is_contiguous() &&
                 coefficients.dim() == 4 && coefficients.size(0) == 1 &&
                 coefficients.size(1) == reference.size(1) && coefficients.size(2) == H &&
-                coefficients.size(3) == 162, "invalid folded coefficient workspace");
+                coefficients.size(3) == kFoldedWidth, "invalid folded coefficient workspace");
 }
 
 std::tuple<torch::Tensor, torch::Tensor> folded_coefficients(torch::Tensor q, torch::Tensor k,
     torch::Tensor beta, torch::Tensor g, torch::Tensor cu, torch::Tensor chunks, double scale,
-    bool precise, bool export_inverse) {
-    TORCH_CHECK(precise || export_inverse, "the two-stage folded solve requires A");
+    bool export_inverse,
+    c10::optional<torch::Tensor> indices, int64_t slots) {
     const int width = export_inverse ? 32 : 0;
     if (pla::bypass::enabled()) {
         if (pla::instrument::show_params()) pla::instrument::dump_metadata("flashqla.folded_coefficients",
             {{"q", &q}, {"k", &k}, {"beta", &beta}, {"g", &g}, {"cu", &cu}, {"chunks", &chunks}});
         return {pla::bypass::output({1, q.size(1), beta.size(2), width}, q.options()),
-                pla::bypass::output({1, q.size(1), beta.size(2), 162}, q.options())};
+                pla::bypass::output({1, q.size(1), beta.size(2), kFoldedWidth}, q.options())};
     }
     TORCH_CHECK(q.is_cuda() && q.dim() == 4 && q.size(0) == 1 && q.size(3) == 128 &&
                 q.is_contiguous() && q.sizes() == k.sizes() && k.is_contiguous(),
@@ -867,9 +871,9 @@ std::tuple<torch::Tensor, torch::Tensor> folded_coefficients(torch::Tensor q, to
     check_same_cuda_device(q, k, "k");
     check_same_b16_dtype(q, k, "k");
     TORCH_CHECK(beta.dim() == 3 && beta.size(2) > 0, "beta must be [1,T,H]");
-    const int H = beta.size(2), Hg = q.size(2);
-    TORCH_CHECK(is_supported_head_config(H, Hg) && (precise || (H == 24 && Hg == 8)),
+    TORCH_CHECK(is_supported_head_config(beta.size(2), q.size(2)),
                 "unsupported folded coefficient head configuration");
+    const int H = beta.size(2), Hg = q.size(2);
     for (const auto& tensor : {beta, g}) {
         check_same_cuda_device(q, tensor, "gate");
         TORCH_CHECK(tensor.dtype() == torch::kFloat32 && tensor.is_contiguous() &&
@@ -884,15 +888,32 @@ std::tuple<torch::Tensor, torch::Tensor> folded_coefficients(torch::Tensor q, to
     TORCH_CHECK(cu.dim() == 1 && cu.numel() >= 2 && chunks.dim() == 2 &&
                 chunks.size(1) == 2, "invalid folded sequence metadata");
     at::cuda::CUDAGuard device_guard(q.device());
-    // SoA storage: BF16 R[H,T,128], BF16 M[H,T,32], FP32 decay[H,T].
+    const auto batch = cu.numel() - 1;
+    if (indices) {
+        TORCH_CHECK(indices->device() == q.device() && indices->scalar_type() == torch::kInt &&
+                    indices->is_contiguous() && indices->dim() == 1 && indices->numel() == batch &&
+                    slots > 0 && slots <= INT32_MAX, "invalid folded state indices or pool size");
+    }
+    TORCH_CHECK(q.size(1) > 0 && q.size(1) <= INT32_MAX && batch <= INT32_MAX &&
+                chunks.size(0) > 0 && chunks.size(0) <= INT32_MAX / H,
+                "folded token and chunk counts must fit the int32 launch grid");
+    const pla::sanity::Context sanity("flashqla.folded_coefficients", q);
+    if (sanity) {
+        const auto offsets = sp::offsets(sanity, cu, q.size(1));
+        sp::chunks(sanity, chunks, offsets);
+        if (indices)
+            sp::slots(sanity, *indices, batch, slots, "initial_state_indices", true, offsets);
+    }
+    // SoA storage: BF16 U_hi/U_lo pairs per chunk, BF16 M[H,T,32], FP32 decay[H,T].
     auto a = torch::empty({1, q.size(1), H, width}, q.options());
-    auto coefficients = torch::empty({1, q.size(1), H, 162}, q.options());
+    auto coefficients = torch::empty({1, q.size(1), H, kFoldedWidth}, q.options());
     check_folded_coefficients(q, coefficients, H);
     launch_folded_coefficients_cute(q.data_ptr(), k.data_ptr(),
         export_inverse ? a.data_ptr() : nullptr, beta.data_ptr<float>(), g.data_ptr<float>(),
         coefficients.data_ptr(), cu.data_ptr<int>(),
         cu.numel() == 2 ? nullptr : chunks.data_ptr<int>(), chunks.size(0),
-        q.size(1), H, Hg, (float)scale, precise, pla::current_stream());
+        q.size(1), H, Hg, (float)scale,
+        indices ? indices->data_ptr<int>() : nullptr, static_cast<int>(slots), pla::current_stream());
     return {a, coefficients};
 }
 
@@ -2169,8 +2190,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("folded_coefficients", &folded_coefficients,
           "FlashQLA M890P folded coefficient workspace",
           py::arg("q"), py::arg("k"), py::arg("beta"), py::arg("g"),
-          py::arg("cu_seqlens"), py::arg("chunk_indices"), py::arg("scale"), py::arg("precise") = false,
-          py::arg("export_inverse") = true);
+          py::arg("cu_seqlens"), py::arg("chunk_indices"), py::arg("scale"),
+          py::arg("export_inverse") = true,
+          py::arg("indices") = c10::nullopt, py::arg("slots") = 0);
     m.def("correct_h0", &correct_h0,
           "FlashQLA CuTe correct_h0; raw_h0_indices must index raw_h0 slots",
           py::arg("ht_buffer"), py::arg("mt_buffer"), py::arg("fallback_mask"),

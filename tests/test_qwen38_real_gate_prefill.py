@@ -1499,7 +1499,7 @@ def test_folded_prefill(
     calls = []
 
     def track(*args, **kwargs):
-        calls.append(args[-1])
+        calls.append(kwargs["export_inverse"])
         return prepare(*args, **kwargs)
 
     monkeypatch.setattr(_C, "folded_coefficients", track)
@@ -1578,7 +1578,7 @@ def test_folded_prefill(
         )
     assert bool(calls) == expect_folded
     if calls:
-        assert calls == [(heads, qk_heads) != (24, 8) or max(lengths) > 65536]
+        assert calls == [True]
     assert_folded_close(result[2][:, :valid], expected)
     assert_folded_close(pool[indices], expected_state.transpose(-1, -2))
     assert torch.equal(result[4], pool[indices])
@@ -1698,27 +1698,29 @@ def test_folded_inverse_requires_coefficients(folded_precision):
     g = torch.zeros(1, 32, 32, device="cuda")
     cu = torch.tensor([0, 32], device="cuda", dtype=torch.int32)
     chunks = torch.zeros(1, 2, device="cuda", dtype=torch.int32)
-    with pytest.raises(RuntimeError, match="two-stage folded solve requires A"):
-        _C.folded_coefficients(k, k, g, g, cu, chunks, 1.0, precise=False, export_inverse=False)
+    with pytest.raises(RuntimeError, match="invalid folded state indices"):
+        _C.folded_coefficients(k, k, g, g, cu, chunks, 1.0, indices=cu, slots=1)
+    with pytest.raises(RuntimeError, match="folded token and chunk counts"):
+        _C.folded_coefficients(k, k, g, g, cu, chunks[:0], 1.0)
     inverse = torch.empty(1, 32, 32, 0, device="cuda", dtype=k.dtype)
     warmup = torch.ones(1, device="cuda", dtype=torch.int32)
     with pytest.raises(RuntimeError, match="prepare_h expects A|PLA_SANITY_CHECK"):
         _C.prepare_h(k, v, inverse, g, g, cu, warmup, 32, 16)
 
 
-@pytest.mark.parametrize("heads", [32, 48, 128])
+@pytest.mark.parametrize("heads,qk_heads", [(8, 2), (16, 4), (24, 8), (32, 16), (48, 16), (128, 16)])
 @torch.inference_mode()
-def test_folded_inference_skips_inverse(folded_precision, heads, monkeypatch):
+def test_folded_inference_skips_inverse(folded_precision, heads, qk_heads, monkeypatch):
     from pla.prefill.flashqla import _C
 
     torch.manual_seed(20261216)
     tokens = 1024
-    offsets = (0, 257, tokens)
+    offsets = (0, 257, tokens) if qk_heads == 16 else (0, tokens)
     cu = torch.tensor(offsets, device="cuda", dtype=torch.int32)
-    slots = torch.tensor([3, 1], device="cuda", dtype=torch.int32)
+    slots = torch.tensor([3, 1][:len(offsets) - 1], device="cuda", dtype=torch.int32)
     pool = torch.randn(4, heads, D, D, device="cuda") * 0.01
     initial = pool.clone()
-    qkv = torch.randn(tokens, (32 + heads) * D, dtype=torch.bfloat16, device="cuda")
+    qkv = torch.randn(tokens, (2 * qk_heads + heads) * D, dtype=torch.bfloat16, device="cuda")
     a, b = torch.randn(tokens, 2 * heads, device="cuda", dtype=qkv.dtype).chunk(2, dim=1)
     alog = torch.linspace(-4, -2, heads, device="cuda")
     widths = []
@@ -1733,7 +1735,7 @@ def test_folded_inference_skips_inverse(folded_precision, heads, monkeypatch):
 
     def run(inference):
         return gdn_prefill_packed_qkv_fwd(
-            qkv, a, b, alog, torch.zeros_like(alog), cu, num_qk_heads=16, num_v_heads=heads,
+            qkv, a, b, alog, torch.zeros_like(alog), cu, num_qk_heads=qk_heads, num_v_heads=heads,
             initial_state=pool, initial_state_indices=slots, raw_cu_seqlens=offsets,
             is_inference=inference, output_final_state=True,
         )
@@ -1749,6 +1751,151 @@ def test_folded_inference_skips_inverse(folded_precision, heads, monkeypatch):
     assert torch.equal(result[2], legacy[2])
     assert torch.equal(pool, expected_pool)
     assert torch.equal(pool[::2], initial[::2])
+
+
+@pytest.mark.parametrize("pattern,tokens,heads,qk_heads", [
+    ("correlated", 8192, 48, 16),
+    ("correlated", 32768, 48, 16),
+    ("correlated", 32767, 32, 16),
+    ("parallel", 32768, 48, 16),
+    ("parallel", 8193, 24, 8),
+    ("repeated", 8192, 48, 16),
+    ("distinct", 8192, 48, 16),
+    ("low_rank", 32768, 48, 16),
+    ("shared_axis", 8192, 48, 16),
+    ("damped", 8192, 48, 16),
+    ("small_norm", 8192, 48, 16),
+    ("across_chunks", 32768, 48, 16),
+])
+@torch.inference_mode()
+def test_folded_correlated_keys_weak_decay(folded_precision, pattern, tokens, heads, qk_heads):
+    """Exercise weak decay and cancellation on the unrepaired folded scan."""
+    from pla.prefill.flashqla import _C
+
+    period = CHUNK_SIZE * (4 if pattern == "across_chunks" else 1)
+    keys = torch.zeros(period, D, dtype=torch.float32, device="cpu")
+    query = keys.new_zeros(D)
+    query[0] = 1
+    decay_logit = -12.0
+    bias = 0.0
+    logit = 2.0
+    if pattern == "correlated":
+        keys[[0, 2], :4] = 0.5
+        keys[1, [0, 4, 5, 6]] = 0.5
+        keys[3:, 7] = 1
+        values = keys.new_zeros(CHUNK_SIZE)
+        values[0], values[2] = 1, -1
+        logit = 1.0
+    elif pattern == "parallel":
+        keys[:, 0] = 1
+        keys[::2, 1] = 1 / 64
+        query[1] = 1
+        values = keys.new_tensor([0.25, 1, 0, -0.75]).repeat(8)
+    elif pattern == "repeated":
+        # A well-conditioned prefix followed by large cancelling updates.
+        keys[:8, 2] = 1
+        keys[1:8:2, 3] = 1
+        keys[8:, 0] = 1
+        values = keys.new_tensor([0.125, 1, 0.25, -0.625]).repeat(8)
+        values[:8] = 0
+    elif pattern == "small_norm":
+        # Epsilon in the QK normalization keeps the key norm below one.
+        keys[:, 0] = 5 * 2 ** -14
+        keys[::2, 1] = keys[0, 0].item() / 32
+        query[1] = 1
+        values = keys.new_tensor([-0.75, 0.5, 0.875, -0.375]).repeat(8)
+        logit = 6.0
+    elif pattern == "across_chunks":
+        # Only the last token in each chunk touches the queried subspace.
+        keys.view(4, CHUNK_SIZE, D)[:, :-1, 2:33] = torch.eye(31, device="cpu")
+        keys[1::CHUNK_SIZE, 2] = 0.5
+        keys[31::CHUNK_SIZE, 0] = 1
+        keys[31::CHUNK_SIZE, 1] = keys.new_tensor([1, -1, 1, -1]) / 16
+        query[1] = 1
+        values = keys.new_zeros(period)
+        values[31::CHUNK_SIZE] = keys.new_tensor([-1, 0.875, 1, -0.875])
+        logit = 1.0
+    elif pattern == "damped":
+        keys[:, 0] = 1
+        keys[0, 1] = 1 / 128
+        query[1] = 1
+        values = keys.new_tensor([1, -0.375, 0.625, -0.375]).repeat(8)
+        logit = 3.0
+        decay_logit = -3.8125
+        bias = 0.0125
+    elif pattern in ("low_rank", "shared_axis"):
+        # Partial Walsh basis with a small component along the final axis.
+        # Pairwise cosines are moderate despite a poorly conditioned span.
+        if pattern == "low_rank":
+            columns = [0, 1, 7, 23, 24, 20, 9, 14, 19, 28, 17, 31, 16]
+            values = keys.new_tensor([-1, -0.75, 0.375, 0.125]).repeat(8)
+            logit = 4.0
+        else:
+            columns = [0, 1, 6, 30, 22, 14, 11, 7, 28, 25, 17, 24, 13,
+                       19, 8, 27, 20, 21, 26, 5, 23, 9, 18, 31, 16]
+            values = keys.new_tensor([-0.375, -1, -0.25, 0.375]).repeat(8)
+        for row in range(CHUNK_SIZE):
+            signs = [1 - 2 * (bin(row & col).count("1") % 2) for col in columns]
+            keys[row, :len(columns)] = keys.new_tensor(signs)
+        if pattern == "shared_axis":
+            keys[:, 0] *= 5
+        keys[:, len(columns) - 1] /= 64 if pattern == "low_rank" else 8
+        query[len(columns) - 1] = 1
+    else:
+        # All 32 keys are distinct but span only six dimensions.
+        for row in range(CHUNK_SIZE):
+            signs = [1 - 2 * ((row >> bit) & 1) for bit in range(5)]
+            signs[1] *= signs[4]
+            keys[row, :6] = keys.new_tensor([1, signs[0] / 4, *(x / 8 for x in signs[1:])])
+        values = keys.new_tensor([-0.5, 0.5, 0.625, -0.375]).repeat(8)
+        query[5] = 1
+        logit = 5.0
+
+    # All heads and value coordinates are identical. Use one FP32 state row
+    # and a token-by-token recurrence independent of the chunked solve.
+    decay = torch.exp(-F.softplus(keys.new_tensor(decay_logit + bias)))
+    beta = torch.sigmoid(keys.new_tensor(logit))
+    normalized_k = keys * (keys.square().sum(-1, keepdim=True) + 1e-6).rsqrt()
+    normalized_q = query * (query.square().sum() + 1e-6).rsqrt()
+    state = keys.new_zeros(D)
+    expected = keys.new_empty(tokens)
+    for t in range(tokens):
+        i = t % period
+        key = normalized_k[i]
+        state.mul_(decay)
+        state.add_(key * (beta * (values[i] - torch.dot(key, state))))
+        expected[t] = torch.dot(normalized_q, state) * (D ** -0.5)
+
+    qkv = torch.zeros(tokens, 2 * qk_heads + heads, D, device="cuda", dtype=torch.bfloat16)
+    q, k, v = qkv.split((qk_heads, qk_heads, heads), dim=1)
+    q.copy_(query.to(qkv))
+    repeats = (tokens + period - 1) // period
+    k.copy_(keys.to(qkv).repeat(repeats, 1)[:tokens, None])
+    v.copy_(values.to(qkv).repeat(repeats)[:tokens, None, None])
+    raw_a = qkv.new_full((tokens, heads), decay_logit)
+    raw_b = torch.full_like(raw_a, logit)
+    alog = torch.zeros(heads, dtype=torch.float32, device="cuda")
+    pool = alog.new_zeros(1, heads, D, D)
+    indices = torch.tensor([0], device="cuda", dtype=torch.int32)
+    cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
+    with (
+        patch.object(_C, "fused_fwd", wraps=_C.fused_fwd) as forward,
+        patch.object(_C, "_precision_repair", wraps=_C._precision_repair) as repair,
+    ):
+        output = gdn_prefill_packed_qkv_fwd(
+            qkv.flatten(1), raw_a, raw_b, alog, torch.full_like(alog, bias), cu,
+            num_qk_heads=qk_heads, num_v_heads=heads, initial_state=pool,
+            initial_state_indices=indices, raw_cu_seqlens=(0, tokens),
+            is_inference=True, output_final_state=False,
+        )[2]
+    forward.assert_called_once()
+    assert forward.call_args.kwargs["coefficients"] is not None
+    repair.assert_called_once()
+    flags = repair.call_args.kwargs["flags"]
+    assert flags.numel() == qk_heads and not flags.any()
+    output = output.reshape(tokens, heads, D)
+    assert_folded_close(output, expected.cuda()[:, None, None].expand_as(output))
+    assert_folded_close(pool, state.cuda().expand_as(pool))
 
 
 @pytest.mark.parametrize("heads,qk_heads", [(24, 8), (12, 4), (32, 16), (48, 16), (128, 16)])

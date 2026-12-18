@@ -2,6 +2,13 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Compiled by the normal FlashQLA extension; no separate library or ABI.
 #include "pla_sdk_builtins.h"
+// The folded shared-memory layout omits the generic schedule's scratch.
+// Build this private kernel with its register schedule even when tuning the
+// separate generic translation unit.
+#undef FF_REG_CHAIN
+#define FF_REG_CHAIN 1
+#undef FF_GEMM_REORDER
+#define FF_GEMM_REORDER 1
 #define FLASHQLA_FOLDED_DEFINITIONS_ONLY 1
 #define FLASHQLA_FWD_NAMESPACE flashqla_folded
 #include "fused_fwd_cute.cu"
@@ -19,7 +26,8 @@
 #include <type_traits>
 
 namespace flashqla_folded {
-constexpr int FoldedAElements = FF_CS * (FF_DK + FF_CS);
+constexpr int FoldedUElements = 2 * FF_CS * FF_CS;
+constexpr int FoldedAElements = FoldedUElements + FF_CS * FF_CS;
 constexpr int FoldedQPad = 2048;
 
 // Private folded forward: dead intermediates are absent and V holds one half.
@@ -37,21 +45,21 @@ static_assert(FoldedForwardSmemLayout::TOTAL ==
     FF_NBUF * (2 * FF_KELEMS + FF_CS * 64 + FoldedAElements) * 2 +
     FF_NBUF * FF_CS * 4 + FoldedQPad);
 
-// State preparation consumes K, V, R and decay only. In particular it never
+// State preparation consumes K, V, U and decay only. In particular it never
 // publishes Q or the output coefficient M, and needs no shared accumulators.
 template <int Groups>
 struct FoldedStateSmemLayout {
   static constexpr int K = 0;
   static constexpr int V = K + FF_NBUF * FF_KELEMS * 2;
   static constexpr int A = V + FF_NBUF * FF_CS * 64 * Groups * 2;
-  static constexpr int G = A + FF_NBUF * FF_CS * FF_DK * 2;
+  static constexpr int G = A + FF_NBUF * FoldedUElements * 2;
   static constexpr int TOTAL = G + FF_NBUF * FF_CS * 4;
   static constexpr int Q = 0, KT = 0, AGSWZ = 0, HSTMT = 0, WSWZ = 0;
   static constexpr int VDSWZ = 0, GVDSWZ = 0, PG = 0, B = 0;
   static constexpr int GEXP = 0, GREV = 0, GLOG = 0;
 };
-static_assert(FoldedStateSmemLayout<1>::TOTAL == 41216);
-static_assert(FoldedStateSmemLayout<2>::TOTAL == 49408);
+static_assert(FoldedStateSmemLayout<1>::TOTAL == 33024);
+static_assert(FoldedStateSmemLayout<2>::TOTAL == 41216);
 
 // The folded path can use a coalesced scan and BF16 gate rounding. The
 // generic path keeps its original scan in chunk_cumsum_cute.cu.
@@ -125,7 +133,6 @@ __global__ void folded_gated_scan(
       } else {
         float q_sq = 0.0f;
         float k_sq = 0.0f;
-#pragma unroll
         for (int d = lane; d < D; d += 32) {
           float qv = PLA_BF162FLOAT(q[q_base + d]);
           float kv = PLA_BF162FLOAT(k[k_base + d]);
@@ -134,7 +141,6 @@ __global__ void folded_gated_scan(
         }
         float q_inv = rsqrtf(folded_gate_warp_sum(q_sq) + eps);
         float k_inv = rsqrtf(folded_gate_warp_sum(k_sq) + eps);
-#pragma unroll
         for (int d = lane; d < D; d += 32) {
           q_norm[out_base + d] = PLA_FLOAT2BF16_RN(PLA_BF162FLOAT(q[q_base + d]) * q_inv);
           k_norm[out_base + d] = PLA_FLOAT2BF16_RN(PLA_BF162FLOAT(k[k_base + d]) * k_inv);
@@ -203,24 +209,6 @@ __global__ void folded_gated_scan(
 namespace flashqla_folded {
 using FoldE = __ppu_bfloat16;
 
-// A channel-major R chunk is packed [DK,actual], including partial chunks.
-template <typename Element>
-__device__ __forceinline__ void ff_aiu_load_channel_major_r(
-    Element* dst,const Element* src,int actual) {
-#if defined(FLASHQLA_ARCH_150)
-  using Load=flashqla::PpuAiuLoad<32*32*16,
-      typename fq::ElementTraits<Element>::CuteType,false,32,32,true>;
-  cute::AiuDesc desc;
-  desc.init(reinterpret_cast<const uint8_t*>(src),128,actual,actual);
-  CUTE_UNROLL
-  for(int cube=0;cube<4;++cube) {
-    uint32_t address=static_cast<uint32_t>(__cvta_generic_to_shared(dst+cube*1024));
-    Load::copy(reinterpret_cast<void*>(static_cast<uintptr_t>(address)),
-        reinterpret_cast<const void*>(src),desc,0,cube*32);
-  }
-#endif
-}
-
 // Each forward CTA owns a 32-token by 64-channel V tile. Write two
 // swizzled cubes so a warp can read its V^T fragment with two matrix loads.
 template <typename Element>
@@ -242,8 +230,7 @@ __device__ __forceinline__ void folded_load_v64(
   }
 }
 
-// The first half of each coefficient tile is channel-major R. Output
-// kernels also load M, while the transition kernel consumes R alone.
+// Output kernels load both U and M. State preparation needs only U.
 template <typename Element, bool StateOnly, int Width, bool VectorV>
 __device__ __forceinline__ void folded_load_tail(
     Element* Kd, Element* Vd, Element* Qd, Element* Ad, float* gd,
@@ -265,9 +252,16 @@ __device__ __forceinline__ void folded_load_tail(
     else
       ff_aiu_load_2d_b16(Vd, src, Width, actual, v_stride * 2, FF_CS);
   }
-  ff_aiu_load_channel_major_r(Ad, a + coeff_row * FF_DK, actual);
+  // The two U planes are adjacent within a chunk. Pad each independently
+  // so a partial chunk never consumes the next request's coefficients.
+  // U_hi and U_lo are adjacent within each chunk. Pad the planes
+  // independently so the tail cannot consume the next request.
+  const Element* u = a + coeff_row * (2 * FF_CS);
+  ff_aiu_load_2d_b16(Ad, u, FF_CS, actual, FF_CS * 2, FF_CS);
+  ff_aiu_load_2d_b16(Ad + FF_CS * FF_CS, u + actual * FF_CS,
+                     FF_CS, actual, FF_CS * 2, FF_CS);
   if constexpr (!StateOnly)
-    ff_aiu_load_2d_b16(Ad + FF_CS * FF_DK,
+    ff_aiu_load_2d_b16(Ad + FoldedUElements,
                        reinterpret_cast<const Element*>(beta) + coeff_row * FF_CS,
                        FF_CS, actual, FF_CS * 2, FF_CS);
   ff_aiu_commit();
@@ -281,7 +275,7 @@ __device__ __forceinline__ void folded_preload_chunks(
     const float* g, const float* beta, int kv_head, int head, int64_t v_stride,
     bool zero_v, int tokens, int v_offset) {
   constexpr int Width = 64 * Groups;
-  constexpr int AElements = StateOnly ? FF_CS * FF_DK : FoldedAElements;
+  constexpr int AElements = StateOnly ? FoldedUElements : FoldedAElements;
   constexpr int k_warp = Groups == 1 ? 1 : 4;
   constexpr int v_warp = Groups == 1 ? 2 : 1;
   constexpr int a_warp = Groups == 1 ? 2 : 5;
@@ -308,9 +302,10 @@ __device__ __forceinline__ void folded_preload_chunks(
     }
     if (warp == a_warp && lane == 0) {
       Element* coeff = A_all + slot * AElements;
-      ff_aiu_load_channel_major_r(coeff, a + coeff_row * FF_DK, FF_CS);
+      ff_aiu_load_2d_b16(coeff, a + coeff_row * (2 * FF_CS),
+                         FF_CS, 2 * FF_CS, FF_CS * 2);
       if constexpr (!StateOnly)
-        ff_aiu_load_2d_b16(coeff + FF_CS * FF_DK,
+        ff_aiu_load_2d_b16(coeff + FoldedUElements,
                            reinterpret_cast<const Element*>(beta) + coeff_row * FF_CS,
                            FF_CS, FF_CS, FF_CS * 2);
     }
@@ -326,7 +321,7 @@ struct FoldedGeometry {
   using Smem = std::conditional_t<Prepare, FoldedStateSmemLayout<Groups>,
                                   FoldedForwardSmemLayout>;
   static constexpr int VPitch = Prepare ? Groups * 64 : 64;
-  static constexpr int AElements = Prepare ? FF_CS * FF_DK : FoldedAElements;
+  static constexpr int AElements = Prepare ? FoldedUElements : FoldedAElements;
   static constexpr bool PrefetchAfterDrain = H < 32;
 
   __device__ __forceinline__ static int dv_base(int prepare_task, int gid) {
@@ -402,199 +397,123 @@ __device__ __forceinline__ void folded_pad_gates(float* gates, int actual, int t
 template <typename Element, bool Prepare>
 __device__ __forceinline__ float folded_residual(
     const Element* values, int index, float gate, float u, bool transition) {
-  float residual = fq::element_to_float<Element>(values[index]) - gate * u;
   if constexpr (Prepare) {
-    if (transition) residual = -gate * u;
+    // Transition tiles never load V.
+    if (transition) return -gate * u;
   }
-  return residual;
+  return fq::element_to_float<Element>(values[index]) - gate * u;
 }
 
+__device__ __forceinline__ void folded_split_pair(
+    float x, float y, uint32_t& hi, uint32_t& lo) {
+  const auto upper = PLA_FLOATS2BF162_RN(x, y);
+  const float2 rounded = PLA_BF1622FLOAT2(upper);
+  const auto lower = PLA_FLOATS2BF162_RN(x - rounded.x, y - rounded.y);
+  static_assert(sizeof(upper) == sizeof(hi));
+  __builtin_memcpy(&hi, &upper, sizeof(hi));
+  __builtin_memcpy(&lo, &lower, sizeof(lo));
+}
+
+// Each transposed key fragment serves both parts of the token update.
+template <typename Element, typename State>
+__device__ __forceinline__ void folded_accumulate(
+    const uint32_t hi[FF_CS / 16][1][4], const uint32_t lo[FF_CS / 16][1][4],
+    const Element* keys, State& state) {
+  using Load = cute::PPU0015_TSM_LD_SWZL<
+      typename fq::ElementTraits<Element>::CuteType, 32, 32, true, true, 1>;
+  static_assert(FF_DVH == 64 && FF_CS == 32);
+  auto h = cute::recast<float>(state);
+  CUTE_UNROLL
+  for (int kt = 0; kt < FF_CS / 16; ++kt) {
+    CUTE_UNROLL
+    for (int n = 0; n < FF_DK / 16; ++n) {
+      uint32_t key[4];
+      Load::copy(reinterpret_cast<int*>(key),
+                 reinterpret_cast<void*>(fq::ff_swzl_read_base<Element>(keys)),
+                 kt * 16, (n % 2) * 16, 0, n / 2);
+      CUTE_UNROLL
+      for (int part = 0; part < 2; ++part) {
+        const auto* u = part == 0 ? hi[kt][0] : lo[kt][0];
+        fq::ppu_mma_impl<Element>(
+            h(0, 0, n), h(1, 0, n), h(2, 0, n), h(3, 0, n),
+            h(4, 0, n), h(5, 0, n), h(6, 0, n), h(7, 0, n),
+            u[0], u[1], u[2], u[3], key[0], key[1], key[2], key[3],
+            h(0, 0, n), h(1, 0, n), h(2, 0, n), h(3, 0, n),
+            h(4, 0, n), h(5, 0, n), h(6, 0, n), h(7, 0, n));
+      }
+    }
+  }
+}
+
+// Apply the token-space update before multiplying by the original keys.
+// Rounding a precomputed K^T U to BF16 can move the update outside the key
+// span, where subsequent predictions cannot correct it under weak decay.
 template <typename Element, bool Prepare, typename State, typename Output>
 __device__ __forceinline__ void folded_update(
-    const uint32_t lhs[FF_CS / 16][1][4], const Element* coefficients,
-    int lane, int group, State& state, Output& output) {
-  if (((lane / 32 + group) & 1) != 0)
-    ff_gemm_regA_ktB_m4_acc<Element, State, true, false>(lhs, coefficients, lane, state);
-  else
-    ff_gemm_regA_ktB_m4_acc<Element, State, false, false>(lhs, coefficients, lane, state);
+    const uint32_t lhs[FF_CS / 16][1][4],
+    const uint32_t lhs_lo[FF_CS / 16][1][4], const Element* coefficients,
+    const Element* keys, int lane, State& state, Output& output) {
+  auto update = fq::make_acc<FF_DVH, FF_CS, FfMmaM4T<Element>, Element>(lane);
+  ff_gemm_regA_swzlB_m4<FF_CS, FF_CS, Element>(lhs, coefficients, lane, update);
+  // Retain both first-order terms of (E_hi + E_lo) (U_hi + U_lo)^T.
+  // Only the state update feeds the next chunk. The output is single use.
+  ff_gemm_regA_swzlB_m4<FF_CS, FF_CS, Element>(
+        lhs, coefficients + FF_CS * FF_CS, lane, update, /*clear_acc=*/false);
+  ff_gemm_regA_swzlB_m4<FF_CS, FF_CS, Element>(
+      lhs_lo, coefficients, lane, update, /*clear_acc=*/false);
   if constexpr (!Prepare)
     ff_gemm_regA_swzlB_m4<FF_CS, FF_CS, Element>(
-        lhs, coefficients + FF_CS * FF_DK, lane, output, /*clear_acc=*/false);
+        lhs, coefficients + FoldedUElements, lane, output, /*clear_acc=*/false);
+
+  auto values = cute::recast<float>(update);
+  uint32_t regs[FF_CS / 16][1][4], regs_lo[FF_CS / 16][1][4];
+  CUTE_UNROLL
+  for (int kt = 0; kt < FF_CS / 16; ++kt) {
+    uint32_t packed[4], packed_lo[4];
+    CUTE_UNROLL
+    for (int i = 0; i < 4; ++i)
+      folded_split_pair(values(2 * i, 0, kt), values(2 * i + 1, 0, kt),
+                        packed[i], packed_lo[i]);
+    fq::cfrag_to_afrag_mma_u32<Element>(packed, regs[kt][0], lane & 31);
+    fq::cfrag_to_afrag_mma_u32<Element>(packed_lo, regs_lo[kt][0], lane & 31);
+  }
+  folded_accumulate<Element>(regs, regs_lo, keys, state);
 }
 
-__device__ __forceinline__ int64_t folded_m_offset(int begin, int head, int col,
-                                                   int tokens) {
-  return (int64_t)tokens * 24 * 128 + ((int64_t)head * tokens + begin) * 32 +
-         col;
-}
-__device__ __forceinline__ int64_t folded_g_offset(int begin, int head,
-                                                   int tokens) {
-  return (int64_t)tokens * 24 * 160 + ((int64_t)head * tokens + begin) * 2;
-}
-__global__ void __launch_bounds__(384, 2)
-    gdn_folded_grouped_kernel(const FoldE *q, const FoldE *k, const FoldE *a,
-                              const float *beta, const float *g,
-                              FoldE *coefficients, const int *cu,
-                              const int *chunks, int count, int tokens,
-                              float scale) {
-  constexpr int C = 32, D = 128, H = 24, Hg = 8;
-  const int task = blockIdx.x, chunk = task / Hg, key_head = task % Hg;
-  if (chunk >= count)
-    return;
-  const int seq = chunks ? chunks[chunk * 2] : 0;
-  const int ci = chunks ? chunks[chunk * 2 + 1] : chunk;
-  const int begin = cu[seq] + ci * C, actual = min(C, cu[seq + 1] - begin);
-  if (actual <= 0)
-    return;
-  const int group = threadIdx.x / 128, tid = threadIdx.x % 128,
-            head = key_head * 3 + group;
-  __shared__ __align__(16) FoldE kb[C * D], qb[C * D], ab[3 * C * C],
-      ag[3 * C * C], pg[3 * C * C];
-  __shared__ float qk[C * C], gates[3 * C], bets[3 * C], reverse[3 * C];
-  FoldE *ai = ab + group * C * C;
-  FoldE *agi = ag + group * C * C;
-  FoldE *pgi = pg + group * C * C;
-  float *gs = gates + group * C;
-  float *bs = bets + group * C;
-  float *rs = reverse + group * C;
-  if (threadIdx.x == 0) {
-    flashqla_folded::ff_aiu_swzl_write_kq_cs32<FoldE>(
-        kb, k + (int64_t)begin * Hg * D + key_head * D, Hg * D, actual);
-    flashqla_folded::ff_aiu_swzl_write_kq_cs32<FoldE>(
-        qb, q + (int64_t)begin * Hg * D + key_head * D, Hg * D, actual);
-  }
-
-  if (tid == 0)
-    flashqla_folded::ff_aiu_load_2d_b16(
-        ai, a + (int64_t)begin * H * C + head * C, C, actual, H * C * 2, C);
-
-  flashqla_folded::ff_aiu_commit();
-  if (tid < C) {
-    gs[tid] = tid < actual ? g[(int64_t)(begin + tid) * H + head] : 0.0f;
-    bs[tid] = tid < actual ? beta[(int64_t)(begin + tid) * H + head] : 0.0f;
-  }
-  flashqla_folded::ff_aiu_wait_group<0>();
-  __syncthreads();
-  using Mma = flashqla::TiledMmaM32T<FoldE>;
-  Mma mma;
-  auto thr = mma.get_thread_slice(tid);
-  if (group == 0) {
-    auto acc = flashqla::make_acc<C, C, Mma, FoldE>(tid);
-
-    flashqla::flashqla_gemm_ss_swzlAB_m32<C, C, D, decltype(acc), FoldE>(
-        qb, kb, tid, acc);
-    flashqla::store_acc_to_smem_fp32<Mma>(acc, qk, C, C, C, tid);
-  }
-  __syncthreads();
-
-  if (tid < C)
-    rs[tid] = exp2f((gs[actual - 1] - gs[tid]) * flashqla_folded::FF_LOG2E);
+// U = A diag(beta * exp(g_end - g)). Match the swizzled M layout and
+// write only the valid rows of a packed tail. The upper triangle of the
+// FP32 inverse may be uninitialized.
+template <int LD>
+__device__ __forceinline__ void store_state_coefficients(
+    FoldE* dst, const float* inverse, const float* beta, const float* reverse,
+    int actual, int tid) {
+  constexpr int C = FF_CS;
   CUTE_UNROLL
   for (int step = 0; step < C * C / 128; ++step) {
-    const int z = tid + step * 128;
-    const int row = z / C, col = z % C;
-    float av = 0.0f, pv = 0.0f;
-    if (row >= col && row < actual && col < actual) {
-      const float ratio =
-          exp2f((gs[row] - gs[col]) * flashqla_folded::FF_LOG2E);
-      av = flashqla::element_to_float<FoldE>(ai[z]) * ratio * bs[col];
-      pv = scale * ratio * qk[z];
-    }
-    auto ag_native = flashqla::make_smem_swzA_cs32<C, C>(agi);
-    auto pg_native = flashqla::make_smem_swzA_cs32<C, C>(pgi);
-    ag_native(col, row) = typename flashqla::ElementTraits<FoldE>::CuteType(av);
-    pg_native(row, col) = typename flashqla::ElementTraits<FoldE>::CuteType(pv);
-  }
-  __syncthreads();
-  {
-    auto sa = flashqla::make_smem_tensor_h<C, C>(ai);
-    auto sat = flashqla::transpose_tensor(sa);
-    auto acc = flashqla::make_acc<D, C, Mma, FoldE>(tid);
-    cute::clear(acc);
-    flashqla::flashqla_gemm_ss_swzlA_trans_acc_m32<D, C, decltype(sat),
-                                                   decltype(acc), FoldE>(
-        kb, sat, tid, acc);
-    auto coords = thr.partition_C(cute::make_identity_tensor(
-        cute::make_shape(cute::Int<D>{}, cute::Int<C>{})));
-    auto rr = cute::recast<float>(acc);
-    CUTE_UNROLL
-    for (int m = 0; m < cute::size<1>(coords); ++m) {
-      CUTE_UNROLL
-      for (int n = 0; n < cute::size<2>(coords); ++n) {
-        CUTE_UNROLL
-        for (int j = 0; j < cute::size<0>(coords); j += 2) {
-          const auto xy0 = coords(j, m, n), xy1 = coords(j + 1, m, n);
-          const int dk0 = cute::get<0>(xy0), cs0 = cute::get<1>(xy0);
-          const int dk1 = cute::get<0>(xy1), cs1 = cute::get<1>(xy1);
-          const FoldE x0 = flashqla::float_to_element<FoldE>(rr(j, m, n) *
-                                                             bs[cs0] * rs[cs0]);
-          const FoldE x1 = flashqla::float_to_element<FoldE>(rr(j + 1, m, n) *
-                                                             bs[cs1] * rs[cs1]);
-          const int64_t base = ((int64_t)head * tokens + begin) * D;
-          if (actual == C) {
-            const uint32_t pair =
-                flashqla::pack_b16x2_u32(flashqla::element_bits16<FoldE>(x0),
-                                         flashqla::element_bits16<FoldE>(x1));
-            *reinterpret_cast<uint32_t *>(coefficients + base + dk0 * C + cs0) =
-                pair;
-          } else {
-            if (cs0 < actual)
-              coefficients[base + dk0 * actual + cs0] = x0;
-            if (cs1 < actual)
-              coefficients[base + dk1 * actual + cs1] = x1;
-          }
-        }
-      }
+    const int i = tid + step * 128;
+    const int row = i / C, col = i % C;
+    if (row < actual) {
+      const float u = col <= row ? inverse[row * LD + col] * (beta[col] * reverse[col]) : 0.f;
+      const int offset = fq::SmemLayoutSwzA_cs32<C, C>{}(cute::make_coord(row, col));
+      const FoldE hi = fq::float_to_element<FoldE>(u);
+      dst[offset] = hi;
+      dst[actual * C + offset] = fq::float_to_element<FoldE>(
+          u - fq::element_to_float<FoldE>(hi));
     }
   }
-  {
-    auto acc = flashqla::make_acc<C, C, Mma, FoldE>(tid);
-    flashqla::flashqla_gemm_ss_swzlAB_m32<C, C, C, decltype(acc), FoldE>(
-        pgi, agi, tid, acc);
-    auto coords = thr.partition_C(cute::make_identity_tensor(
-        cute::make_shape(cute::Int<C>{}, cute::Int<C>{})));
-    auto rm = cute::recast<float>(acc);
-    const int64_t base = folded_m_offset(begin, head, 0, tokens);
-    CUTE_UNROLL
-    for (int m = 0; m < cute::size<1>(coords); ++m) {
-      CUTE_UNROLL
-      for (int n = 0; n < cute::size<2>(coords); ++n) {
-        CUTE_UNROLL
-        for (int j = 0; j < cute::size<0>(coords); j += 2) {
-          const auto xy = coords(j, m, n);
-          const int row = cute::get<0>(xy), col = cute::get<1>(xy);
-          if (row < actual) {
-            const auto offset = fq::SmemLayoutSwzA_cs32<C, C>{}(
-                cute::make_coord(row, col));
-            *reinterpret_cast<__ppu_bfloat162 *>(coefficients + base + offset) =
-                PLA_FLOATS2BF162_RN(rm(j, m, n), rm(j + 1, m, n));
-          }
-        }
-      }
-    }
-  }
-  const int row = tid;
-  if (row < actual)
-    *reinterpret_cast<float *>(coefficients +
-                               folded_g_offset(begin + row, head, tokens)) =
-        exp2f(gs[row] * flashqla_folded::FF_LOG2E);
 }
 
 __device__ __forceinline__ int64_t folded_m_offset(int begin, int head, int col,
                                                    int tokens, int heads) {
-  return (int64_t)tokens * heads * 128 + ((int64_t)head * tokens + begin) * 32 +
+  return (int64_t)tokens * heads * 64 + ((int64_t)head * tokens + begin) * 32 +
          col;
 }
 __device__ __forceinline__ int64_t folded_g_offset(int begin, int head,
                                                    int tokens, int heads) {
-  return (int64_t)tokens * heads * 160 + ((int64_t)head * tokens + begin) * 2;
+  return (int64_t)tokens * heads * 96 + ((int64_t)head * tokens + begin) * 2;
 }
 
-// Keep the existing BF16 kernel first: HGGC 2.2 otherwise increased its
-// register allocation from 96 to 104 in the combined translation unit.
-// Form the inverse and both folded coefficients before any BF16 rounding.
-// R involves cancellation for correlated keys: rounding the inverse first
-// introduces a small, persistent state update that accumulates across chunks.
+// Keep the triangular solve and output coefficient product in FP32.
 __device__ __forceinline__ auto folded_fp32_mma() {
   using namespace cute;
   return make_tiled_mma(MMA_Atom<PPU0015_16x16x8_F32F32F32F32_TN>{},
@@ -621,15 +540,27 @@ __device__ __forceinline__ auto folded_fp32_product(TA a, TB b, int lane) {
   return acc;
 }
 
+// Check the raw slot before any CP initialization or in-place state access.
+// Empty requests have no chunks and may use a sentinel index.
+__device__ __forceinline__ void folded_check_slot(
+    const int *indices, int slots, int seq, int chunk, int key_head) {
+  if (indices && chunk == 0 && key_head == 0 && threadIdx.x == 0) {
+    const int slot = indices[seq];
+    if (slot < 0 || slot >= slots)
+      __trap();
+  }
+}
+
 template <int Groups, int StaticH = 0, int StaticHg = 0>
 __global__ void __launch_bounds__(128 * Groups, 2)
     gdn_folded_precise_kernel(const FoldE *q, const FoldE *k, FoldE *a,
                               const float *beta, const float *g,
                               FoldE *coefficients, const int *cu,
                               const int *chunks, int count, int tokens,
-                              float scale, int heads, int qk_heads) {
+                              float scale, int heads, int qk_heads,
+                              const int *indices, int slots) {
   using namespace cute;
-  constexpr int C = 32, D = 128, LD = 40, KD = 136, QLD = 36;
+  constexpr int C = 32, D = 128, LD = 40, QLD = 36;
   const int H = StaticH ? StaticH : heads, Hg = StaticHg ? StaticHg : qk_heads;
   const int tiles = H / Hg / Groups, tasks_per_chunk = Hg * tiles;
   const int task = blockIdx.x, chunk = task / tasks_per_chunk;
@@ -641,16 +572,11 @@ __global__ void __launch_bounds__(128 * Groups, 2)
   const int begin = cu[seq] + ci * C, actual = min(C, cu[seq + 1] - begin);
   if (actual <= 0)
     return;
+  folded_check_slot(indices, slots, seq, ci, key_head);
   const int group = threadIdx.x / 128, tid = threadIdx.x % 128, warp = tid / 32,
             lane = tid % 32,
             head = key_head * (H / Hg) + (task % tiles) * Groups + group;
-  // Q/K are dead after the two Gram products; reuse their storage for FP32 K.
-  __shared__ __align__(16) union {
-    struct {
-      FoldE k[C * D], q[C * D];
-    } input;
-    float k[C * KD];
-  } shared;
+  __shared__ __align__(16) FoldE kb[C * D], qb[C * D];
   __shared__ float gram[C * C], qk[C * QLD], inverse[Groups * C * LD];
   __shared__ float gates[Groups * C], bets[Groups * C], reverse[Groups * C],
       temporary[Groups * 16 * 20];
@@ -659,10 +585,10 @@ __global__ void __launch_bounds__(128 * Groups, 2)
   float *gs = gates + group * C, *bs = bets + group * C,
         *rs = reverse + group * C;
   if (threadIdx.x == 0) {
-    ff_aiu_swzl_write_kq_cs32<FoldE>(shared.input.k,
+    ff_aiu_swzl_write_kq_cs32<FoldE>(kb,
                                      k + (int64_t)begin * Hg * D + key_head * D,
                                      Hg * D, actual);
-    ff_aiu_swzl_write_kq_cs32<FoldE>(shared.input.q,
+    ff_aiu_swzl_write_kq_cs32<FoldE>(qb,
                                      q + (int64_t)begin * Hg * D + key_head * D,
                                      Hg * D, actual);
   }
@@ -682,7 +608,7 @@ __global__ void __launch_bounds__(128 * Groups, 2)
       for (int which = 0; which < 2; ++which) {
         auto acc = flashqla::make_acc<C, C, Mma, FoldE>(tid);
         flashqla::flashqla_gemm_ss_swzlAB_m32<C, C, D, decltype(acc), FoldE>(
-            which ? shared.input.q : shared.input.k, shared.input.k, tid, acc);
+            which ? qb : kb, kb, tid, acc);
         flashqla::store_acc_to_smem_fp32<Mma>(acc, which ? qk : gram, C, C,
                                               which ? QLD : C, tid);
       }
@@ -690,7 +616,7 @@ __global__ void __launch_bounds__(128 * Groups, 2)
       if (group < 2) {
         auto acc = flashqla::make_acc<C, C, Mma, FoldE>(tid);
         flashqla::flashqla_gemm_ss_swzlAB_m32<C, C, D, decltype(acc), FoldE>(
-            group ? shared.input.q : shared.input.k, shared.input.k, tid, acc);
+            group ? qb : kb, kb, tid, acc);
         flashqla::store_acc_to_smem_fp32<Mma>(acc, group ? qk : gram, C, C,
                                               group ? QLD : C, tid);
       }
@@ -699,32 +625,11 @@ __global__ void __launch_bounds__(128 * Groups, 2)
   __syncthreads();
   if (tid < C)
     rs[tid] = exp2f((gs[actual - 1] - gs[tid]) * FF_LOG2E);
-  // The 16-key-head specializations leave warps 0 and 1 free to
-  // start the solve. Its first barrier also publishes FP32 K and QK.
-  constexpr bool overlap = StaticHg == 16;
+  // Overlap the causal QK mask with the first two warps of the solve.
+  constexpr bool overlap = StaticHg != 0;
   if (!overlap || warp >= 2) {
     constexpr int workers = (overlap ? 64 : 128) * Groups;
     const int worker = overlap ? group * 64 + tid - 64 : int(threadIdx.x);
-    const bool vector_aligned =
-        reinterpret_cast<uintptr_t>(k) % alignof(uint2) == 0;
-    for (int i = worker * 4; i < C * D; i += workers * 4) {
-      const int row = i / D, dk = i % D;
-      float4 values = {0.f, 0.f, 0.f, 0.f};
-      if (row < actual) {
-        const FoldE *src = k + (int64_t)(begin + row) * Hg * D + key_head * D + dk;
-        if (vector_aligned) {
-          const uint2 packed = *reinterpret_cast<const uint2 *>(src);
-          const auto *pairs = reinterpret_cast<const __ppu_bfloat162 *>(&packed);
-          const float2 lo = PLA_BF1622FLOAT2(pairs[0]);
-          const float2 hi = PLA_BF1622FLOAT2(pairs[1]);
-          values = {lo.x, lo.y, hi.x, hi.y};
-        } else {
-          values = {fq::element_to_float(src[0]), fq::element_to_float(src[1]),
-                    fq::element_to_float(src[2]), fq::element_to_float(src[3])};
-        }
-      }
-      *reinterpret_cast<float4 *>(shared.k + row * KD + dk) = values;
-    }
     for (int i = worker; i < C * C; i += workers)
       if (i / C < i % C)
         qk[(i / C) * QLD + i % C] = 0.f;
@@ -735,7 +640,7 @@ __global__ void __launch_bounds__(128 * Groups, 2)
           gram[(i / 16 + 16) * C + i % 16] * bs[i / 16 + 16];
   if (warp == 0) {
     // Solve two diagonal 16x16 blocks concurrently, then form the cross block
-    // with FP32 Tensor Cell products. Keep the inverse in FP32 until R/M.
+    // with FP32 Tensor Cell products. Keep the inverse in FP32 until U/M.
     const int half = lane / 16, col = lane % 16;
     float column[16];
     CUTE_UNROLL
@@ -772,7 +677,7 @@ __global__ void __launch_bounds__(128 * Groups, 2)
     copy(AutoVectorizingCopy{}, acc, t.partition_C(dst));
   }
   __syncthreads();
-  // Folded inference consumes R and M directly. Export the inverse only
+  // Folded inference consumes U and M directly. Export the inverse only
   // for callers that also need A, including its structural zeros.
   if (a != nullptr) {
     for (int i = tid * 2; i < actual * C; i += 256) {
@@ -788,61 +693,8 @@ __global__ void __launch_bounds__(128 * Groups, 2)
   auto mma = folded_fp32_mma();
   auto thr = mma.get_slice(lane);
   auto coords = thr.partition_C(make_identity_tensor(Shape<_16, _16>{}));
-  // R^T = K^T A diag(beta * exp(g_end - g)). A is common
-  // to all four output tiles handled by this warp.
-  const int r_col0 = (warp % 2) * 16;
-  auto inverse_tile = make_tensor(make_smem_ptr(inv + r_col0),
-                                  Layout<Shape<_16, _32>, Stride<_1, Int<LD>>>{});
-  auto inverse_regs = thr.partition_fragment_B(inverse_tile);
-  auto inverse_smem = thr.partition_B(inverse_tile);
-  const auto b_layout = thr.partition_fragment_B(
-      local_tile(inverse_tile, Shape<_16, _8>{}, make_coord(0, 0))).layout();
-  static_assert(decltype(size<2>(inverse_regs))::value == 4);
-  CUTE_UNROLL
-  for (int k_slice = 0; k_slice < 4; ++k_slice)
-    if (r_col0 == 0 || k_slice >= 2)
-      copy(AutoVectorizingCopy{}, inverse_smem(_, _, k_slice),
-           inverse_regs(_, _, k_slice));
-  for (int tile = warp; tile < 16; tile += 4) {
-    const int dk_begin = (tile / 2) * 16, col0 = r_col0;
-    auto ka = make_tensor(make_smem_ptr(shared.k + dk_begin),
-                          Layout<Shape<_16, _32>, Stride<_1, Int<KD>>>{});
-    auto out = make_tensor<float>(Layout<Shape<_16, _16>>{});
-    auto acc = thr.make_fragment_C(thr.partition_C(out));
-    clear(acc);
-    CUTE_UNROLL
-    for (int k_slice = 0; k_slice < 4; ++k_slice) {
-      if (r_col0 == 0 || k_slice >= 2) {
-        auto k_tile = local_tile(ka, Shape<_16, _8>{}, make_coord(0, k_slice));
-        auto k_regs = thr.partition_fragment_A(k_tile);
-        copy(AutoVectorizingCopy{}, thr.partition_A(k_tile), k_regs);
-        auto a_slice = inverse_regs(_, _, k_slice);
-        auto a_regs = make_tensor(a_slice.data(), b_layout);
-        gemm(thr, k_regs, a_regs, acc);
-      }
-    }
-    CUTE_UNROLL
-    for (int i = 0; i < size(acc); i += 2) {
-      const auto xy0 = coords(i), xy1 = coords(i + 1);
-      const int dk0 = dk_begin + get<0>(xy0), cs0 = col0 + get<1>(xy0);
-      const int dk1 = dk_begin + get<0>(xy1), cs1 = col0 + get<1>(xy1);
-      const FoldE x0 =
-          flashqla::float_to_element<FoldE>(acc(i) * bs[cs0] * rs[cs0]);
-      const FoldE x1 =
-          flashqla::float_to_element<FoldE>(acc(i + 1) * bs[cs1] * rs[cs1]);
-      const int64_t base = ((int64_t)head * tokens + begin) * D;
-      if (actual == C) {
-        *reinterpret_cast<uint32_t *>(coefficients + base + dk0 * C + cs0) =
-            flashqla::pack_b16x2_u32(flashqla::element_bits16<FoldE>(x0),
-                                     flashqla::element_bits16<FoldE>(x1));
-      } else {
-        if (cs0 < actual)
-          coefficients[base + dk0 * actual + cs0] = x0;
-        if (cs1 < actual)
-          coefficients[base + dk1 * actual + cs1] = x1;
-      }
-    }
-  }
+  store_state_coefficients<LD>(coefficients + ((int64_t)head * tokens + begin) * (2 * C),
+                               inv, bs, rs, actual, tid);
 
   // M = scale * diag(exp(g)) tril(Q K^T) A diag(beta * exp(-g)).
   const int row0 = (warp / 2) * 16, col0 = (warp % 2) * 16;
@@ -885,159 +737,6 @@ __global__ void __launch_bounds__(128 * Groups, 2)
     *reinterpret_cast<float *>(coefficients +
                                folded_g_offset(begin + tid, head, tokens, H)) =
         exp2f(gs[tid] * FF_LOG2E);
-}
-template <typename Element>
-__forceinline__ __device__ void
-folded_load_k_cube(Element *smem, const Element *gmem, int row_stride_elems,
-                   int rows, int cube) {
-#if defined(__HGGC_ARCH__)
-  using AiuWriteCube =
-      flashqla::PpuAiuLoad<32 * 32 * 16,
-                           typename fq::ElementTraits<Element>::CuteType,
-                           /*Trans=*/false,
-                           /*CUBE_H=*/32, /*CUBE_W=*/32, /*Swzl=*/true>;
-  cute::AiuDesc desc;
-  desc.init(reinterpret_cast<const uint8_t *>(gmem), /*h=*/rows, /*w=*/128,
-            /*stride_w=*/row_stride_elems);
-  uint32_t dst_shared =
-      static_cast<uint32_t>(__cvta_generic_to_shared(smem + cube * 32 * 32));
-  AiuWriteCube::copy(
-      reinterpret_cast<void *>(static_cast<uintptr_t>(dst_shared)),
-      reinterpret_cast<const void *>(gmem), desc,
-      /*coord_w=*/cube * 32, /*coord_h=*/0);
-#else
-  (void)smem;
-  (void)gmem;
-  (void)row_stride_elems;
-  (void)rows;
-  (void)cube;
-#endif
-}
-
-__device__ __forceinline__ void kkt_block16_gemm(const float *a, const float *b,
-                                                 float *out, int lane) {
-  using namespace cute;
-  auto mma = make_tiled_mma(MMA_Atom<PPU0015_16x16x8_F32F32F32F32_TN>{},
-                            Layout<Shape<_1, _1, _1>>{}, Tile<_16, _16, _8>{});
-  auto thr = mma.get_slice(lane);
-  auto ta = make_tensor(make_smem_ptr(a),
-                        Layout<Shape<_16, _16>, Stride<Int<20>, _1>>{});
-  auto tb = make_tensor(make_smem_ptr(b),
-                        Layout<Shape<_16, _16>, Stride<_1, Int<20>>>{});
-  auto tc = make_tensor(make_smem_ptr(out),
-                        Layout<Shape<_16, _16>, Stride<Int<20>, _1>>{});
-  auto acc = thr.make_fragment_C(thr.partition_C(tc));
-  clear(acc);
-  CUTE_UNROLL
-  for (int i = 0; i < 2; ++i) {
-    auto aa = local_tile(ta, Shape<_16, _8>{}, make_coord(0, i));
-    auto bb = local_tile(tb, Shape<_16, _8>{}, make_coord(0, i));
-    auto ra = thr.partition_fragment_A(aa), rb = thr.partition_fragment_B(bb);
-    copy(AutoVectorizingCopy{}, thr.partition_A(aa), ra);
-    copy(AutoVectorizingCopy{}, thr.partition_B(bb), rb);
-    gemm(thr, ra, rb, acc);
-  }
-  // All source elements were consumed before these stores. Alias with either
-  // input is allowed; one warp owns the complete tile and synchronizes here.
-  copy(AutoVectorizingCopy{}, acc, thr.partition_C(tc));
-  __syncwarp();
-}
-
-__global__ __launch_bounds__(128, 6) void gdn_folded_kkt_bf16_kernel(
-    __ppu_bfloat16 *output, const __ppu_bfloat16 *k, const float *beta,
-    const int *cu, const int *chunks, int count, int tokens) {
-  using E = __ppu_bfloat16;
-  constexpr int C = 32, D = 128, H = 24, Hg = 8, LD = 20;
-  const int task = blockIdx.x, chunk = task / Hg, key_head = task % Hg;
-  if (chunk >= count)
-    return;
-  const int seq = chunks ? chunks[2 * chunk] : 0;
-  const int ci = chunks ? chunks[2 * chunk + 1] : chunk;
-  const int begin = cu[seq] + ci * C, actual = min(C, cu[seq + 1] - begin);
-  if (actual <= 0)
-    return;
-  const int tx = threadIdx.x, warp = tx / 32, lane = tx % 32;
-  extern __shared__ __align__(16) char storage[];
-  E *kb = reinterpret_cast<E *>(storage);
-  float *gram = reinterpret_cast<float *>(storage + C * D * 2);
-  if (lane == 0) {
-    const E *source = k + (int64_t)begin * Hg * D + key_head * D;
-    folded_load_k_cube<E>(kb, source, Hg * D, actual, warp);
-  }
-  ff_aiu_commit();
-  ff_aiu_wait_group<0>();
-  __syncthreads();
-  auto acc = fq::make_acc<C, C, fq::TiledMmaM32T<E>, E>(tx);
-  fq::flashqla_gemm_ss_swzlAB_m32<C, C, D, decltype(acc), E>(kb, kb, tx, acc);
-  fq::store_acc_to_smem_fp32<fq::TiledMmaM32T<E>>(acc, gram, C, C, C, tx);
-  __syncthreads();
-  if (warp >= 3)
-    return;
-  // K is dead. Two heads reuse its8KiB; the third follows the Gram tile.
-  float *work = reinterpret_cast<float *>(
-      storage + (warp < 2 ? warp * 3 * 16 * LD * 4 : C * D * 2 + C * C * 4));
-  float *a0 = work;
-  float *a1 = a0 + 16 * LD;
-  float *cross = a1 + 16 * LD;
-  const int head = key_head * 3 + warp, half = lane / 16, col = lane % 16;
-  float *diagonal = half ? a1 : a0;
-  diagonal[col * LD + 16] =
-      lane < actual ? beta[(int64_t)(begin + lane) * H + head] : 0.f;
-  __syncwarp();
-  float column[16];
-  CUTE_UNROLL
-  for (int i = 0; i < 16; ++i)
-    column[i] = 0.f;
-  CUTE_UNROLL
-  for (int row = 0; row < 16; ++row) {
-    float sum = 0.f;
-    CUTE_UNROLL
-    for (int j = 0; j < row; ++j)
-      sum += gram[(half * 16 + row) * C + half * 16 + j] * column[j];
-    column[row] =
-        col == row ? 1.f : (col < row ? -diagonal[row * LD + 16] * sum : 0.f);
-    diagonal[row * LD + col] = column[row];
-  }
-  __syncwarp();
-  if (actual > 16) {
-    for (int i = lane; i < 256; i += 32) {
-      const int row = i / 16, col = i % 16;
-      cross[row * LD + col] = gram[(row + 16) * C + col] * a1[row * LD + 16];
-    }
-    __syncwarp();
-    kkt_block16_gemm(a1, cross, cross, lane);
-    kkt_block16_gemm(cross, a0, cross, lane);
-  }
-  struct alignas(16) Bf16x8 {
-    __ppu_bfloat162 a, b, c, d;
-  };
-  for (int vec = lane; vec < actual * (C / 8); vec += 32) {
-    const int row = vec / (C / 8), col = 8 * (vec % (C / 8));
-    if (begin + row >= tokens)
-      continue;
-    const bool negate = row >= 16 && col < 16;
-    const float *src = nullptr;
-    if (row < 16 && col < 16)
-      src = a0 + row * LD + col;
-    else if (row >= 16 && col >= 16)
-      src = a1 + (row - 16) * LD + col - 16;
-    else if (negate)
-      src = cross + (row - 16) * LD + col;
-    float4 lo{0.f, 0.f, 0.f, 0.f}, hi{0.f, 0.f, 0.f, 0.f};
-    if (src != nullptr) {
-      const auto *chunks = reinterpret_cast<const float4 *>(src);
-      lo = chunks[0];
-      hi = chunks[1];
-      if (negate) {
-        lo = {-lo.x, -lo.y, -lo.z, -lo.w};
-        hi = {-hi.x, -hi.y, -hi.z, -hi.w};
-      }
-    }
-    const int64_t offset = ((int64_t)(begin + row) * H + head) * C + col;
-    *reinterpret_cast<Bf16x8 *>(output + offset) =
-        {PLA_FLOATS2BF162_RN(lo.x, lo.y), PLA_FLOATS2BF162_RN(lo.z, lo.w),
-         PLA_FLOATS2BF162_RN(hi.x, hi.y), PLA_FLOATS2BF162_RN(hi.z, hi.w)};
-  }
 }
 template <typename Element, typename TC>
 __device__ __forceinline__ void
@@ -1084,7 +783,7 @@ __global__ void __launch_bounds__(HV < 32 ? 128 : 256, 2)
   const fq::StatePool<StateBf16> *h0 = nullptr;
   constexpr const float *seed_state = nullptr;
   constexpr float *seed_result = nullptr;
-  // Adjacent CTAs consume the same segment, head and K/R tile.
+  // Adjacent CTAs consume the same segment, head and K/U tile.
   const bool compute_mt = (blockIdx.x & 1) != 0;
   const int prepare_task = blockIdx.x / 2;
   fq::StatePool<StateBf16> *ht_out =
@@ -1273,18 +972,11 @@ __global__ void __launch_bounds__(128, 2)
 // admits only tc02; the tc01 placeholders preserve fat-binary registration.
 namespace flashqla_folded {
 using FoldE = __ppu_bfloat16;
-__global__ void gdn_folded_kkt_bf16_kernel(FoldE *, const FoldE *,
-                                           const float *, const int *,
-                                           const int *, int, int) {}
-__global__ void gdn_folded_grouped_kernel(const FoldE *, const FoldE *,
-                                          const FoldE *, const float *,
-                                          const float *, FoldE *, const int *,
-                                          const int *, int, int, float) {}
 template <int Groups, int StaticH = 0, int StaticHg = 0>
 __global__ void gdn_folded_precise_kernel(const FoldE *, const FoldE *, FoldE *,
                                           const float *, const float *, FoldE *,
                                           const int *, const int *, int, int,
-                                          float, int, int) {}
+                                          float, int, int, const int *, int) {}
 template <int HV, int HGV, bool StateBf16>
 __global__ void gdn_folded_state_kernel(const FoldE *, const FoldE *,
                                         const FoldE *, const float *,
@@ -1451,19 +1143,10 @@ void launch_folded_coefficients_cute(const void *q, const void *k, void *a,
                                      const float *beta, const float *g,
                                      void *coefficients, const int *cu,
                                      const int *chunks, int count, int tokens,
-                                     int H, int Hg, float scale, bool precise,
+                                     int H, int Hg, float scale,
+                                     const int *indices, int slots,
                                      hggcStream_t stream) {
   using namespace flashqla_folded;
-  if (!precise) {
-    gdn_folded_kkt_bf16_kernel<<<count * 8, 128, 16128, stream>>>(
-        static_cast<FoldE *>(a), static_cast<const FoldE *>(k), beta, cu,
-        chunks, count, tokens);
-    gdn_folded_grouped_kernel<<<count * 8, 384, 0, stream>>>(
-        static_cast<const FoldE *>(q), static_cast<const FoldE *>(k),
-        static_cast<const FoldE *>(a), beta, g,
-        static_cast<FoldE *>(coefficients), cu, chunks, count, tokens, scale);
-    return;
-  }
   const int ratio = H / Hg;
 #define LAUNCH_PRECISE(G, SH, SG)                                              \
   gdn_folded_precise_kernel<G, SH, SG>                                         \
@@ -1471,7 +1154,7 @@ void launch_folded_coefficients_cute(const void *q, const void *k, void *a,
           static_cast<const FoldE *>(q), static_cast<const FoldE *>(k),        \
           static_cast<FoldE *>(a), beta, g,                                    \
           static_cast<FoldE *>(coefficients), cu, chunks, count, tokens,       \
-          scale, H, Hg)
+          scale, H, Hg, indices, slots)
   if (H == 32 && Hg == 16) {
     LAUNCH_PRECISE(2, 32, 16);
   } else if (H == 48 && Hg == 16) {
@@ -1499,7 +1182,7 @@ void launch_folded_state(const void *k, const void *v, const void *coefficients,
                          hggcStream_t stream) {
   using namespace flashqla_folded;
   const float *g = reinterpret_cast<const float *>(
-      static_cast<const FoldE *>(coefficients) + (int64_t)tokens * H * 160);
+      static_cast<const FoldE *>(coefficients) + (int64_t)tokens * H * 96);
   const auto status = hggcFuncSetAttribute(
       gdn_folded_state_kernel<H, Hg, StateBf16>,
       hggcFuncAttributeMaxDynamicSharedMemorySize, 130 * 1024);
@@ -1524,7 +1207,7 @@ void launch_folded_seeded_state(const void *k, const void *v,
   using namespace flashqla_folded;
   constexpr int H = 24;
   const auto *coeff = static_cast<const FoldE *>(coefficients);
-  const auto *g = reinterpret_cast<const float *>(coeff + (int64_t)tokens * H * 160);
+  const auto *g = reinterpret_cast<const float *>(coeff + (int64_t)tokens * H * 96);
   const auto status = hggcFuncSetAttribute(
       gdn_folded_seeded_state_kernel<StateBf16>,
       hggcFuncAttributeMaxDynamicSharedMemorySize, 130 * 1024);
@@ -1586,9 +1269,9 @@ void launch_folded_forward(void *output, const void *q, const void *k,
   using namespace flashqla_folded;
   const E *a = static_cast<const E *>(coefficients);
   const float *m =
-      reinterpret_cast<const float *>(a + (int64_t)tokens * H * 128);
+      reinterpret_cast<const float *>(a + (int64_t)tokens * H * 64);
   const float *g =
-      reinterpret_cast<const float *>(a + (int64_t)tokens * H * 160);
+      reinterpret_cast<const float *>(a + (int64_t)tokens * H * 96);
   static std::once_flag configured[64];
   auto configure = [] {
     hggcFuncSetAttribute(gdn_folded_forward_kernel<E, H, Hg, 1, 64, false, false, SkipRepairHeads>,

@@ -38,13 +38,6 @@
   constexpr bool FF_AUX_P = AUX_P_TPL;
   constexpr bool FF_AUX_U = FF_AUX_P && H_TPL == 12;
   constexpr int FF_NThreads = FF_WG * NGRP;
-#if defined(FLASHQLA_ARCH_100) && defined(FF_VD_INPLACE)
-  constexpr bool FF_REUSE_VD = true;
-#elif defined(FLASHQLA_ARCH_150) && defined(FF_VD_INPLACE)
-  constexpr bool FF_REUSE_VD = TC02_REUSE_VD;
-#else
-  constexpr bool FF_REUSE_VD = false;
-#endif
 #if FF_REG_CHAIN && defined(FLASHQLA_ARCH_150) && defined(FF_VD_INPLACE)
   constexpr bool FF_TC02_GVA_SPEC =
       (H_TPL == 12 && Hg_TPL == 4) || (H_TPL == 6 && Hg_TPL == 2);
@@ -229,9 +222,7 @@
   const int dv_base = Geometry::dv_base(prepare_task, gid);
   const int FF_VBASE = Geometry::v_base(gid);
   constexpr int FF_VPITCH = Geometry::VPitch;
-  constexpr bool vector_v = FF_REG_CHAIN && FF_GEMM_REORDER &&
-                            !FF_PREPARE_MODE && Hg_TPL == 16 &&
-                            (H_TPL == 32 || H_TPL == 48 || H_TPL == 128);
+  constexpr bool vector_v = NGRP == 1;
   static_assert(!vector_v || (FF_CS == 32 && FF_VPITCH == 64 && FF_DVH == 64 && NGRP == 1));
   constexpr int AElements = Geometry::AElements;
   const int v_load_offset = dv_base - FF_VBASE;
@@ -779,8 +770,9 @@
     // layouts are identical, so h^T, W^T and Vd^T become the next GEMM's A
     // fragments with lane-local packing and no cross-lane shuffle.
 
-    uint32_t v_frag[FF_CS / 16][4];
-    if constexpr (vector_v) {
+    // Transition CTAs use zero V and never issue a V transfer.
+    uint32_t v_frag[FF_CS / 16][4] = {};
+    if (vector_v && !compute_mt) {
       // A fragment of V^T. Each warp owns 16 DV rows and reads two 16-token tiles.
       using VLoad = cute::PPU0015_TSM_LD_SWZL<
           typename fq::ElementTraits<Element>::CuteType, 32, 32,
@@ -805,8 +797,8 @@
     uint32_t h_a_regs[FF_DK / 16][1][4];
     CUTE_UNROLL
     for (int kt = 0; kt < FF_DK / 16; ++kt) {
-      CUTE_UNROLL
       uint32_t h_c_regs[4];
+      CUTE_UNROLL
       for (int i = 0; i < 4; ++i) {
         uint32_t lo = fq::element_bits16<Element>(
             fq::float_to_element<Element>(rHreg(2 * i, 0, kt)));
@@ -840,24 +832,20 @@
     }
 
 #endif
-    // U^T -> W^T = V^T - U^T*diag(g_exp), packed directly as the A
-    // fragments consumed by W^T @ Ag^T.
-    uint32_t w_a_regs[FF_CS / 16][1][4];
+    // Form E = V - decay * prediction in FP32 and retain the rounding
+    // residual for the recurrent update.
+    uint32_t w_a_regs[FF_CS / 16][1][4], w_lo_regs[FF_CS / 16][1][4];
     {
       auto rU = cute::recast<float>(u_acc);
-#if defined(FLASHQLA_ARCH_100)
-      auto sV_ain = ff_qkv_view_tc01<Element>(V_buf);
-#endif
       CUTE_UNROLL
       for (int kt = 0; kt < FF_CS / 16; ++kt) {
+        uint32_t w_c_regs[4], w_lo[4];
         CUTE_UNROLL
-        uint32_t w_c_regs[4];
         for (int i = 0; i < 4; ++i) {
           auto crd0 = tc_csdv(2 * i, 0, kt);
           auto crd1 = tc_csdv(2 * i + 1, 0, kt);
           int dv0 = cute::get<0>(crd0), cs0 = cute::get<1>(crd0);
           int dv1 = cute::get<0>(crd1), cs1 = cute::get<1>(crd1);
-#ifdef FF_BODY_FOLDED
           float w0, w1;
           if constexpr (vector_v) {
             const uint32_t packed_v = v_frag[kt][i];
@@ -873,131 +861,14 @@
             w1 = folded_residual<Element, FF_PREPARE_MODE>(
                 V_buf, cs1 * FF_VPITCH + FF_VBASE + dv1, g_exp[cs1], rU(2 * i + 1, 0, kt), compute_mt);
           }
-#else
-          float w0 = fq::element_to_float<Element>(
-#if defined(FLASHQLA_ARCH_100)
-                         *reinterpret_cast<const Element*>(
-                             &sV_ain(cs0, dv_base + dv0)))
-#else
-                         V_buf[cs0 * FF_VPITCH + FF_VBASE + dv0])
-#endif
-                     - g_exp[cs0] * rU(2 * i, 0, kt);
-          float w1 = fq::element_to_float<Element>(
-#if defined(FLASHQLA_ARCH_100)
-                         *reinterpret_cast<const Element*>(
-                             &sV_ain(cs1, dv_base + dv1)))
-#else
-                         V_buf[cs1 * FF_VPITCH + FF_VBASE + dv1])
-#endif
-                     - g_exp[cs1] * rU(2 * i + 1, 0, kt);
-#endif
-          uint32_t lo = fq::element_bits16<Element>(
-              fq::float_to_element<Element>(w0));
-          uint32_t hi = fq::element_bits16<Element>(
-              fq::float_to_element<Element>(w1));
-          w_c_regs[i] = fq::pack_b16x2_u32(lo, hi);
+          folded_split_pair(w0, w1, w_c_regs[i], w_lo[i]);
         }
         fq::cfrag_to_afrag_mma_u32<Element>(w_c_regs, w_a_regs[kt][0], l & 31);
+        fq::cfrag_to_afrag_mma_u32<Element>(w_lo, w_lo_regs[kt][0], l & 31);
       }
     }
 
-    // ---- GEMM2^T: Vd^T = W^T @ Ag^T ----
-    // With TN MMA semantics Ag is a natural [N=CS,K=CS] B view; using a
-    // physical transposed load here would compute W^T@Ag and is incorrect.
-#ifndef FF_BODY_FOLDED
-    auto vd_acc = fq::make_acc<FF_DVH, FF_CS, MmaO, Element>(l);
-    ff_gemm_regA_swzlB_m4<FF_CS, FF_CS, Element>(
-        w_a_regs, Ag_swz, l, vd_acc);
-
-    // Vd^T feeds Vd^T @ Pg^T unchanged and Vd^T*diag(g_rev) @ K after
-    // column scaling. Both are direct tc02 A fragments; no shuffle is needed.
-    uint32_t vd_a_regs[FF_CS / 16][1][4];
-    uint32_t gvd_a_regs[FF_CS / 16][1][4];
-    {
-      auto rVd = cute::recast<float>(vd_acc);
-      CUTE_UNROLL
-      for (int kt = 0; kt < FF_CS / 16; ++kt) {
-        CUTE_UNROLL
-        uint32_t vd_c_regs[4];
-        for (int i = 0; i < 4; ++i) {
-          float vd0 = rVd(2 * i, 0, kt);
-          float vd1 = rVd(2 * i + 1, 0, kt);
-          uint32_t lo = fq::element_bits16<Element>(
-              fq::float_to_element<Element>(vd0));
-          uint32_t hi = fq::element_bits16<Element>(
-              fq::float_to_element<Element>(vd1));
-          vd_c_regs[i] = fq::pack_b16x2_u32(lo, hi);
-        }
-        fq::cfrag_to_afrag_mma_u32<Element>(vd_c_regs, vd_a_regs[kt][0], l & 31);
-        if constexpr (!FF_REUSE_VD) {
-        // gVd has the same A-fragment ownership as Vd.  Scale the already
-        // converted Vd fragment at its destination CS coordinates instead of
-        // building a second C fragment and paying another eight cross-lane
-        // shuffles on tc01.
-        CUTE_UNROLL
-        for (int i = 0; i < 4; ++i) {
-          // Destination CS coordinate of the A fragment, per architecture.
-          // Both atoms place the pair of halves of one u32 at adjacent cs
-          // (cs, cs+1), but the tile-column stride of value bit i differs:
-          //   tc01 A ((4,8),(2,2,2)):((32,1),(16,128,8)): cs += 8*(i&1)
-          //   tc02 A ((4,8),(2,2,2)):((32,1),(16,8,128)): cs += 8*(i>>1)
-          // Using the tc01 form on tc02 scales g_rev at the wrong CS
-          // positions and corrupts the recurrent-state update (48b1dc6).
-#if defined(FLASHQLA_ARCH_100)
-          const int cs0 = kt * 16 + 2 * (l & 3) + 8 * (i & 1);
-#else
-          const int cs0 = kt * 16 + 2 * (l & 3) + 8 * (i >> 1);
-#endif
-          const int cs1 = cs0 + 1;
-          const uint32_t vd_pack = vd_a_regs[kt][0][i];
-          const float vd0 = fq::element_to_float<Element>(
-              fq::element_from_bits16<Element>(
-                  fq::get_b16_from_pack(vd_pack, 0)));
-          const float vd1 = fq::element_to_float<Element>(
-              fq::element_from_bits16<Element>(
-                  fq::get_b16_from_pack(vd_pack, 1)));
-          const uint32_t lo = fq::element_bits16<Element>(
-              fq::float_to_element<Element>(g_rev[cs0] * vd0));
-          const uint32_t hi = fq::element_bits16<Element>(
-              fq::float_to_element<Element>(g_rev[cs1] * vd1));
-          gvd_a_regs[kt][0][i] = fq::pack_b16x2_u32(lo, hi);
-        }
-        }
-      }
-    }
-    if constexpr (FF_REUSE_VD) {
-    // Consume the unscaled Vd fragment before reusing its A registers for gVd.
-    ff_gemm_regA_swzlB_m4<FF_CS, FF_CS, Element>(
-        vd_a_regs, Pg_g, l, o_acc, /*clear_acc=*/false);
-    CUTE_UNROLL
-    for (int kt = 0; kt < FF_CS / 16; ++kt) {
-      CUTE_UNROLL
-      for (int i = 0; i < 4; ++i) {
-#if defined(FLASHQLA_ARCH_100)
-        const int cs0 = kt * 16 + 2 * (l & 3) + 8 * (i & 1);
-#else
-        const int cs0 = kt * 16 + 2 * (l & 3) + 8 * (i >> 1);
-#endif
-        const int cs1 = cs0 + 1;
-        const uint32_t vd_pack = vd_a_regs[kt][0][i];
-        const float vd0 = fq::element_to_float<Element>(
-            fq::element_from_bits16<Element>(
-                fq::get_b16_from_pack(vd_pack, 0)));
-        const float vd1 = fq::element_to_float<Element>(
-            fq::element_from_bits16<Element>(
-                fq::get_b16_from_pack(vd_pack, 1)));
-        const uint32_t lo = fq::element_bits16<Element>(
-            fq::float_to_element<Element>(g_rev[cs0] * vd0));
-        const uint32_t hi = fq::element_bits16<Element>(
-            fq::float_to_element<Element>(g_rev[cs1] * vd1));
-        vd_a_regs[kt][0][i] = fq::pack_b16x2_u32(lo, hi);
-      }
-    }
-    }
-
-#endif  // FF_BODY_FOLDED
-
-    // ---- decay h^T; GEMM6^T h^T += gVd^T@K; GEMM5^T O^T += Vd^T@Pg^T ----
+    // Scale the incoming state before accumulating the token updates.
     CUTE_UNROLL
     for (int m = 0; m < cute::size<1>(tc_dkdv); ++m) {
       CUTE_UNROLL
@@ -1007,18 +878,8 @@
           rHreg(vv, m, n) *= decay;
       }
     }
-#ifdef FF_BODY_FOLDED
-    folded_update<Element, FF_PREPARE_MODE>(w_a_regs, A_buf, l, gid, h_reg, o_acc);
-#else
-    if constexpr (FF_REUSE_VD) {
-      ff_gemm_regA_ktB_m4_acc<Element>(vd_a_regs, K_buf, l, h_reg);
-    } else {
-      ff_gemm_regA_ktB_m4_acc<Element>(gvd_a_regs, K_buf, l, h_reg);
-      ff_gemm_regA_swzlB_m4<FF_CS, FF_CS, Element>(
-          vd_a_regs, Pg_g, l, o_acc, /*clear_acc=*/false);
-    }
-
-#endif  // FF_BODY_FOLDED
+    folded_update<Element, FF_PREPARE_MODE>(
+        w_a_regs, w_lo_regs, A_buf, K_buf, l, h_reg, o_acc);
 
     // The DV-major fragment owns a [DV16,CS32] O^T tile per warp.  Transpose it
     // once in registers and publish two aligned int4 vectors per lane.  This

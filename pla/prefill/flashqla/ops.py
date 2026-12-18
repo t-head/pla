@@ -555,8 +555,6 @@ def chunk_gated_delta_rule_fwd(
         (batch == 1 and (H, Hg) == (12, 4) and valid_num_tokens >= 24576)
         or any(
             b - a > 65536 for a, b in zip(raw_cu, raw_cu[1:])))
-    precise_folded = use_folded and (
-        (H, Hg) != (24, 8) or precise_transitions)
     # Framework adapters may pass raw q/k and fold both L2 normalizations into
     # the cumsum launch. The default preserves the existing normalized-q/k API.
     if use_raw_gating:
@@ -747,8 +745,9 @@ def chunk_gated_delta_rule_fwd(
     coefficients = None
     if use_folded:
         A, coefficients = flashqla_cute.folded_coefficients(
-            q, k, beta, g_cum_32, cu32, chunk_indices, float(scale), precise_folded,
-            export_inverse=not (is_inference and precise_folded and Hg == 16 and H in (32, 48, 128)))
+            q, k, beta, g_cum_32, cu32, chunk_indices, float(scale),
+            export_inverse=not is_inference,
+            indices=initial_state_indices, slots=initial_state.size(0) if indexed_state else 0)
     elif packed_mode == 1:
         A, pg, ag, exp, rev = flashqla_cute._packed_coefficients_tc01(
             q, k, beta, g_cum_32, cu32, chunk_indices, H, float(scale))

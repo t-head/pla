@@ -108,8 +108,13 @@ Packed raw gating uses folded prefill for eligible unpadded layouts with
 automatic context parallelism enabled. The dispatch policy in
 [`tc02_folded_policy.py`](pla/prefill/flashqla/private/tc02_folded_policy.py)
 uses head counts and sequence lengths. The FP64 repair guard uses FP32
-sigmoid values. Long weak-decay sequences use FP32 coefficient preparation
-and context-parallel transitions to preserve prefix history.
+sigmoid values. The folded scan keeps state updates in token space until
+the final multiplication by the original keys. This avoids rounding a
+key-weighted matrix to BF16, which can introduce state drift when keys are
+correlated and decay is weak. The scan splits coefficients, residuals and
+token updates into high and low BF16 parts and accumulates first-order
+corrections in FP32. Inference omits the unused inverse. Calls with
+`is_inference=False` still return it. The recurrent state stays in FP32.
 
 ### KDA prefill state precision
 
