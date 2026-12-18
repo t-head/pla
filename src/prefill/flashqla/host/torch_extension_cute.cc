@@ -1566,7 +1566,7 @@ std::vector<torch::Tensor> fused_fwd(
 
     const pla::instrument::PrefillRange profile_range(
         raw_batch, T, DK, DV, (int)Hg, (int)H, get_dtype_string(q),
-        false, &raw_cu_seqlens);
+        false, &raw_cu_seqlens, -5.0f, final_state_bf16 ? "bf16" : "fp32");
 
     auto opt_h = torch::TensorOptions().dtype(q.dtype()).device(q.device());
     // The compute kernels only visit the prefix covered by cu_seqlens. Allocate
@@ -2074,6 +2074,7 @@ void precision_repair(torch::Tensor q, torch::Tensor k, torch::Tensor v,
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("_exchange_gdn_metadata", &pla::instrument::exchange_gdn_metadata);
     pybind11::class_<ChunkMetadataEntry, std::shared_ptr<ChunkMetadataEntry>>(m, "_ChunkMetadataEntry")
         .def("activate", &activate_chunk_metadata_entry)
         .def("prepare_for_capture", &prepare_chunk_metadata_for_capture,

@@ -41,6 +41,7 @@
 #include <iostream>
 #include <utility>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <iomanip>
@@ -134,6 +135,36 @@ static inline std::string op_forge_offsets_string(
     return stream.str();
 }
 
+namespace pla {
+namespace instrument {
+// One per host thread and extension. Keep the caller's parameters scoped
+// across both the Python binding and the native launch translation unit.
+using GdnMetadata = std::pair<std::string, std::vector<int64_t>>;
+inline __attribute__((visibility("hidden"))) GdnMetadata& gdn_metadata() {
+    static thread_local GdnMetadata metadata;
+    return metadata;
+}
+
+inline __attribute__((visibility("hidden"))) GdnMetadata exchange_gdn_metadata(
+    std::string conv, std::vector<int64_t> offsets
+) {
+    GdnMetadata previous{std::move(conv), std::move(offsets)};
+    previous.swap(gdn_metadata());
+    return previous;
+}
+
+// Translation units of one extension share the snapshot; symbols are not merged with other independent extensions.
+inline __attribute__((visibility("hidden"))) int show_params() {
+    static const int value = [] {
+        const char* env = std::getenv("PPU_LIB_SHOW_PARAMS");
+        return env ? std::atoi(env) : 0;
+    }();
+    return value;
+}
+
+}  // namespace instrument
+}  // namespace pla
+
 // Generate a complete OperatorsForge case string.
 //
 // A cu_seqlens vector containing anything other than one token per request is
@@ -142,7 +173,7 @@ static inline std::string op_forge_offsets_string(
 // varlen input.  Dedicated prefill APIs pass force_prefill=true; a fixed-length
 // single-sequence call with no cu_seqlens is then represented as [0,T].
 //
-// Under graph capture the offsets are unreadable (see
+// Under graph capture device-only offsets are unreadable (see
 // op_forge_stream_is_capturing) and are left out: the record then carries only
 // the shapes, which is exactly right for the captured decode step and merely
 // incomplete for anything else.
@@ -152,18 +183,50 @@ static inline std::string generate_ut_tag(
     bool is_kda = false,
     const at::Tensor* cu_seqlens = nullptr,
     float gate_lower_bound = -5.0f,
-    bool force_prefill = false
+    bool force_prefill = false,
+    const std::string& ssm_dtype = "",
+    int64_t packed_tokens = -1,
+    const std::vector<int64_t>* kda_offsets = nullptr
 ) {
+    const auto& metadata = pla::instrument::gdn_metadata();
     std::vector<int64_t> offsets;
     const bool have_cu_seqlens = cu_seqlens != nullptr && cu_seqlens->defined();
-    if (have_cu_seqlens && op_forge_stream_is_capturing()) {
+    // Only explicit parameter dumps may copy device offsets to the host.
+    const bool read_offsets = have_cu_seqlens &&
+        (!cu_seqlens->is_cuda() || pla::instrument::show_params());
+    // K-last receives either a per-row bound or a packed token count.
+    // Never serialize the latter as a fixed length for every request.
+    if (!is_kda && !force_prefill && have_cu_seqlens && packed_tokens >= 0 &&
+            !pla::instrument::show_params()) {
+        const auto& host = metadata.second;
+        if (B <= 0 || T <= 0 || packed_tokens != static_cast<int64_t>(B) * T)
+            return {};
+        if (!host.empty()) {
+            if (host.size() != static_cast<size_t>(B) + 1) return {};
+            for (int i = 0; i <= B; ++i)
+                if (host[i] != static_cast<int64_t>(i) * T) return {};
+        }
+    }
+    if (is_kda && force_prefill && have_cu_seqlens && kda_offsets) {
+        // Trusted host mirror. Empty requests and a padded launch tail are valid.
+        if (B <= 0 || kda_offsets->size() != static_cast<size_t>(B) + 1 ||
+            kda_offsets->front() != 0 || kda_offsets->back() > T ||
+            !std::is_sorted(kda_offsets->begin(), kda_offsets->end())) return {};
+        offsets = *kda_offsets;
+    } else if (is_kda && force_prefill && have_cu_seqlens && !read_offsets) {
+        return {};
+    } else if (!is_kda && force_prefill && metadata.second.size() == static_cast<size_t>(B + 1)
+            && metadata.second.front() == 0 && metadata.second.back() <= T
+            && std::is_sorted(metadata.second.begin(), metadata.second.end())) {
+        offsets = metadata.second;
+    } else if (read_offsets && op_forge_stream_is_capturing()) {
         TORCH_WARN_ONCE(
             "PLA instrumentation: CUDA graph capture is active or its status "
             "cannot be determined, so case records "
             "omit cu_seqlens_q and describe the call by its shapes only. Run "
             "with graph capture disabled to get replayable varlen dumps."
         );
-    } else if (have_cu_seqlens) {
+    } else if (read_offsets) {
         offsets = op_forge_cu_seqlens_to_host(*cu_seqlens);
         TORCH_CHECK(offsets.size() >= 2, "cu_seqlens must contain at least two offsets");
         TORCH_CHECK(offsets.front() == 0, "cu_seqlens must start at zero");
@@ -176,12 +239,18 @@ static inline std::string generate_ut_tag(
                         "cu_seqlens must be nondecreasing");
             if (offsets[i] - offsets[i - 1] != 1) force_prefill = true;
         }
-    } else if (force_prefill) {
+    } else if (force_prefill && !have_cu_seqlens) {
         TORCH_CHECK(B == 1,
                     "fixed prefill without cu_seqlens only supports batch size 1");
         offsets = {0, T};
     }
 
+    // A native post-convolution call alone cannot describe an end-to-end
+    // Forge case. Keep the legacy standalone parameter dump contract.
+    if (!is_kda && !ssm_dtype.empty() && !pla::instrument::show_params() &&
+            (metadata.first.empty() || (force_prefill && offsets.empty()))) {
+        return {};
+    }
     const std::string tag = is_kda ? "KDA" : "GDN";
     const std::string op = is_kda ? "kda_attn" : "gdn_attn";
 
@@ -199,11 +268,13 @@ static inline std::string generate_ut_tag(
               ",head_dim_v:" + std::to_string(V) +
               ",num_heads_qk:" + std::to_string(H) +
               ",num_heads_v:" + std::to_string(HV) +
-              ",hidden_act:silu,conv_kdim:4,";
+              "," + (is_kda || metadata.first.empty() ? "hidden_act:silu,conv_kdim:4"
+                                                      : metadata.first) + ",";
     if (is_kda) {
         result += "gate_lower_bound:" + op_forge_float_string(gate_lower_bound) + ",";
     }
     result += "batch_size:" + std::to_string(B) + ",dtype:" + dtype_str;
+    if (!is_kda && !ssm_dtype.empty()) result += ",ssm_dtype:" + ssm_dtype;
     if (force_prefill && !offsets.empty()) {
         result += ",cu_seqlens_q:" + op_forge_offsets_string(offsets);
     }
@@ -213,15 +284,6 @@ static inline std::string generate_ut_tag(
 
 namespace pla {
 namespace instrument {
-
-// Translation units of one extension share the snapshot; symbols are not merged with other independent extensions.
-inline __attribute__((visibility("hidden"))) int show_params() {
-    static const int value = [] {
-        const char* env = std::getenv("PPU_LIB_SHOW_PARAMS");
-        return env ? std::atoi(env) : 0;
-    }();
-    return value;
-}
 
 inline void check_cuda(hggcError_t result, const char* operation) {
     TORCH_CHECK(result == hggcSuccess, "PLA_BYPASS_EXEC: ", operation,

@@ -407,7 +407,8 @@ void forward(Arguments a) {
   }
   const pla::instrument::PrefillRange profile_range(
       s.n, s.t, 128, 128, s.h, s.h, get_dtype_string(a.q), true,
-      a.cu.defined() ? &a.cu : nullptr, static_cast<float>(a.lower_bound));
+      a.cu.defined() ? &a.cu : nullptr, static_cast<float>(a.lower_bound), "",
+      a.raw ? &*a.raw : nullptr);
   hggcStreamCaptureStatus status{};
   cuda_check(hggcStreamIsCapturing(reinterpret_cast<hggcStream_t>(stream.stream()), &status), "capture status query failed");
   const bool capture = status != hggcStreamCaptureStatusNone;

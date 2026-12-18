@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # Only device/runtime dependencies are doubled; serialization and RAII are real.
 PREAMBLE = r'''
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -62,6 +63,7 @@ struct Tensor {
     std::vector<int64_t> values;
     ScalarType type = ScalarType::Int;
     bool gpu = true;
+    bool is_cuda() const { return gpu; }
     bool defined() const { return true; }
     int dim() const { return 1; }
     ScalarType scalar_type() const { return type; }
@@ -103,6 +105,9 @@ private:
 '''
 
 MAIN = r'''
+int g_ppu_lib_perf_instrument = 0;
+int g_ppu_lib_show_params = 0;
+
 int main(int argc, char** argv) {
     assert(argc == 5);
     capture_mode = std::atoi(argv[1]);
@@ -112,10 +117,70 @@ int main(int argc, char** argv) {
     // Match the import-time snapshot in each extension binding.
     const bool perf = pla::instrument::perf_instrument();
     const bool show = pla::instrument::show_params();
-    const bool enabled = perf || show;
+    // Shared golden cases with the SGLang Triton formatter. Use a non-default
+    // convolution width, BF16 inputs and both checkpoint types.
+    const auto previous = pla::instrument::exchange_gdn_metadata(
+        "hidden_act:silu,conv_kdim:3", {0, 3, 8});
+    at::Tensor device_offsets{{0, 3, 8}};
+    const auto prefill = generate_ut_tag(2, 8, 64, 32, 2, 4, "bf16", false,
+                                         &device_offsets, -5.0f, true, "fp32");
+    assert(prefill == "[GDN]:[P][2,200]gdn_attn:head_dim_qk:64,head_dim_v:32,"
+                      "num_heads_qk:2,num_heads_v:4,hidden_act:silu,conv_kdim:3,"
+                      "batch_size:2,dtype:bf16,ssm_dtype:fp32,cu_seqlens_q:[0,3,8].");
+    const auto decode = generate_ut_tag(2, 1, 64, 32, 2, 4, "bf16", false,
+                                        nullptr, -5.0f, false, "bf16");
+    assert(decode == "[GDN]:[D][2]gdn_attn:seqlen_q:1,head_dim_qk:64,head_dim_v:32,"
+                     "num_heads_qk:2,num_heads_v:4,hidden_act:silu,conv_kdim:3,"
+                     "batch_size:2,dtype:bf16,ssm_dtype:bf16.");
+    if (!show) {
+        auto packed = [&](int bound, int tokens) {
+            return generate_ut_tag(2, bound, 64, 32, 2, 4, "bf16", false,
+                                   &device_offsets, -5.0f, false, "bf16", tokens);
+        };
+        assert(packed(8, 8).empty());  // T is the packed total.
+        assert(packed(4, 8).empty());  // [3, 5] is not [4, 4].
+        assert(packed(1, 8).empty());  // Packed decode has a bound of one.
+        pla::instrument::exchange_gdn_metadata("hidden_act:silu,conv_kdim:3", {0, 1, 2});
+        assert(packed(1, 2) == decode);
+    }
+    pla::instrument::exchange_gdn_metadata(previous.first, previous.second);
+    assert(copies == 0 && queries == 0);
+    if (!show) {
+        assert(generate_ut_tag(2, 1, 64, 32, 2, 4, "bf16", false, nullptr,
+                               -5.0f, false, "bf16").empty());
+    }
+    g_ppu_lib_perf_instrument = perf;
+    try {
+        DecodeRange range;
+        if (perf) range.start(std::string(128, 'D'));
+        assert(depth == int(perf));
+        if (unwind) throw 1;
+    } catch (int) {
+        assert(unwind);
+    }
+    assert(depth == 0 && pushes == int(perf) && pops == int(perf));
+    pushes = pops = 0;
     setenv("PPU_LIB_PERF_INSTRUMENT", perf ? "0" : "1", 1);
     setenv("PPU_LIB_SHOW_PARAMS", show ? "0" : "1", 1);
     at::Tensor cu{{0, 17, 17, 49}};
+    const std::vector<int64_t> raw{0, 17, 17, 49};
+    if (is_kda) {
+        auto kda = [&](const std::vector<int64_t>& host) {
+            return generate_ut_tag(3, 64, 128, 128, 12, 12, "bf16", true,
+                                   &cu, -3.0f, true, "", -1, &host);
+        };
+        assert(kda(raw).find("cu_seqlens_q:[0,17,17,49]") != std::string::npos);
+        assert(kda({0, 17, 49}).empty());
+        assert(kda({1, 17, 17, 49}).empty());
+        assert(kda({0, 17, 16, 49}).empty());
+        assert(kda({0, 17, 17, 65}).empty());
+        assert(copies == 0 && queries == 0);
+        if (!show) {
+            pla::instrument::PrefillRange missing(
+                3, 64, 128, 128, 12, 12, "bf16", true, &cu);
+            assert(depth == 0 && pushes == 0 && copies == 0 && queries == 0);
+        }
+    }
     const int batch = fixed ? 1 : 3;
     const int heads = is_kda ? 12 : 2;
     std::ostringstream sink;
@@ -123,7 +188,7 @@ int main(int argc, char** argv) {
     try {
         const pla::instrument::PrefillRange range(
             batch, 64, 128, 128, heads, 12, "bf16", is_kda,
-            fixed ? nullptr : &cu, -3.0f);
+            fixed ? nullptr : &cu, -3.0f, "", is_kda && !fixed ? &raw : nullptr);
         assert(depth == int(perf));
         if (perf) {
             assert(last_tag.find(is_kda ? "[KDA]:[P][" : "[GDN]:[P][") == 0);
@@ -132,7 +197,7 @@ int main(int argc, char** argv) {
             assert(last_tag.find("dtype:bf16") != std::string::npos);
             assert((last_tag.find("gate_lower_bound:-3.0") != std::string::npos) == is_kda);
             if (fixed) assert(last_tag.find("cu_seqlens_q:[0,64]") != std::string::npos);
-            else if (capture_mode == 0)
+            else if (is_kda || (show && capture_mode == 0))
                 assert(last_tag.find("cu_seqlens_q:[0,17,17,49]") != std::string::npos);
             else assert(last_tag.find("cu_seqlens_q:") == std::string::npos);
         }
@@ -143,13 +208,13 @@ int main(int argc, char** argv) {
     }
     std::cout.rdbuf(saved);
     assert(depth == 0 && pushes == int(perf) && pops == int(perf));
-    assert(copies == int(enabled && !fixed && capture_mode == 0));
-    assert(queries == int(enabled && !fixed));
+    assert(copies == int(show && !is_kda && !fixed && capture_mode == 0));
+    assert(queries == int(show && !is_kda && !fixed));
     assert(sink.str().empty() == !show);
     if (show) {
         assert(sink.str().find(is_kda ? "[KDA]:[P][" : "[GDN]:[P][") == 0);
         assert((sink.str().find("cu_seqlens_q:") != std::string::npos) ==
-               (fixed || capture_mode == 0));
+               (fixed || is_kda || capture_mode == 0));
     }
 }
 '''
@@ -168,14 +233,15 @@ class PrefillInstrumentTests(unittest.TestCase):
         # Compile the real serializer and show-params snapshot without the
         # unrelated bypass Tensor helpers that need the full ATen runtime.
         serializer = case_source.split("static inline std::string get_dtype_string", 1)[1]
-        serializer = "static inline std::string get_dtype_string" + serializer.split("namespace pla {", 1)[0]
-        show = case_source.split('inline __attribute__((visibility("hidden"))) int show_params()', 1)[1]
-        show = 'inline __attribute__((visibility("hidden"))) int show_params()' + show.split("inline void check_cuda", 1)[0]
+        serializer = "static inline std::string get_dtype_string" + serializer.split("inline void check_cuda", 1)[0]
         range_source = (ROOT / "src/prefill/instrument.h").read_text()
         range_source = "\n".join(line for line in range_source.splitlines()
                                  if not line.startswith(("#include", "#pragma")))
-        source = PREAMBLE + serializer + "namespace pla { namespace instrument {\n" + show + "}}\n"
-        source += range_source + MAIN
+        source = PREAMBLE + serializer + "}}\n"
+        common = (ROOT / "src/common.cuh").read_text()
+        decode = common[common.index("class DecodeRange"):common.index("#define DISPATCH_TYPES")]
+        source += range_source + "\nextern int g_ppu_lib_perf_instrument, g_ppu_lib_show_params;\n"
+        source += decode + MAIN
         (root / "contract.cc").write_text(source)
         cls.binary = root / "contract"
         result = subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra",
@@ -208,12 +274,13 @@ class PrefillInstrumentTests(unittest.TestCase):
         for family in ("gdn", "gdn-packed", "kda-legacy", "kda-fla"):
             prefix = "[KDA]:[P][3,200]" if family.startswith("kda") else "[GDN]:[P][3,200]"
             tag = prefix + "op:head_dim_qk:128,dtype:bf16"
+            captured = tag + (",cu_seqlens_q:[0,17,17,65]" if family.startswith("kda") else "")
             text = (f"@@PHASE eager\n{tag},cu_seqlens_q:[0,17,17,65].\n"
-                    f"@@PHASE capture\n{tag}.\n@@PHASE replay\n@@PHASE end\n")
+                    f"@@PHASE capture\n{captured}.\n@@PHASE replay\n@@PHASE end\n")
             module.check_records(text, family, True)
             module.check_records("@@PHASE eager\n@@PHASE capture\n@@PHASE replay\n@@PHASE end\n",
                                  family, False)
-            for invalid in (text.replace(f"{tag}.", f"{tag},cu_seqlens_q:[0,72]."),
+            for invalid in (text.replace(f"{captured}.", f"{tag},cu_seqlens_q:[0,72]."),
                             text.replace("@@PHASE replay\n", f"@@PHASE replay\n{tag}.\n"),
                             text.replace("@@PHASE end\n", "")):
                 with self.assertRaises(AssertionError):
