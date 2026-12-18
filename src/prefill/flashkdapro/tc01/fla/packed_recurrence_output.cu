@@ -84,12 +84,17 @@ void FLA_PACKED_KERNEL(
   const int chunks = (length + 63) / 64;
   using fla_recurrence::CpPass;
   using fla_recurrence::fused_pretriangular_output_body_pipeline5;
-  if (chunks <= 32)
-    fused_pretriangular_output_body_pipeline5<0, CpPass::Zero, false>(
-        qg, a, output, kg, u, w, nullptr, gate, nullptr, nullptr, initial, final,
-        state_is_fp32, state_indices, nullptr, nullptr, nullptr, 0, 1,
-        cu + seq, offsets + seq, length, stage, output_operand);
-  else if (chunks <= 128)
+  if (chunks <= 32 && initial) {
+    // Resolve the public state type before entering the short packed path.
+    auto run = [&]<class State>(const State* seed) {
+      fused_pretriangular_output_body_pipeline5<0, CpPass::Zero, false, State>(
+          qg, a, output, kg, u, w, nullptr, gate, nullptr, nullptr, seed, final,
+          state_is_fp32, state_indices, nullptr, nullptr, nullptr, 0, 1,
+          cu + seq, offsets + seq, length, stage, output_operand);
+    };
+    if (state_is_fp32) run(static_cast<const float*>(initial));
+    else run(static_cast<const uint16_t*>(initial));
+  } else if (chunks <= 128)
     fused_pretriangular_output_body_pipeline5<1, CpPass::Zero, false>(
         qg, a, output, kg, u, w, nullptr, gate, nullptr, nullptr, initial, final,
         state_is_fp32, state_indices, nullptr, nullptr, nullptr, 0, 1,

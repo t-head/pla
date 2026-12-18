@@ -126,7 +126,7 @@ CUTE_DEVICE int aiu_a_offset(int row,int col) {
       | (((x>>4)&3)<<10);
 }
 CUTE_DEVICE int64_t offset(int64_t token,int head,int feature,int width=128) {
-  return (token*FLA_DEVICE_HEADS(y)+head)*width+feature;
+  return (token*FLA_DEVICE_HEADS(x)+head)*width+feature;
 }
 
 // Every lane publishes two vectors, including zero-sized masked copies. A
@@ -324,8 +324,8 @@ void fla_recompute_h8_bf16_d128_bt64(uint16_t const* k,uint16_t const* v,
 #if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 100
   using namespace fla_recompute_h8;
   extern __shared__ __align__(128) unsigned char shared[];
-  int tid=threadIdx.x,head=blockIdx.y;
-  int sequence=indices[2*blockIdx.x],chunk=indices[2*blockIdx.x+1];
+  int tid=threadIdx.x,head=blockIdx.x;
+  int sequence=indices[2*blockIdx.y],chunk=indices[2*blockIdx.y+1];
   if(sequence<0 || sequence>=n || chunk<0) return;
   int bos=cu[sequence],eos=cu[sequence+1];
   int64_t first=int64_t(bos)+int64_t(chunk)*64;
@@ -335,7 +335,7 @@ void fla_recompute_h8_bf16_d128_bt64(uint16_t const* k,uint16_t const* v,
   // Raw V owns [0,16K), G1 [16K,32K), K [32K,48K), A [48K,56K) and the
   // rounded U/W operand [56K,64K). Everything but G0 is issued up front;
   // groups in issue order: A, V0, V1, K0, K1, G1, then G0 into raw V.
-  const int64_t k_stride=int64_t(FLA_DEVICE_HEADS(y))*128;
+  const int64_t k_stride=int64_t(FLA_DEVICE_HEADS(x))*128;
   prefetch_a(shared+49152,A,first,rows,head);
   prefetch_bf16(shared,v,v_stride,first,rows,head,0);
   prefetch_bf16(shared+8192,v,v_stride,first,rows,head,1);
@@ -388,7 +388,7 @@ extern "C" hggcError_t launch_fla_recompute_h8_bf16_d128_bt64(
     void* w,void* u,void* kg,int32_t const* cu,int32_t const* indices,
     int chunks,int total_tokens,int n,int heads,hggcStream_t stream) {
   if(chunks==0) return hggcSuccess;
-  fla_recompute_h8_bf16_d128_bt64<<<dim3(chunks,heads),256,65536,stream>>>(
+  fla_recompute_h8_bf16_d128_bt64<<<dim3(heads,chunks),256,65536,stream>>>(
       static_cast<uint16_t const*>(k),static_cast<uint16_t const*>(v),v_stride,
       beta_raw,beta_stride,
       static_cast<uint16_t const*>(A),g,static_cast<uint16_t*>(w),

@@ -37,7 +37,7 @@
 static_assert(FLA_HEADS >= 0 && FLA_HEADS <= 65535, "unsupported head count");
 
 // Static instances keep the original CuTe compile-time strides; the generic instance only reads the current launch's read-only grid.
-// The y/z choice is fixed by each stage's head axis; no cross-call mutable device globals are used.
+// Each stage reads the grid axis that indexes heads.
 #if FLA_HEADS > 0
 #define FLA_DEVICE_HEADS(axis) FLA_HEADS
 #define FLA_CUTE_INT(value) cute::Int<(value)>{}

@@ -79,24 +79,28 @@ void fla_cp_pretriangular_output(
                Pass==fla_recurrence::CpPass::Correction)
     ++segment;
   int t=bounds[segment+1]-bounds[segment],nt=(t+63)/64;
-  if(nt<=32)
-    fla_recurrence::fused_pretriangular_output_body_pipeline5<0,Pass>(
-        qg,a,output,kg,u,w,nullptr,gate,nullptr,nullptr,initial_state,
+  // A single state-pass segment has no prefix or correction consumer.
+  // Buckets 0 and 1 use the same barrier in the fused body.
+  auto run=[&]<int Bucket,bool SaveEnd,class Initial>(Initial const* seed) {
+    fla_recurrence::fused_pretriangular_output_body_pipeline5<Bucket,Pass,SaveEnd,Initial>(
+        qg,a,output,kg,u,w,nullptr,gate,nullptr,nullptr,seed,
         final_state,state_is_fp32,state_indices,ends,checkpoints,executed,
         segment,segment_count,bounds+segment,offsets+segment,t,stage,
         output_operand);
-  else if(nt<=128)
-    fla_recurrence::fused_pretriangular_output_body_pipeline5<1,Pass>(
-        qg,a,output,kg,u,w,nullptr,gate,nullptr,nullptr,initial_state,
-        final_state,state_is_fp32,state_indices,ends,checkpoints,executed,
-        segment,segment_count,bounds+segment,offsets+segment,t,stage,
-        output_operand);
-  else
-    fla_recurrence::fused_pretriangular_output_body_pipeline5<2,Pass>(
-        qg,a,output,kg,u,w,nullptr,gate,nullptr,nullptr,initial_state,
-        final_state,state_is_fp32,state_indices,ends,checkpoints,executed,
-        segment,segment_count,bounds+segment,offsets+segment,t,stage,
-        output_operand);
+  };
+  if constexpr(Pass==fla_recurrence::CpPass::Zero) {
+    if(segment_count==1 && initial_state) {
+      auto single=[&](auto const* seed) {
+        if(nt<=128) run.template operator()<1,false>(seed);
+        else run.template operator()<2,false>(seed);
+      };
+      if(state_is_fp32) single(static_cast<float const*>(initial_state));
+      else single(static_cast<uint16_t const*>(initial_state));
+      return;
+    }
+  }
+  if(nt<=128) run.template operator()<1,true>(initial_state);
+  else run.template operator()<2,true>(initial_state);
 #else
   __trap();
 #endif
