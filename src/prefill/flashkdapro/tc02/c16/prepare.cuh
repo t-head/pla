@@ -196,7 +196,7 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
     constexpr int InputPitch = Cooperative ? 136 : 128;
     static_assert(sizeof(SharedStorage<128>) == sizeof(SharedStorage<136>));
     __shared__ SharedStorage<InputPitch> sm;
-    __shared__ int raw_repair;
+    __shared__ int raw_repair, passive_repair;
     __shared__ uint8_t warp_inv_flags[8];
     static_assert(Threads == 128 || Threads == 256);
     // Every launcher uses exactly Threads in a one-dimensional block.
@@ -561,28 +561,37 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
             cute::gemm(thr, ra, rb, acc);
         }
         cutlass::arch::NamedBarrier::arrive_and_wait(64, 0);
+        const bool need_l_bound = repair_fp32_prefix || repair_finite_inverse;
         float row_pair_bound = 0.f;
+        bool lane_l_finite = true;
         CUTE_UNROLL
         for (int j = 0; j < decltype(size(acc))::value; ++j) {
             FragCoord const c = frag_coord_mn(lane, j);
             if (warp == 0) {
                 float const x = c.m <= c.n ? 0.f : float(half_t(float(half_t(acc(j))) * sm.beta[c.m]));
                 sm.gram.lower[c.m * 20 + c.n] = x;
-                row_pair_bound += isfinite(x) ? fabsf(x) : INFINITY;
+                if (need_l_bound) row_pair_bound += isfinite(x) ? fabsf(x) : INFINITY;
+                else lane_l_finite &= isfinite(x);
             } else {
                 BF16 const value = c.m < c.n ? BF16(0.f) : BF16(c.m == c.n ? sm.beta[16 + c.m] : acc(j));
                 { slot[WS_OFF_MQK_U + c.m * 16 + c.n] = value; }
             }
         }
         if (warp == 0) {
-            // Four lanes cover two complete rows of the rounded FP16 L.
-            // Their sum bounds either row; padding is dead after Gram.
-            row_pair_bound += __shfl_xor_sync(0xffffffff, row_pair_bound, 1);
-            row_pair_bound += __shfl_xor_sync(0xffffffff, row_pair_bound, 2);
-            CUTE_UNROLL
-            for (int d = 16; d; d >>= 1)
-                row_pair_bound = fmaxf(row_pair_bound,
-                    __shfl_xor_sync(0xffffffff, row_pair_bound, d));
+            if (need_l_bound) {
+                // Four lanes cover two complete rows of the rounded FP16 L.
+                // Their sum bounds either row; padding is dead after Gram.
+                row_pair_bound += __shfl_xor_sync(0xffffffff, row_pair_bound, 1);
+                row_pair_bound += __shfl_xor_sync(0xffffffff, row_pair_bound, 2);
+                CUTE_UNROLL
+                for (int d = 16; d; d >>= 1)
+                    row_pair_bound = fmaxf(row_pair_bound,
+                        __shfl_xor_sync(0xffffffff, row_pair_bound, d));
+            } else {
+                // With both magnitude checks disabled, only finiteness is used.
+                // At most 32 finite FP16 magnitudes cannot overflow an FP32 sum.
+                row_pair_bound = __all_sync(0xffffffff, lane_l_finite) ? 0.f : INFINITY;
+            }
             if (lane == 0) sm.gram.lower[16] = row_pair_bound;
             if (repair_fp32_prefix && fp32_initial && !(condition & 1) && row0 == bos && valid > KDA_DIRECT_MAX_TOKENS
                     && scale != 0.f) {
@@ -602,6 +611,13 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
                     }
                 }
             }
+        }
+        // KR and GT are complete at the factor barrier and disjoint from
+        // the Gram scratch. Overlap the passive check with both MMAs on
+        // the last writer warp, then publish at the existing CTA barrier.
+        if (warp == Threads / 32 - 1 && valid == 16) {
+            const int passive = int(conditioned::weak_passive_channel(sm.factor.kr, 136, sm.gt, lane));
+            if (lane == 0) passive_repair = passive;
         }
         for (int vec = tid - 64; vec < 16 * 16; vec += Threads - 64) {
             int const row = vec / 16, col = (vec % 16) * 8;
@@ -625,8 +641,7 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
         if constexpr (ResolveConditions) condition = (condition & 1) | raw_repair;
         // A stable triangular inverse does not bound cancellation after state
         // operands are narrowed for MMA. Retain the structural repair flags.
-        if (valid == 16 && !(condition & 1))
-            condition |= int(conditioned::weak_passive_channel(sm.factor.kr, 136, sm.gt, lane));
+        if (valid == 16 && !(condition & 1)) condition |= passive_repair;
         // Keep the original first-query repair for tiles outside the adjacent
         // coherence screen when this large L^2 entry certifies legacy repair.
         if (repair_fp32_prefix && fp32_initial && !(condition & 1) && row0 == bos && valid == 16
