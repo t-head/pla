@@ -15,12 +15,23 @@ namespace pla_c16_bf16 {
 using namespace flashkda_paired;
 using namespace flashkda;
 
+// One input producer per CTA. A lone MMA warp can drain its own tile
+// in one packet per lane, without an inter-warp output pipeline.
+template <int Rows> constexpr int ScanWarps = Rows / 16 + 1 + int(Rows != 16);
+
 template <int Rows> struct InitialStorage {
     alignas(128) BF16 data[Rows * 136];
 };
 template <int Rows, int Stages> struct OutputStorage {
     alignas(128) BF16 output[Stages][16 * (Rows + 8)];
     SyncOutPipeline<Stages, 32 * (Rows / 16), 32> output_pipe;
+};
+template <int Stages> struct OutputStorage<16, Stages> {
+    alignas(128) BF16 output[Stages][16 * 24];
+};
+
+struct SliceV {
+    alignas(128) BF16 values[16 * 24];
 };
 
 struct RawInput {
@@ -31,7 +42,7 @@ struct RawInput {
 template <int Rows, int Stages> struct SharedStorage : OutputStorage<Rows, Stages> {
     struct CombinedInput {
         AiuTile<BF16, 48, 64, 2> kq;
-        AiuTile<BF16, 16, 64, (Rows + 63) / 64> v;
+        std::conditional_t<Rows == 16, SliceV, AiuTile<BF16, 16, 64, (Rows + 63) / 64>> v;
     };
     // Preserve the active raw FP32 stage layout and its 1 KiB TSM grouping.
     struct alignas(1024) Stage {
@@ -47,7 +58,7 @@ template <int Rows, int Stages> struct SharedStorage : OutputStorage<Rows, Stage
         InitialStorage<Rows> initial_linear;
     };
     AsyncInPipeline<Stages, 32, 32 * (Rows / 16)> pipe;
-    int nonzero[Rows / 16 + 2];
+    int nonzero[ScanWarps<Rows>];
 };
 
 struct Arguments {
@@ -165,6 +176,9 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
     const bool has_initial = PublicState >= 0 || a.initial != nullptr;
     const bool has_final = PublicState >= 0 || a.final != nullptr;
     constexpr int Workers = Rows / 16;
+    constexpr int Warps = ScanWarps<Rows>;
+    constexpr bool SelfStore = Rows == 16;
+    static_assert(!SelfStore || Stages >= 2);
     constexpr int KeyRows = 32;
     constexpr int PreparedRows = KeyRows + 16;
     static_assert(WS_OFF_KR_U == 32 * 128);
@@ -207,7 +221,7 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
     {
         if (nt == 0) {
             conditioned::copy_empty_values(a.repair, seq, head, value_slice * Rows,
-                                           Rows, tid, 32 * (Workers + 2));
+                                           Rows, tid, 32 * Warps);
             return;
         }
         // The producer already normalized the tiny fragments once. Use the
@@ -215,7 +229,7 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
         if (eos > bos && eos - bos <= KDA_DIRECT_MAX_TOKENS) {
             const auto* prepared = reinterpret_cast<const conditioned::RepairToken*>(
                 a.ws + (int64_t(head) * a.tiles + tile_base) * WS_SLOT_UNITS);
-            for (int r = warp; r < Rows; r += Workers + 2)
+            for (int r = warp; r < Rows; r += Warps)
                 conditioned::repair_cached_values<1, float>(
                     a.repair, seq, head, value_slice * Rows + r, lane, prepared);
             return;
@@ -266,7 +280,7 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                (reinterpret_cast<uintptr_t>(a.initial) & 15) == 0) {
         const int64_t base = (int64_t(input_slot) * a.heads + head) * 128 * 128
             + int64_t(dv_cta) * 128;
-        for (int packet = tid; packet < Rows * 128 / 8; packet += 32 * (Workers + 2)) {
+        for (int packet = tid; packet < Rows * 128 / 8; packet += 32 * Warps) {
             const int row = packet / 16, col = (packet % 16) * 8;
             const int64_t off = base + row * 128 + col;
             const uint4 values = *reinterpret_cast<const uint4 *>(
@@ -341,8 +355,9 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
     if (warp == Workers) {
         AiuTileLoader<BF16, PreparedRows, 64, 2> lkq;
         AiuTileLoader<BF16, 16, 64, (Rows + 63) / 64> lv;
-        lv.init(a.v + head * 128 + (dv_cta / 64) * 64, eos, 128 - (dv_cta / 64) * 64,
-                a.v_stride);
+        if constexpr (!SelfStore)
+            lv.init(a.v + head * 128 + (dv_cta / 64) * 64, eos, 128 - (dv_cta / 64) * 64,
+                    a.v_stride);
         unsigned mask = 0;
         int protect = -1;
         for (int t = 0; t < nt; ++t) {
@@ -407,7 +422,18 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                 lkq.init(slot, PreparedRows, 128, 128);
                 lkq.load(z.input.kq.data(), 0);
             }
-            { lv.load(z.input.v.data(), bos + 16 * t); }
+            if constexpr (SelfStore) {
+                // Load just this warp's 16 columns, including on the last
+                // packed tile. Repair reads its own V directly.
+                if (!local_repair) {
+                    const int first = bos + 16 * t;
+                    cp_async_tile<16, 16, 24, 32, false>(z.input.v.values,
+                        a.v + int64_t(first) * a.v_stride + head * 128 + dv_cta,
+                        a.v_stride, min(16, eos - first), lane);
+                }
+            } else {
+                lv.load(z.input.v.data(), bos + 16 * t);
+            }
             { cp_async_tile<16, 16, 24, 32>(z.mqk, slot + WS_OFF_MQK_U, 16, 16, lane); }
             cp_async_contiguous<32>(z.gt, slot + WS_OFF_GT_U, 128 * sizeof(float), lane);
             {
@@ -419,7 +445,7 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
             sm.pipe.producer_commit(st);
         }
     }
-    {
+    if constexpr (!SelfStore) {
         if (!DirectOutput && warp == Workers + 1) {
             for (int t = 0; t < nt; ++t) {
                 const int st = t % Stages;
@@ -446,10 +472,9 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
         // recurrence. Keep an integer offset so masked tail rows never form
         // an out-of-bounds pointer, even when they issue no store.
         const int64_t output_stride = int64_t(a.heads) * 128;
-        int64_t output_offset = 0;
         for (int t = 0; t < nt; ++t) {
             int const st = t % Stages;
-            if constexpr (!DirectOutput) sm.output_pipe.producer_acquire(st, t);
+            if constexpr (!SelfStore && !DirectOutput) sm.output_pipe.producer_acquire(st, t);
             sm.pipe.consumer_wait(st, t);
             auto &z = sm.in[st];
             bool local_repair = false;
@@ -466,29 +491,36 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                 clear(r);
                 clear(o);
                 int const kqbase = __ppu_read_firstlane(unsigned(uintptr_t(z.input.kq.data()) / 16));
-                int wbase = 0;
                 CUTE_UNROLL
                 for (int k = 0; k < 8; ++k) {
+                    // Queue both independent operands before consuming either.
+                    // Accumulate the two projections in their original order.
                     BF kb;
+                    AF qa;
                     TsmOps<PreparedRows, 64, 2>::load_b(&kb(0), kqbase, k, 0);
+                    TsmOps<PreparedRows, 64, 2>::load_a(&qa(0), kqbase, k, 16);
                     cute::gemm(thr, state[k], kb, r);
-                    {
-                        AF qa;
-                        TsmOps<PreparedRows, 64, 2>::load_a(&qa(0), kqbase, k, 16);
-                        cute::gemm(thr, qa, as_B(state[k]), o);
-                    }
+                    cute::gemm(thr, qa, as_B(state[k]), o);
                 }
-                BF vt;
-                {
+                if constexpr (SelfStore) {
+                    // Match load_bt: the residual fragment is [value, token].
+                    CUTE_UNROLL
+                    for (int j = 0; j < decltype(size(r))::value; ++j) {
+                        const auto c = frag_coord_mn(lane, j);
+                        r(j) = float(z.input.v.values[c.n * 24 + c.m]) - r(j);
+                        r(j) *= z.raw.beta[c.n];
+                    }
+                } else {
+                    BF vt;
                     int const vb = __ppu_read_firstlane(unsigned(uintptr_t(z.input.v.data()) / 16));
                     TsmOps<16, 64, (Rows + 63) / 64>::load_bt(
                         &vt(0), vb, (dv_cta % 64) / 16 + worker, 0);
-                }
-                auto vv = as_A(vt);
-                CUTE_UNROLL
-                for (int j = 0; j < decltype(size(r))::value; ++j) {
-                    r(j) = float(vv(j)) - r(j);
-                    { r(j) *= z.raw.beta[frag_coord_mn(lane, j).n]; }
+                    auto vv = as_A(vt);
+                    CUTE_UNROLL
+                    for (int j = 0; j < decltype(size(r))::value; ++j) {
+                        r(j) = float(vv(j)) - r(j);
+                        r(j) *= z.raw.beta[frag_coord_mn(lane, j).n];
+                    }
                 }
                 AF residual;
                 narrow_into(residual, r);
@@ -503,6 +535,10 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                     cute::gemm(thr, residual, inverse_b, update);
                     narrow_into(residual, update);
                 }
+                // KR is independent of the output projection. Start its first
+                // load here and keep one fragment ahead of the state update.
+                BF kr[2];
+                TsmOps<PreparedRows, 64, 2>::load_bt(&kr[0](0), kqbase, 0, KeyRows);
                 {
                     Tensor m = make_tensor(make_smem_ptr(z.mqk),
                         Layout<Shape<_16, _16>, Stride<Int<24>, _1>>{});
@@ -529,11 +565,12 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                 }
                 CUTE_UNROLL
                 for (int k = 0; k < 8; ++k) {
-                    BF w;
-                    TsmOps<PreparedRows, 64, 2>::load_bt(&w(0), kqbase, k, KeyRows);
+                    if (k + 1 < 8)
+                        TsmOps<PreparedRows, 64, 2>::load_bt(
+                            &kr[(k + 1) & 1](0), kqbase, k + 1, KeyRows);
                     AC delta;
                     clear(delta);
-                    cute::gemm(thr, residual, w, delta);
+                    cute::gemm(thr, residual, kr[k & 1], delta);
                     // Keep each already-rounded BF16 pair in one register word.
                     // Decay, FMA accumulation and rounding remain FP32/BF16 as
                     // before; checkpoints consume the same word without another
@@ -571,7 +608,19 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                     }
                 }
             }
-            if constexpr (!DirectOutput) {
+            if constexpr (SelfStore) {
+                // Both repair and MMA wrote the same padded tile. Publish only
+                // after the state update. The next stage's warp sync also
+                // orders all reads before this buffer can be reused.
+                __syncwarp();
+                const int row = lane / 2, col = (lane & 1) * 8;
+                const int64_t token = int64_t(bos) + int64_t(t) * 16 + row;
+                if (t >= overlap && token < eos) {
+                    const int64_t off = token * output_stride + head * 128 + dv_cta + col;
+                    *reinterpret_cast<uint4*>(a.out + off) =
+                        *reinterpret_cast<const uint4*>(sm.output[st] + row * 24 + col);
+                }
+            } else if constexpr (!DirectOutput) {
                 kda_fence_block();
                 sm.output_pipe.producer_commit(st);
             }

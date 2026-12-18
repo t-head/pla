@@ -10,7 +10,33 @@ using B = cutlass::bfloat16_t;
 constexpr int Stages = 2;
 constexpr bool Direct = false;
 constexpr int BlocksPerUnit = 4;
-template <int Rows> constexpr int Threads = 32 * (Rows / 16 + 2);
+constexpr int ComputeUnits = 39;
+template <int Rows> constexpr int Threads = 32 * pla_c16_bf16::ScanWarps<Rows>;
+
+// Estimate independent work in units of a full 128-value head. Splitting
+// 32 -> 16 doubles factor traffic but keeps the same total warp count.
+// Use it only for balanced work that still fits in one target wave.
+inline int slice_rows(const Args& a, int groups_per_head) {
+    const bool balanced = a.sequences == 1;
+    const int64_t groups = int64_t(groups_per_head) * a.heads;
+    constexpr int slots = ComputeUnits * BlocksPerUnit;
+    // The compact V copy uses 16-byte packets. Retain the tensor loader
+    // when the base or any subsequent token may be misaligned.
+    if (balanced && groups * (128 / 16) <= slots &&
+        (reinterpret_cast<uintptr_t>(a.v) & 15) == 0 && a.v_stride % 8 == 0)
+        return 16;
+
+    // Require at least two CTAs per CU even for packed requests. Only
+    // compare whole waves when the scans have comparable lengths.
+    const int64_t blocks64 = groups * (128 / 64);
+    if (blocks64 < 2 * ComputeUnits) return 32;
+    if (balanced) {
+        const int64_t waves32 = (2 * blocks64 + slots - 1) / slots;
+        const int64_t waves64 = (blocks64 + slots - 1) / slots;
+        if (5 * waves32 < 9 * waves64) return 32;
+    }
+    return 64;
+}
 
 // A repaired head is owned by exactly one path, including the empty
 // identity. Reuse the same predicate as the standalone FP64 kernel.
@@ -134,26 +160,35 @@ int flashkda::launch_ppukda_c16(const ConditionedArguments& args, hggcStream_t s
     a.tiles = tiles; a.v_stride = args.v_stride; a.fp32 = true;
     a.repair = args; a.tile_prefix = prefix;
     if (scratch) {
-        constexpr int R = 32;
         a.parts = flashkda::c16_parts(tokens, heads, n);
         a.boundaries = scratch;
-        ppukda::windows<R><<<dim3(n * (128/R), heads, a.parts), Threads<R>, 0, stream>>>(a);
+        // Only count extra windows for a single sequence. Packed lengths
+        // are device-resident and some requests may use just one part.
+        const int chunks = int((int64_t(tokens) + 15) / 16);
+        const int groups = n == 1 ? std::max(1, std::min(a.parts, chunks / 16)) : n;
+        const int rows = slice_rows(a, groups);
+        const dim3 grid(n * (128 / rows), heads, a.parts);
+        if (rows == 16)
+            ppukda::windows<16><<<grid, Threads<16>, 0, stream>>>(a);
+        else if (rows == 32)
+            ppukda::windows<32><<<grid, Threads<32>, 0, stream>>>(a);
+        else
+            ppukda::windows<64><<<grid, Threads<64>, 0, stream>>>(a);
         const auto err = hggcGetLastError();
         if (err != hggcSuccess) return int(err);
+        // Boundaries are dense [head, value, key] regardless of producer
+        // width. Keep the original comparison and replay granularity.
+        constexpr int R = 32;
         ppukda::verify<R><<<dim3(n * (128/R), heads), Threads<R>, 0, stream>>>(a);
         return int(hggcGetLastError());
     }
-    // Each value slice retains an FP32 master and scans its own chunk factors.
-    // Only a single sequence guarantees equal scan lengths across the grid.
-    // Estimate waves at the launch target, assuming factor sharing reduces
-    // the cost of a wide CTA to 9/5 of the cost of a narrow CTA.
-    constexpr int slots = 39 * BlocksPerUnit;
-    const int64_t waves32 = (int64_t(heads) * (128 / 32) + slots - 1) / slots;
-    const int64_t waves64 = (int64_t(heads) * (128 / 64) + slots - 1) / slots;
-    if (n == 1 && 5 * waves32 < 9 * waves64) {
-        ppukda::scan<32><<<dim3(n * (128 / 32), heads), Threads<32>, 0, stream>>>(a);
-    } else {
-        ppukda::scan<64><<<dim3(n * (128 / 64), heads), Threads<64>, 0, stream>>>(a);
-    }
+    const int rows = slice_rows(a, n);
+    const dim3 grid(n * (128 / rows), heads);
+    if (rows == 16)
+        ppukda::scan<16><<<grid, Threads<16>, 0, stream>>>(a);
+    else if (rows == 32)
+        ppukda::scan<32><<<grid, Threads<32>, 0, stream>>>(a);
+    else
+        ppukda::scan<64><<<grid, Threads<64>, 0, stream>>>(a);
     return int(hggcGetLastError());
 }
