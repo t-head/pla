@@ -188,14 +188,17 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
         if (count > 1) {
             // States at 2*p and 2*p+1 are the provisional input and actual
             // final state. Keep original indexed slots intact until verification.
-            const int left = int(int64_t(part) * nt / count);
-            const int right = int(int64_t(part + 1) * nt / count);
+            // Divide nt - Overlap evenly, then extend each span by Overlap.
+            // Each window ends where the next finishes its warmup.
+            const int width = (nt - Overlap) / count;
+            const int extra = nt - Overlap - width * count;
+            const int start = part * width + min(part, extra);
+            nt = width + Overlap + int(part < extra);
             overlap = part ? Overlap : 0;
             if (part) input_slot = -1;
-            if (part + 1 < count) eos = bos + right * 16;
-            bos += (left - overlap) * 16;
-            tile_base += left - overlap;
-            nt = right - left + overlap;
+            if (part + 1 < count) eos = bos + (start + nt) * 16;
+            bos += start * 16;
+            tile_base += start;
             published = a.boundaries;
             output_slot = 2 * (seq * a.parts + part) + 1;
         }

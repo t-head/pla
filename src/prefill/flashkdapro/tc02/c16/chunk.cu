@@ -104,7 +104,9 @@ int flashkda::launch_ppukda_c16(const ConditionedArguments& args, hggcStream_t s
     static_assert(flashkda::WS_SLOT_UNITS == 7040);
     const int heads = args.heads, n = args.sequences, tokens = args.tokens;
     const int32_t* cu = args.cu;
-    int* prefix = n > 1 ? reinterpret_cast<int*>(static_cast<B*>(workspace)
+    int* prefix = (n > 1 && (!cu || n > 16
+        || int64_t(n - 1) * heads * (int64_t(tiles) + 2 * n) > 16384))
+        ? reinterpret_cast<int*>(static_cast<B*>(workspace)
         + int64_t(heads) * tiles * flashkda::WS_SLOT_UNITS) : nullptr;
     if (prefix) pla_c16_bf16_prepare::build_prefix<<<1, 32, 0, stream>>>(
         cu, prefix, n, tokens, false);
