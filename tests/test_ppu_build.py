@@ -140,7 +140,7 @@ class PPUBuildExtensionTests(unittest.TestCase):
         cxx_command = ninja.split("rule cxx_compile\n", 1)[1].splitlines()[0]
         self.assertIn("-Xcompiler=-fPIC", hgcc_command)
         self.assertIn(
-            "c++ -O1 -std=c++17 -fPIC -DTORCH_EXTENSION_NAME", cxx_command
+            "c++ -O1 -std=c++20 -fPIC -DTORCH_EXTENSION_NAME", cxx_command
         )
         self.assertNotIn("-include", cxx_command)
         # The ninja file must reference exactly one device toolchain: hgcc
