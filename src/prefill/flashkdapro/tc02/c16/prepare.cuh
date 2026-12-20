@@ -349,7 +349,11 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
     if (tid < 16) sm.beta[tid] = tid < valid
         ? fk::sigmoid_tanh_approx_f32(float(beta[int64_t(row0 + tid) * beta_stride + head])) : 0.f;
     float const a = expf(a_log[head]);
+    // Only warp zero owns live beta rows. Vote while the sigmoid results
+    // are available, but defer classification until all prefixes are known.
+    bool frozen = false;
     if (warp == 0) {
+        frozen = __any_sync(0xffffffff, lane < valid && sm.beta[lane] <= 0x1p-24f);
         const bool saturated = __any_sync(0xffffffff,
             lane < valid && lane < 16 && sm.beta[lane] == 1.f);
         const bool short_request = aggregate_flags && eos - bos <= KDA_DIRECT_MAX_TOKENS
@@ -504,6 +508,11 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
         total[c] = kda_exp2(first + last);
         if (part == Parts - 1) sm.gt[col + c] = total[c];
     }
+    // Carry the warp's two predicate bits across Gram and inverse, not
+    // the row-zero FP32 pair. Use the same final log2 prefix values.
+    const bool weak = __any_sync(0xffffffff, part == 0 &&
+        (activated[0][0] > -1.f || activated[1][0] > -1.f));
+    const uint8_t gate_flags = (uint8_t(weak) << 3) | (uint8_t(frozen) << 4);
     __syncthreads();
     if constexpr (!ResolveConditions) {
         if (valid >= 2) {
@@ -630,27 +639,37 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
         }
         // KR and GT are complete at the factor barrier and disjoint from
         // the Gram scratch. Overlap the passive check with both MMAs on
-        // the last writer warp, then publish at the existing CTA barrier.
+        // the last warp, then publish at the existing CTA barrier.
         if (warp == Threads / 32 - 1 && valid == 16) {
             const int passive = int(conditioned::weak_passive_channel(sm.factor.kr, 136, sm.gt, lane));
             if (lane == 0) passive_repair = passive;
         }
-        for (int vec = tid - 64; vec < 16 * 16; vec += Threads - 64) {
-            int const row = vec / 16, col = (vec % 16) * 8;
-            *reinterpret_cast<uint4 *>(slot + WS_OFF_KD_U + row * 128 + col) =
-                *reinterpret_cast<uint4 const *>(sm.factor.kd + row * 136 + col);
-            *reinterpret_cast<uint4 *>(slot + WS_OFF_QD_U + row * 128 + col) =
-                *reinterpret_cast<uint4 const *>(sm.factor.qd + row * 136 + col);
-            {
-                const int dst = row * 128 + col;
-                const int src = Preswizzle ? fk::ws_kr_swzl_src_index(dst) : dst;
-                *reinterpret_cast<uint4 *>(slot + WS_OFF_KR_U + dst) =
-                    *reinterpret_cast<uint4 const *>(sm.factor.kr + (src / 128) * 136 + src % 128);
+        // Keep structural and passive checks off the factor store path.
+        // With eight warps, four interior warps cover two complete rounds
+        // of 128 packets. The smaller CTA keeps both original writers.
+        constexpr int WriterBegin = Threads == 256 ? 96 : 64;
+        constexpr int WriterCount = Threads == 256 ? 128 : 64;
+        const int writer = tid - WriterBegin;
+        if (writer >= 0 && writer < WriterCount) {
+            CUTE_UNROLL
+            for (int base = 0; base < 16 * 16; base += WriterCount) {
+                const int vec = writer + base;
+                int const row = vec / 16, col = (vec % 16) * 8;
+                *reinterpret_cast<uint4 *>(slot + WS_OFF_KD_U + row * 128 + col) =
+                    *reinterpret_cast<uint4 const *>(sm.factor.kd + row * 136 + col);
+                *reinterpret_cast<uint4 *>(slot + WS_OFF_QD_U + row * 128 + col) =
+                    *reinterpret_cast<uint4 const *>(sm.factor.qd + row * 136 + col);
+                {
+                    const int dst = row * 128 + col;
+                    const int src = Preswizzle ? fk::ws_kr_swzl_src_index(dst) : dst;
+                    *reinterpret_cast<uint4 *>(slot + WS_OFF_KR_U + dst) =
+                        *reinterpret_cast<uint4 const *>(sm.factor.kr + (src / 128) * 136 + src % 128);
+                }
             }
+            if (writer < 16) reinterpret_cast<float *>(slot + WS_OFF_BETA_U)[writer] = sm.beta[writer];
+            for (int c = writer; c < 128; c += WriterCount)
+                reinterpret_cast<float *>(slot + WS_OFF_GT_U)[c] = sm.gt[c];
         }
-        if (tid - 64 < 16) reinterpret_cast<float *>(slot + WS_OFF_BETA_U)[tid - 64] = sm.beta[tid - 64];
-        for (int c = tid - 64; c < 128; c += Threads - 64)
-            reinterpret_cast<float *>(slot + WS_OFF_GT_U)[c] = sm.gt[c];
     }
     __syncthreads();
     if (warp == 0) {
@@ -751,15 +770,7 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
         (uint8_t(!__all_sync(0xffffffff, lane_finite)) << 0) |
         (uint8_t(__any_sync(0xffffffff, lane_high_order)) << 1) |
         (uint8_t(__any_sync(0xffffffff, lane_cond_bad)) << 2) |
-        // Prefixes are nonincreasing in each channel. Check the largest
-        // (row zero, log2 units) so later decay cannot hide live carry.
-        // Part zero owns both channels of this pair at the first row.
-        (uint8_t(__any_sync(0xffffffff, part == 0 &&
-            (activated[0][0] > -1.f || activated[1][0] > -1.f))) << 3) |
-        // Device sigmoid may retain subnormals. Test valid updates at
-        // FP32 unit roundoff without classifying zero-padded rows.
-        (uint8_t(__any_sync(0xffffffff,
-            tid < valid && sm.beta[tid & 15] <= 0x1p-24f)) << 4);
+        gate_flags;
     if (lane == 0) warp_inv_flags[warp] = w_flag;
     __syncthreads();
     // Publish once after all warps complete inverse conditioning certification;

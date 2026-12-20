@@ -586,6 +586,18 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                 }
                 CUTE_UNROLL
                 for (int k = 0; k < 8; ++k) {
+                    // C fragments use adjacent, even-aligned column pairs
+                    // (also used for public float2 state I/O). Queue the
+                    // stage-local decay reads before computing this delta.
+                    constexpr bool PairDecay = Rows == 64 && !Window;
+                    float2 decay[Elements / 2];
+                    if constexpr (PairDecay) {
+                        CUTE_UNROLL
+                        for (int j = 0; j < Elements / 2; ++j) {
+                            const auto c = frag_coord_mn(lane, 2 * j);
+                            decay[j] = *reinterpret_cast<const float2*>(z.gt + k * 16 + c.n);
+                        }
+                    }
                     AC delta;
                     if constexpr (PrefetchKR) {
                         if (k + 1 < 8)
@@ -609,8 +621,10 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                         const auto c = frag_coord_mn(lane, 2 * j);
                         float x, y;
                         {
-                            x = fmaf(master[k](2 * j), z.gt[k * 16 + c.n], delta(2 * j));
-                            y = fmaf(master[k](2 * j + 1), z.gt[k * 16 + c.n + 1], delta(2 * j + 1));
+                            const float gx = PairDecay ? decay[j].x : z.gt[k * 16 + c.n];
+                            const float gy = PairDecay ? decay[j].y : z.gt[k * 16 + c.n + 1];
+                            x = fmaf(master[k](2 * j), gx, delta(2 * j));
+                            y = fmaf(master[k](2 * j + 1), gy, delta(2 * j + 1));
                             master[k](2 * j) = x;
                             master[k](2 * j + 1) = y;
                         }
