@@ -163,7 +163,7 @@ class PPUBuildExtension(build_ext):
             if (compat_include / "cuda_runtime.h").is_file():
                 cxx_flags.append(f"-I{compat_include}")
         if not any(flag.startswith("-std=") for flag in cxx_flags):
-            cxx_flags.append("-std=c++17")
+            cxx_flags.append("-std=c++20")
         base_flags = self._base_flags(extension)
 
         ninja = output_dir / "build.ninja"
