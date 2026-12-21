@@ -1739,7 +1739,8 @@ void flashkda_fwd_impl(
 
     const pla::instrument::PrefillRange profile_range(
         N, T_total, Dd, Dd, H, H, get_dtype_string(q), true,
-        is_varlen ? &cu_t : nullptr, static_cast<float>(lower_bound));
+        is_varlen ? &cu_t : nullptr, static_cast<float>(lower_bound), "",
+        raw_cu_seqlens_opt ? &*raw_cu_seqlens_opt : nullptr);
 
     TORCH_CHECK(out.is_cuda() && out.dtype() == torch::kBFloat16,
                 "out must be bf16 CUDA");

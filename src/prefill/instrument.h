@@ -26,12 +26,13 @@ class PrefillRange {
 public:
     PrefillRange(int B, int T, int K, int V, int H, int HV,
                  const std::string& dtype, bool is_kda,
-                 const at::Tensor* cu = nullptr, float lower_bound = -5.0f) {
+                 const at::Tensor* cu = nullptr, float lower_bound = -5.0f,
+                 const std::string& ssm_dtype = "",
+                 const std::vector<int64_t>* kda_offsets = nullptr) {
         if (!perf_instrument() && !show_params()) return;
-        tag_ = generate_ut_tag(B, T, K, V, H, HV, dtype, is_kda,
-                               cu, lower_bound, true);
-        if (show_params()) std::cout << tag_ << std::endl;
-        if (perf_instrument()) range_.emplace(tag_.c_str());
+        tag_ = profile_tag(perf_instrument(), B, T, K, V, H, HV, dtype, is_kda,
+                           cu, lower_bound, true, ssm_dtype, -1, kda_offsets);
+        if (!tag_.empty()) range_.emplace(tag_.c_str());
     }
 
     PrefillRange(const PrefillRange&) = delete;

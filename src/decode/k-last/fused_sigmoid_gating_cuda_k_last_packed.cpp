@@ -154,13 +154,16 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last_packed(
 
     int H = check_packed_heads(mixed_qkv, a, b, A_log, dt_bias, out, HV, K, V, is_kda);
 
+    DecodeRange profile_range;
     if (g_ppu_lib_perf_instrument || g_ppu_lib_show_params) {
         const torch::Tensor* dump_cu_seqlens =
             cu_seqlens.has_value() ? &cu_seqlens.value() : nullptr;
-        std::string ut_tag = generate_ut_tag(
+        std::string ut_tag = pla::instrument::profile_tag(
+            g_ppu_lib_perf_instrument,
             B, T_max, K, V, H, HV, get_dtype_string(mixed_qkv), is_kda,
-            dump_cu_seqlens);
-        push_hgtx_and_print(ut_tag, true);
+            dump_cu_seqlens, -5.0f, false, get_dtype_string(*initial_state_source),
+            mixed_qkv.size(0));
+        profile_range.start(std::move(ut_tag));
     }
 
     float scale_val = scale.has_value() ? static_cast<float>(scale.value()) : (1.0f / sqrtf((float)K));

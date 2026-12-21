@@ -425,7 +425,7 @@ namespace cuda { struct CUDAGuard { explicit CUDAGuard(int) {} }; }
 int main() {
     const at::Tensor offsets{0, 2, 4};
     const auto emit = [&]() {
-        return generate_ut_tag(2, 2, 128, 128, 4, 8, "bf16", false, &offsets);
+        return generate_ut_tag(2, 2, 128, 128, 4, 8, "bf16", false, &offsets, -5.0f, false, "", -1, nullptr, true);
     };
     assert(emit().find("cu_seqlens_q:[0,2,4]") != std::string::npos);
     assert(host_copies == 1);
@@ -443,12 +443,12 @@ int main() {
 
     probe_result = hggcSuccess;
     const at::Tensor empty_request{0, 2, 2};
-    auto tag = generate_ut_tag(2, 2, 128, 128, 4, 8, "bf16", false, &empty_request);
+    auto tag = generate_ut_tag(2, 2, 128, 128, 4, 8, "bf16", false, &empty_request, -5.0f, false, "", -1, nullptr, true);
     assert(tag.find("cu_seqlens_q:[0,2,2]") != std::string::npos);
     const at::Tensor backwards{0, 2, 1};
     bool rejected = false;
     try {
-        generate_ut_tag(2, 2, 128, 128, 4, 8, "bf16", false, &backwards);
+        generate_ut_tag(2, 2, 128, 128, 4, 8, "bf16", false, &backwards, -5.0f, false, "", -1, nullptr, true);
     } catch (const std::runtime_error&) { rejected = true; }
     assert(rejected);
 }

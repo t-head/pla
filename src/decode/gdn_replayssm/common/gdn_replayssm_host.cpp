@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gdn_replayssm_host.h"
+#include <hgtx3/hgtx3.hpp>
+#include <string>
 #include "../../gdn_replayssm_sglang/common/gdn_replayssm_sglang_abi.h"
 
 namespace pla::gdn_replayssm::host {
@@ -292,6 +294,8 @@ void materialize(T state, T values, T keys, T gates,
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   using namespace pla::gdn_replayssm::host;
+  m.def("_profile_push", [](const std::string& label) { hgtxRangePushA(label.c_str()); });
+  m.def("_profile_pop", []() { hgtxRangePop(); });
   m.def("verify", &verify);
   m.def("materialize", &materialize);
   bind_hlm(m);

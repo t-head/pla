@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import os
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 from inspect import signature
 
 import torch
 
+from ...gdn_nvtx import _replay_conv
 from ..gdn_replayssm._C import commit as _commit
 from ..gdn_replayssm._C import commit_after_verify as _commit_after_verify
 from ..gdn_replayssm._C import cursors as _cursors
@@ -27,6 +30,52 @@ is_tf32_supported = (
 )
 
 
+_INSTRUMENT = os.getenv("PPU_LIB_PERF_INSTRUMENT") == "1"
+_DTYPES = {torch.bfloat16: "bf16", torch.float16: "fp16", torch.float32: "fp32"}
+_NO_RANGE = nullcontext()
+
+
+@contextmanager
+def _profile_range(label):
+    from ..gdn_replayssm._C import _profile_pop, _profile_push
+
+    _profile_push(label)
+    try:
+        yield
+    finally:
+        _profile_pop()
+
+
+def _verify_range(q, state, starts, window, capacity, mode):
+    if not _INSTRUMENT or starts is None:
+        return _NO_RANGE
+    batch = starts.shape[0] - 1
+    metadata = _replay_conv.get()
+    # Mode "both" includes exact folding. A ragged batch cannot be
+    # represented by a single per-request length without reading offsets.
+    if (mode != "verify" or metadata is None or batch <= 0
+            or type(window) is not int or window <= 0 or q.shape[0] != batch * window):
+        return _NO_RANGE
+    conv, offsets = metadata
+    # Packed capacity does not prove uniform lengths. Never inspect device starts.
+    expected = range(0, batch * window + 1, window)
+    if isinstance(offsets, range):
+        uniform = offsets == expected
+    else:
+        uniform = (isinstance(offsets, (list, tuple)) and len(offsets) == batch + 1
+                   and all(type(v) is int and v == i * window for i, v in enumerate(offsets)))
+    if not uniform:
+        return _NO_RANGE
+    hv, v, k = state.shape[-3:]
+    return _profile_range(
+        f"[GDN]:[D][{batch}]gdn_attn:seqlen_q:{window},head_dim_qk:{k},"
+        f"head_dim_v:{v},num_heads_qk:{q.shape[-2]},num_heads_v:{hv},"
+        f"{conv},batch_size:{batch},dtype:{_DTYPES[q.dtype]},"
+        f"ssm_dtype:{_DTYPES[state.dtype]},replayssm_mode:verify_commit,"
+        f"replayssm_cache_len:{capacity}."
+    )
+
+
 def gdn_replayssm_spec_decode(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -43,7 +92,7 @@ def gdn_replayssm_spec_decode(
     rawk_cache: torch.Tensor | None,
     beta_cache: torch.Tensor | None,
     out: torch.Tensor,
-    query_start_loc: torch.Tensor,
+    query_start_loc: torch.Tensor | None,
     ssm_state_indices: torch.Tensor,
     replay_indices: torch.Tensor,
     write_pos: torch.Tensor,
@@ -76,15 +125,18 @@ def gdn_replayssm_spec_decode(
         buf is None for buf in (rawv_cache, rawk_cache, beta_cache)
     ):
         raise ValueError("raw replay buffers are required for exact-fold launch")
-    _verify(
-        q, k, v, a, b, A_log, dt_bias, checkpoint_state,
-        d_cache, k_cache, g_cache, rawv_cache, rawk_cache, beta_cache, out,
-        query_start_loc, ssm_state_indices, replay_indices,
-        write_pos, cache_base, is_flush, max_cache_len, max_spec_len,
-        scale, use_qk_l2norm_in_kernel, null_block_id,
-        modes[launch_mode], dot_precision == "tf32",
-        None, True, 1, 1e-6, False, True,
-    )
+    with _verify_range(
+        q, checkpoint_state, query_start_loc, max_spec_len, max_cache_len, launch_mode
+    ):
+        _verify(
+            q, k, v, a, b, A_log, dt_bias, checkpoint_state,
+            d_cache, k_cache, g_cache, rawv_cache, rawk_cache, beta_cache, out,
+            query_start_loc, ssm_state_indices, replay_indices,
+            write_pos, cache_base, is_flush, max_cache_len, max_spec_len,
+            scale, use_qk_l2norm_in_kernel, null_block_id,
+            modes[launch_mode], dot_precision == "tf32",
+            None, True, 1, 1e-6, False, True,
+        )
     return out
 
 

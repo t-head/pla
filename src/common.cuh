@@ -32,6 +32,8 @@
 
 #pragma once
 
+#include <optional>
+#include <utility>
 #include <string>
 #include <iostream>
 #include <atomic>
@@ -39,9 +41,6 @@
 #include "op_forge_case.h"
 
 #include <hgtx3/hgtx3.hpp>
-// RAII range wrapper over the PPU HGTX C++ API
-#define PROFILE_SCOPE(name) hgtx3::scoped_range profile_range{name}
-
 // Thread-safe initialization helper
 #ifdef __cpp_lib_atomic_guard_probeless
 #include <mutex>
@@ -70,18 +69,19 @@ static inline void init_env_variables() {
     g_env_initialized.store(true, std::memory_order_release);
 }
 
-// Only call this when g_ppu_lib_perf_instrument or g_ppu_lib_show_params is set
-static inline void push_hgtx_and_print(
-    const std::string& tag,
-    bool use_hgtx
-) {
-    if (g_ppu_lib_show_params) {
-        std::cout << tag << std::endl;
+// Own both the label and range until the enclosing dispatch returns.
+class DecodeRange {
+public:
+    void start(std::string tag) {
+        tag_ = std::move(tag);
+        if (tag_.empty()) return;
+        if (g_ppu_lib_perf_instrument) range_.emplace(tag_.c_str());
     }
-    if (use_hgtx && g_ppu_lib_perf_instrument) {
-        PROFILE_SCOPE(tag.c_str());
-    }
-}
+
+private:
+    std::string tag_;
+    std::optional<hgtx3::scoped_range> range_;
+};
 
 #define DISPATCH_TYPES(TYPE, ...)                              \
     do {                                                       \
