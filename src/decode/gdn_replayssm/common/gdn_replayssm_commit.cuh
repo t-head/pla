@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "pla_sdk_builtins.h"
 
 constexpr int FAST_COMMIT_THREADS = 128;
 
@@ -351,4 +352,1304 @@ inline void launch_fast_commit_capacity(const CommitLite& p, dim3 grid, size_t s
                                         hggcStream_t stream) {
   if (p.capacity <= 16) launch_fast_commit_typed<16, I32, TILE>(p, grid, shared, stream);
   else launch_fast_commit_typed<32, I32, TILE>(p, grid, shared, stream);
+}
+
+
+// The second strides of accepted and track carry batch and layer counts.
+struct CommitTrackLite {
+  CommitLite base;
+  LiteTensor accepted, track, steps;
+  bool cursor_step;
+  int max_steps;
+  int flush_threshold;
+};
+
+__device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
+  const auto v = PLA_FLOATS2BF162_RN(a, b);
+  uint32_t bits;
+  memcpy(&bits, &v, sizeof(bits));
+  return bits;
+}
+
+// Pre-adding a low key to its high part in FP32 can discard the entire
+// correction before the high products cancel across the replay window.
+struct CommitCorrection {
+  float4 value_low, key_low, cross;
+
+  __device__ __forceinline__ void accumulate(const float4& k, const float4& kr, float d, float dr) {
+    fast_commit_accumulate4(value_low, k, dr);
+    fast_commit_accumulate4(key_low, kr, d);
+    fast_commit_accumulate4(cross, kr, dr);
+  }
+
+  __device__ __forceinline__ float4 sum() const {
+    return make_float4((value_low.x + key_low.x) + cross.x, (value_low.y + key_low.y) + cross.y,
+                       (value_low.z + key_low.z) + cross.z, (value_low.w + key_low.w) + cross.w);
+  }
+};
+
+__device__ __forceinline__ float4 commit_key4(const BF* src) {
+  float k[4];
+  load_bf16x4(src, k);
+  return make_float4(k[0], k[1], k[2], k[3]);
+}
+
+__device__ __forceinline__ float4 commit_key4(const float* src) {
+  return *reinterpret_cast<const float4*>(src);
+}
+
+template <class S, int K, int V, int TILE_V, bool I32, bool I8_FLAG, bool Residual, bool Tracking,
+          bool StageBoth = false>
+__global__ __launch_bounds__(128) void sglang_fma_commit_kernel(CommitTrackLite q) {
+#if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ < 150 || 1
+  if constexpr (
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+      !(std::is_same<S, float>::value && I32 && I8_FLAG && Tracking)
+#else
+      false
+#endif
+  ) {
+    return;
+  }
+  const CommitLite& p = q.base;
+  constexpr int CAP = 16, K8 = K / 8;
+  constexpr int ELEMS = 16 / sizeof(S), VECS_PER_ROW = K / ELEMS;
+  constexpr int ROWS_PER_ITER = 128 / VECS_PER_ROW;
+  // Limit residual accumulators to 64 floats per thread.
+  constexpr int MAX_BUNDLE = std::is_same<S, float>::value ? (K == 64 && !Residual ? 8 : 4) : 2;
+  constexpr int BUNDLE = (TILE_V / ROWS_PER_ITER) < MAX_BUNDLE ? (TILE_V / ROWS_PER_ITER) : MAX_BUNDLE;
+  constexpr int PASSES = TILE_V / (ROWS_PER_ITER * BUNDLE);
+  static_assert((K == 64 && V == 64) || (K == 128 && V == 128));
+  static_assert(std::is_same<S, float>::value || std::is_same<S, BF>::value);
+  static_assert(TILE_V % (ROWS_PER_ITER * BUNDLE) == 0);
+  // Small tracking grids reuse both keys across the track and fold phases.
+  // Expand each plane only once, keeping the low term separate until correction.
+  static_assert(!StageBoth || (Tracking && Residual && TILE_V == 16));
+  using Key = typename std::conditional<Residual && !StageBoth, BF, float>::type;
+  constexpr int D_SIZE = (StageBoth ? 2 : 1) * CAP * TILE_V;
+  static_assert(((Residual ? 2 : 1) * CAP * K) * sizeof(Key) +
+                (D_SIZE + (Residual ? D_SIZE : 1) + (StageBoth ? 2 : 1)) * sizeof(float) <= 20 * 1024 + 8);
+  __shared__ __align__(32) Key k_full[(Residual ? 2 : 1) * CAP * K];
+  __shared__ __align__(32) float values[D_SIZE];
+  __shared__ __align__(32) float residuals[Residual ? D_SIZE : 1];
+
+  const int tid = threadIdx.x, lane = tid & 31;
+  const int row = blockIdx.y, head = blockIdx.z, vbase = blockIdx.x * TILE_V;
+  const int64_t slot = meta_index<I32>(p.slots, row);
+  if (slot <= p.null_slot) return;
+  const int64_t replay = meta_index<I32>(p.replay, row);
+  assert(slot >= 0 && slot < p.state_slots && replay >= 0 && replay < p.replay_slots);
+  int n_val, base_val;
+  bool fold;
+  if (StageBoth || q.cursor_step) {
+    const int accepted_c = static_cast<int>(meta_index<I32>(q.accepted, row));
+    const int pos_c = static_cast<int>(meta_index<I32>(p.wp, replay));
+    const int b0 = physical_base(meta_index<I32>(p.base, replay), p.capacity, p.extended_base);
+    const bool fl0 = fold_enabled<I8_FLAG>(p.flush, replay);
+    assert(accepted_c >= 0 && accepted_c <= q.max_steps && pos_c >= 0 && pos_c <= p.capacity &&
+           b0 >= 0 && b0 < p.capacity);
+    n_val = fl0 ? accepted_c : pos_c + accepted_c;
+    assert(n_val <= p.capacity);
+    base_val = (fl0 && accepted_c > 0) ? ((b0 + pos_c) & (p.capacity - 1)) : b0;
+    fold = n_val > q.flush_threshold;
+  } else {
+    fold = fold_enabled<I8_FLAG>(p.flush, replay);
+    const int64_t n_raw = meta_index<I32>(p.wp, replay);
+    assert(n_raw >= 0 && n_raw <= p.capacity);
+    n_val = static_cast<int>(n_raw);
+    base_val = physical_base(meta_index<I32>(p.base, replay), p.capacity, p.extended_base);
+  }
+  const int64_t target = Tracking ? meta_index<I32>(q.track, row) : p.null_slot;
+  const int64_t step = Tracking ? meta_index<I32>(q.steps, row) : -1;
+  const bool track = Tracking && target > p.null_slot && step >= 0;
+  if (!fold && !track) return;
+
+  const int layer = head / p.value_heads, hv = head % p.value_heads;
+  const int h = hv / (p.value_heads / p.heads);
+  const int n = n_val;
+  const int base = base_val;
+  const int64_t accepted_raw = track ? meta_index<I32>(q.accepted, row) : 0;
+  assert(accepted_raw >= 0 && accepted_raw <= p.capacity);
+  const int accepted = static_cast<int>(accepted_raw);
+  const int64_t track_length = track ? int64_t(n) - accepted + step + 1 : 0;
+  assert(!track || (step < p.capacity && target >= 0 && target < p.state_slots));
+  assert(track_length >= 0 && track_length <= p.capacity);
+  const int nt = static_cast<int>(track_length);
+  const bool do_fold = fold && n > 0 && !(track && target == slot);
+  const bool do_track_copy = track && nt == 0 && target != slot;
+  const bool do_track_mm = track && nt > 0;
+  if (!do_fold && !do_track_copy && !do_track_mm) return;
+  const int64_t state_head_off = layer * p.state.stride[0] + int64_t(hv) * p.value_dim * K;
+  const int v_lane = tid / VECS_PER_ROW, k_col = (tid % VECS_PER_ROW) * ELEMS;
+  using Raw = typename std::conditional<std::is_same<S, float>::value, float4, uint4>::type;
+  const S* const state_src_base = static_cast<const S*>(p.state.data) + state_head_off + slot * p.state.stride[1];
+  Raw single_old[PASSES == 1 ? BUNDLE : 1];
+  if constexpr (PASSES == 1) {
+    #pragma unroll
+    for (int i = 0; i < BUNDLE; ++i)
+      single_old[i] = *reinterpret_cast<const Raw*>(state_src_base + int64_t(vbase + v_lane + i * ROWS_PER_ITER) * K + k_col);
+  }
+
+  if constexpr (Tracking) {
+    if (do_track_copy) {
+      if constexpr (PASSES == 1) {
+        S* const track_dst = static_cast<S*>(p.state.data) + state_head_off + target * p.state.stride[1];
+        #pragma unroll
+        for (int i = 0; i < BUNDLE; ++i)
+          *reinterpret_cast<Raw*>(track_dst + int64_t(vbase + v_lane + i * ROWS_PER_ITER) * K + k_col) = single_old[i];
+      } else {
+        for (int v0 = 0; v0 < TILE_V; v0 += ROWS_PER_ITER) {
+          const int v = vbase + v0 + tid / VECS_PER_ROW;
+          const int k = (tid % VECS_PER_ROW) * ELEMS;
+          const int64_t off = state_head_off + int64_t(v) * K + k;
+          *reinterpret_cast<uint4*>(static_cast<S*>(p.state.data) + off + target * p.state.stride[1]) =
+              *reinterpret_cast<const uint4*>(static_cast<const S*>(p.state.data) + off + slot * p.state.stride[1]);
+        }
+      }
+      if (!do_fold) return;
+    }
+  }
+
+  const int count = max(do_fold ? n : 0, do_track_mm ? nt : 0);
+  #pragma unroll
+  for (int i = 0; i < CAP * K / (8 * 128); ++i) {
+    const int x = tid + i * 128, t = x / K8, k = (x % K8) * 8;
+    if (t < count) {
+      const int phys = (base + t) & (p.capacity - 1);
+      const BF* src = static_cast<const BF*>(p.keys.data) +
+          ring_offset(p.keys, layer, replay, h, phys, K, k, p.capacity);
+      if constexpr (Residual) {
+        const BF* low = static_cast<const BF*>(p.kr.data) +
+            ring_offset(p.kr, layer, replay, h, phys, K, k, p.capacity);
+        if constexpr (StageBoth) {
+          float hi[8], lo[8];
+          load_bf16x8(src, hi);
+          load_bf16x8(low, lo);
+          #pragma unroll
+          for (int j = 0; j < 8; j += 4) {
+            *reinterpret_cast<float4*>(k_full + t * K + k + j) =
+                make_float4(hi[j], hi[j + 1], hi[j + 2], hi[j + 3]);
+            *reinterpret_cast<float4*>(k_full + CAP * K + t * K + k + j) =
+                make_float4(lo[j], lo[j + 1], lo[j + 2], lo[j + 3]);
+          }
+        } else {
+          *reinterpret_cast<uint4*>(k_full + t * K + k) = *reinterpret_cast<const uint4*>(src);
+          *reinterpret_cast<uint4*>(k_full + CAP * K + t * K + k) = *reinterpret_cast<const uint4*>(low);
+        }
+      } else {
+        float kv[8];
+        load_bf16x8(src, kv);
+        *reinterpret_cast<float4*>(k_full + t * K + k) = make_float4(kv[0], kv[1], kv[2], kv[3]);
+        *reinterpret_cast<float4*>(k_full + t * K + k + 4) = make_float4(kv[4], kv[5], kv[6], kv[7]);
+      }
+    }
+  }
+
+  auto stage_values = [&](int length, int loader, float* d_w, float* dr_w) {
+    const int t_gate = length - 1 - lane;
+    const float gate = t_gate >= 0 ? read<float>(p.g, layer * p.g.stride[0] +
+        replay * p.g.stride[1] + int64_t(hv) * p.capacity +
+        ((base + t_gate) & (p.capacity - 1))) : 0.f;
+    const float prefix = warp_inclusive_sum(gate, lane);
+    const float previous = __shfl_up_sync(0xffffffffu, prefix, 1);
+    const float total = __shfl_sync(0xffffffffu, prefix, 31);
+    const float weight = t_gate >= 0 ? expf(lane == 0 ? 0.f : previous) : 0.f;
+    const float decay = expf(total);
+
+    constexpr int D_COLS = TILE_V / 8;
+    const int dt = loader / D_COLS, dv = (loader % D_COLS) * 8;
+    const float w = __shfl_sync(0xffffffffu, weight, (length - 1 - dt) & 31);
+    if (dt < length) {
+      const int phys = (base + dt) & (p.capacity - 1);
+      float u[8];
+      load_bf16x8(static_cast<const BF*>(p.d.data) +
+          ring_offset(p.d, layer, replay, hv, phys, p.value_dim, vbase + dv, p.capacity), u);
+      *reinterpret_cast<float4*>(d_w + dt * TILE_V + dv) = make_float4(u[0] * w, u[1] * w, u[2] * w, u[3] * w);
+      *reinterpret_cast<float4*>(d_w + dt * TILE_V + dv + 4) = make_float4(u[4] * w, u[5] * w, u[6] * w, u[7] * w);
+      if constexpr (Residual) {
+        float r[8];
+        load_bf16x8(static_cast<const BF*>(p.dr.data) +
+            ring_offset(p.dr, layer, replay, hv, phys, p.value_dim, vbase + dv, p.capacity), r);
+        *reinterpret_cast<float4*>(dr_w + dt * TILE_V + dv) = make_float4(r[0] * w, r[1] * w, r[2] * w, r[3] * w);
+        *reinterpret_cast<float4*>(dr_w + dt * TILE_V + dv + 4) = make_float4(r[4] * w, r[5] * w, r[6] * w, r[7] * w);
+      }
+    }
+    return decay;
+  };
+
+  // One warp per phase covers 16 tokens of 16 values. The phases use
+  // independent reverse scans, then share a single barrier with the keys.
+  __shared__ float phase_decay[StageBoth ? 2 : 1];
+  if constexpr (StageBoth) {
+    const int phase = tid / 32;
+    if (phase < 2 && (phase == 0 ? do_track_mm : do_fold)) {
+      const int offset = phase * CAP * TILE_V;
+      const float decay = stage_values(phase == 0 ? nt : n, lane, values + offset, residuals + offset);
+      if (lane == 0) phase_decay[phase] = decay;
+    }
+    __syncthreads();
+  }
+  constexpr int PHASES = Tracking ? 2 : 1;
+  #pragma unroll 1
+  for (int phase = 0; phase < PHASES; ++phase) {
+    const bool active = Tracking ? (phase == 0 ? do_track_mm : do_fold) : do_fold;
+    if (!active) continue;
+    const int length = (Tracking && phase == 0) ? nt : n;
+    const int64_t dst_slot = (Tracking && phase == 0) ? target : slot;
+    const int offset = StageBoth ? phase * CAP * TILE_V : 0;
+    float* const d_w = values + offset;
+    float* const dr_w = residuals + offset;
+    const float decay = StageBoth ? phase_decay[phase] : stage_values(length, tid, d_w, dr_w);
+    S* const state_dst_base = static_cast<S*>(p.state.data) + state_head_off + dst_slot * p.state.stride[1];
+    Raw old_cur[BUNDLE];
+    #pragma unroll
+    for (int i = 0; i < BUNDLE; ++i) {
+      if constexpr (PASSES == 1)
+        old_cur[i] = single_old[i];
+      else
+        old_cur[i] = *reinterpret_cast<const Raw*>(state_src_base + int64_t(vbase + v_lane + i * ROWS_PER_ITER) * K + k_col);
+    }
+    if constexpr (!StageBoth) __syncthreads();
+
+    #pragma unroll 1
+    for (int pass = 0; pass < PASSES; ++pass) {
+      const int v_pass = v_lane + pass * BUNDLE * ROWS_PER_ITER;
+      if constexpr (std::is_same<S, float>::value) {
+        float4 delta[BUNDLE] = {};
+        CommitCorrection corr[Residual ? BUNDLE : 1] = {};
+        #pragma unroll 4
+        for (int t = 0; t < length; ++t) {
+          const Key* kp = k_full + t * K + k_col;
+          const float4 kv = commit_key4(kp);
+          float4 kr;
+          if constexpr (Residual) kr = commit_key4(kp + CAP * K);
+          #pragma unroll
+          for (int i = 0; i < BUNDLE; ++i) {
+            const int vr = v_pass + i * ROWS_PER_ITER;
+            const float dw = d_w[t * TILE_V + vr];
+            fast_commit_accumulate4(delta[i], kv, dw);
+            if constexpr (Residual) corr[i].accumulate(kv, kr, dw, dr_w[t * TILE_V + vr]);
+          }
+        }
+        Raw old_next[BUNDLE];
+        if (pass + 1 < PASSES) {
+          const int v_next = v_lane + (pass + 1) * BUNDLE * ROWS_PER_ITER;
+          #pragma unroll
+          for (int i = 0; i < BUNDLE; ++i)
+            old_next[i] = *reinterpret_cast<const Raw*>(state_src_base + int64_t(vbase + v_next + i * ROWS_PER_ITER) * K + k_col);
+        }
+        #pragma unroll
+        for (int i = 0; i < BUNDLE; ++i) {
+          float4 res = make_float4(fmaf(old_cur[i].x, decay, delta[i].x), fmaf(old_cur[i].y, decay, delta[i].y),
+                                   fmaf(old_cur[i].z, decay, delta[i].z), fmaf(old_cur[i].w, decay, delta[i].w));
+          if constexpr (Residual) {
+            const float4 c = corr[i].sum();
+            res.x += c.x; res.y += c.y; res.z += c.z; res.w += c.w;
+          }
+          uint4 out_u4;
+          __builtin_memcpy(&out_u4, &res, sizeof(out_u4));
+          __stcs(reinterpret_cast<uint4*>(state_dst_base + int64_t(vbase + v_pass + i * ROWS_PER_ITER) * K + k_col), out_u4);
+          if (pass + 1 < PASSES) old_cur[i] = old_next[i];
+        }
+      } else {
+        float4 d0[BUNDLE] = {}, d1[BUNDLE] = {};
+        CommitCorrection c0[Residual ? BUNDLE : 1] = {}, c1[Residual ? BUNDLE : 1] = {};
+        #pragma unroll 4
+        for (int t = 0; t < length; ++t) {
+          const Key* kp = k_full + t * K + k_col;
+          const float4 kv0 = commit_key4(kp), kv1 = commit_key4(kp + 4);
+          float4 kr0, kr1;
+          if constexpr (Residual) {
+            kr0 = commit_key4(kp + CAP * K);
+            kr1 = commit_key4(kp + CAP * K + 4);
+          }
+          #pragma unroll
+          for (int i = 0; i < BUNDLE; ++i) {
+            const int vr = v_pass + i * ROWS_PER_ITER;
+            const float dw = d_w[t * TILE_V + vr];
+            fast_commit_accumulate4(d0[i], kv0, dw);
+            fast_commit_accumulate4(d1[i], kv1, dw);
+            if constexpr (Residual) {
+              const float drw = dr_w[t * TILE_V + vr];
+              c0[i].accumulate(kv0, kr0, dw, drw);
+              c1[i].accumulate(kv1, kr1, dw, drw);
+            }
+          }
+        }
+        Raw old_next[BUNDLE];
+        if (pass + 1 < PASSES) {
+          const int v_next = v_lane + (pass + 1) * BUNDLE * ROWS_PER_ITER;
+          #pragma unroll
+          for (int i = 0; i < BUNDLE; ++i)
+            old_next[i] = *reinterpret_cast<const Raw*>(state_src_base + int64_t(vbase + v_next + i * ROWS_PER_ITER) * K + k_col);
+        }
+        #pragma unroll
+        for (int i = 0; i < BUNDLE; ++i) {
+          float old_f[8];
+          load_bf16x8(&old_cur[i], old_f);
+          float o[8] = {
+              fmaf(old_f[0], decay, d0[i].x), fmaf(old_f[1], decay, d0[i].y),
+              fmaf(old_f[2], decay, d0[i].z), fmaf(old_f[3], decay, d0[i].w),
+              fmaf(old_f[4], decay, d1[i].x), fmaf(old_f[5], decay, d1[i].y),
+              fmaf(old_f[6], decay, d1[i].z), fmaf(old_f[7], decay, d1[i].w)};
+          if constexpr (Residual) {
+            const float4 lo = c0[i].sum(), hi = c1[i].sum();
+            o[0] += lo.x; o[1] += lo.y; o[2] += lo.z; o[3] += lo.w;
+            o[4] += hi.x; o[5] += hi.y; o[6] += hi.z; o[7] += hi.w;
+          }
+          __stcs(reinterpret_cast<uint4*>(state_dst_base + int64_t(vbase + v_pass + i * ROWS_PER_ITER) * K + k_col),
+                 make_uint4(pack_bf16x2(o[0], o[1]), pack_bf16x2(o[2], o[3]),
+                            pack_bf16x2(o[4], o[5]), pack_bf16x2(o[6], o[7])));
+          if (pass + 1 < PASSES) old_cur[i] = old_next[i];
+        }
+      }
+    }
+    if constexpr (Tracking && !StageBoth) {
+      if (phase == 0 && do_fold) __syncthreads();
+    }
+  }
+#endif
+}
+
+template <class S, int K, int V, int TILE_V, bool I32, bool I8_FLAG, bool Residual>
+inline void launch_sglang_fma_commit_tracking(CommitTrackLite q, dim3 grid, bool tracking, hggcStream_t stream) {
+  if (tracking) sglang_fma_commit_kernel<S, K, V, TILE_V, I32, I8_FLAG, Residual, true><<<grid, 128, 0, stream>>>(q);
+  else sglang_fma_commit_kernel<S, K, V, TILE_V, I32, I8_FLAG, Residual, false><<<grid, 128, 0, stream>>>(q);
+}
+template <class S, int K, int V, int TILE_V, bool I32, bool I8_FLAG>
+inline void launch_sglang_fma_commit_residual(CommitTrackLite q, dim3 grid, bool residual, bool tracking, hggcStream_t stream) {
+  if (residual) launch_sglang_fma_commit_tracking<S, K, V, TILE_V, I32, I8_FLAG, true>(q, grid, tracking, stream);
+  else launch_sglang_fma_commit_tracking<S, K, V, TILE_V, I32, I8_FLAG, false>(q, grid, tracking, stream);
+}
+template <class S, int K, int V, int TILE_V, bool I32>
+inline void launch_sglang_fma_commit_flag(CommitTrackLite q, dim3 grid, bool i8, bool residual, bool tracking, hggcStream_t stream) {
+  if (i8) launch_sglang_fma_commit_residual<S, K, V, TILE_V, I32, true>(q, grid, residual, tracking, stream);
+  else launch_sglang_fma_commit_residual<S, K, V, TILE_V, I32, false>(q, grid, residual, tracking, stream);
+}
+template <class S, int K, int V, int TILE_V>
+inline void launch_sglang_fma_commit_index(CommitTrackLite q, dim3 grid, bool i32, bool i8, bool residual, bool tracking, hggcStream_t stream) {
+  if (i32) launch_sglang_fma_commit_flag<S, K, V, TILE_V, true>(q, grid, i8, residual, tracking, stream);
+  else launch_sglang_fma_commit_flag<S, K, V, TILE_V, false>(q, grid, i8, residual, tracking, stream);
+}
+
+template <class S, int K, int V, int TILE_V, bool I32, bool I8_FLAG, bool Residual, bool Tracking, int ROWS_PER_CTA = 1, bool CursorStep = false, bool PipeOld = false>
+__global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLite q, int batch = 0) {
+#if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ >= 150
+  CommitLite& p = q.base;
+  constexpr int CAP = 16, KP = K + 8, VP = TILE_V + 8;
+  constexpr int SUB_V = (TILE_V == 64) ? 32 : TILE_V;
+  constexpr int SUB_PASSES = TILE_V / SUB_V;
+  constexpr int K8 = K / 8, DE = TILE_V / 8, K_TILES = K / 64, GROUPS = ((SUB_V / 16) * (K / 16)) / 4;
+  constexpr int E = sizeof(uint4) / sizeof(S);
+  constexpr int V_ELEMS = (SUB_V * K) / (E * 128);
+  constexpr bool KEEP_OLD = Tracking && (sizeof(S) == 2 || TILE_V == 32);
+  constexpr bool PIPE_OLD = PipeOld && !KEEP_OLD && !Tracking && (SUB_PASSES > 1);
+  constexpr int ROW_THREADS = K / 4, RGROUPS = 128 / ROW_THREADS, V_ITERS = 16 / RGROUPS, V_STEPS = TILE_V / 16;
+  static_assert((K == 64 && V == 64) || (K == 128 && V == 128));
+  static_assert(TILE_V == 32 || TILE_V == 64);
+  static_assert(15 * VP + TILE_V - 1 < CAP * VP && 15 * KP + K - 1 < CAP * KP);
+  constexpr bool ONE_PASS_64_ALIAS = (K == 64 && TILE_V == 64 && !Residual && !Tracking && sizeof(S) == 2);
+  constexpr bool ALIAS_KEYS_DELTA = ((K == 128) && (Residual || Tracking)) || (K == 64 && !Tracking && !ONE_PASS_64_ALIAS);
+  constexpr int KEY_SLOTS = Residual ? 2 * CAP * KP : CAP * KP;
+  constexpr size_t KEY_BYTES = sizeof(BF) * KEY_SLOTS;
+  constexpr size_t HI_BYTES = sizeof(BF) * CAP * VP;
+  constexpr size_t DELTA_BYTES = ONE_PASS_64_ALIAS ? sizeof(float) * TILE_V * K : sizeof(float) * SUB_V * K;
+  constexpr size_t ALIAS_MIN_BYTES = KEY_BYTES + 2 * HI_BYTES;
+  constexpr size_t BUF_U4 = ONE_PASS_64_ALIAS
+      ? (((DELTA_BYTES > ALIAS_MIN_BYTES ? DELTA_BYTES : ALIAS_MIN_BYTES) + 15) / 16)
+      : (ALIAS_KEYS_DELTA ? (((KEY_BYTES > DELTA_BYTES ? KEY_BYTES : DELTA_BYTES) + 15) / 16)
+                          : ((DELTA_BYTES + 15) / 16));
+  union SharedCommit {
+    struct {
+      __align__(32) uint4 buf[ONE_PASS_64_ALIAS ? 1 : BUF_U4];
+      __align__(32) BF keys_sep[(ALIAS_KEYS_DELTA || ONE_PASS_64_ALIAS) ? 1 : KEY_SLOTS];
+      __align__(32) BF hi[ONE_PASS_64_ALIAS ? 1 : CAP * VP];
+      __align__(32) BF lo[ONE_PASS_64_ALIAS ? 1 : CAP * VP];
+    } std_mem;
+    __align__(32) uint4 alias_buf[ONE_PASS_64_ALIAS ? BUF_U4 : 1];
+  };
+  __shared__ SharedCommit smem;
+  static_assert(!ONE_PASS_64_ALIAS || sizeof(smem) == 16384);
+  BF* const keys = ONE_PASS_64_ALIAS
+      ? reinterpret_cast<BF*>(smem.alias_buf)
+      : (ALIAS_KEYS_DELTA ? reinterpret_cast<BF*>(smem.std_mem.buf) : smem.std_mem.keys_sep);
+  BF* const key_residual = keys + CAP * KP;
+  BF* const hi = ONE_PASS_64_ALIAS ? (keys + CAP * KP) : smem.std_mem.hi;
+  BF* const lo = ONE_PASS_64_ALIAS ? (hi + CAP * VP) : smem.std_mem.lo;
+  float* const delta_smem = reinterpret_cast<float*>(ONE_PASS_64_ALIAS ? smem.alias_buf : smem.std_mem.buf);
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int64_t head = blockIdx.z;
+  const int vbase = blockIdx.x * TILE_V;
+  const int layer = head / p.value_heads, hv = head % p.value_heads;
+  const int h = hv / (p.value_heads / p.heads);
+
+  // Small FP32 folds already scan one row per lane. Keep the cursor with that
+  // lane so each active row needs no second dependent lookup after the ballot.
+  constexpr bool REUSE_FOLD_META = ROWS_PER_CTA > 1 && I32 && I8_FLAG && !Tracking &&
+      !CursorStep && !Residual && !PipeOld && K == 64 && TILE_V == 64 && std::is_same_v<S, float>;
+  int lane_slot = 0, lane_replay = 0, lane_pos = 0, lane_base = 0;
+  uint32_t row_mask = 1u;
+  if constexpr (ROWS_PER_CTA > 1) {
+    bool active_r = false;
+    if (lane < ROWS_PER_CTA) {
+      const int r = int(blockIdx.y) + lane * int(gridDim.y);
+      if (r < batch) {
+        const int64_t sl = meta_index<I32>(p.slots, r);
+        if constexpr (REUSE_FOLD_META) {
+          lane_slot = static_cast<int>(sl);
+          lane_replay = static_cast<int>(meta_index<I32>(p.replay, r));
+          if (sl > p.null_slot) {
+            const bool valid = sl >= 0 && sl < p.state_slots &&
+                               lane_replay >= 0 && lane_replay < p.replay_slots;
+            assert(valid);
+            if (valid) {
+              active_r = fold_enabled<I8_FLAG>(p.flush, lane_replay);
+              lane_pos = static_cast<int>(meta_index<I32>(p.wp, lane_replay));
+              lane_base = static_cast<int>(meta_index<I32>(p.base, lane_replay));
+            }
+          }
+        } else if (sl > p.null_slot) {
+          const int64_t rp = meta_index<I32>(p.replay, r);
+          assert(sl >= 0 && sl < p.state_slots && rp >= 0 && rp < p.replay_slots);
+          bool fld = false;
+          if constexpr (CursorStep) {
+            const int acc = static_cast<int>(meta_index<I32>(q.accepted, r));
+            const int pos = static_cast<int>(meta_index<I32>(p.wp, rp));
+            const bool fl0 = fold_enabled<I8_FLAG>(p.flush, rp);
+            fld = (fl0 ? acc : pos + acc) > q.flush_threshold;
+          } else {
+            fld = fold_enabled<I8_FLAG>(p.flush, rp);
+          }
+          const int64_t trg = Tracking ? meta_index<I32>(q.track, r) : p.null_slot;
+          const int64_t stp = Tracking ? meta_index<I32>(q.steps, r) : -1;
+          const bool trk = Tracking && trg > p.null_slot && stp >= 0;
+          if (fld || trk) active_r = true;
+        }
+      }
+    }
+    row_mask = __ballot_sync(0xffffffffu, active_r);
+    if (row_mask == 0) return;
+  }
+
+  while (row_mask) {
+    const int r_off = ROWS_PER_CTA == 1 ? 0 : (__ffs(row_mask) - 1);
+    row_mask &= row_mask - 1;
+    const int64_t row = ROWS_PER_CTA == 1 ? int64_t(blockIdx.y) : int64_t(int(blockIdx.y) + r_off * int(gridDim.y));
+    do {
+      const int64_t slot = REUSE_FOLD_META ? __shfl_sync(0xffffffffu, lane_slot, r_off)
+                                           : meta_index<I32>(p.slots, row);
+      const int64_t replay = REUSE_FOLD_META ? __shfl_sync(0xffffffffu, lane_replay, r_off)
+                                             : meta_index<I32>(p.replay, row);
+      if (slot <= p.null_slot) break;
+      assert(slot >= 0 && slot < p.state_slots && replay >= 0 && replay < p.replay_slots);
+      int n_val, base_val;
+      bool fold;
+      if constexpr (REUSE_FOLD_META) {
+        fold = true;
+        n_val = __shfl_sync(0xffffffffu, lane_pos, r_off);
+        assert(n_val >= 0 && n_val <= p.capacity);
+        base_val = physical_base(__shfl_sync(0xffffffffu, lane_base, r_off), p.capacity, p.extended_base);
+      } else if constexpr (CursorStep) {
+        const int accepted_c = static_cast<int>(meta_index<I32>(q.accepted, row));
+        const int pos_c = static_cast<int>(meta_index<I32>(p.wp, replay));
+        const int b0 = physical_base(meta_index<I32>(p.base, replay), p.capacity, p.extended_base);
+        const bool fl0 = fold_enabled<I8_FLAG>(p.flush, replay);
+        assert(accepted_c >= 0 && accepted_c <= q.max_steps && pos_c >= 0 && pos_c <= p.capacity &&
+               b0 >= 0 && b0 < p.capacity);
+        n_val = fl0 ? accepted_c : pos_c + accepted_c;
+        assert(n_val <= p.capacity);
+        base_val = (fl0 && accepted_c > 0) ? ((b0 + pos_c) & (p.capacity - 1)) : b0;
+        fold = n_val > q.flush_threshold;
+      } else {
+        fold = fold_enabled<I8_FLAG>(p.flush, replay);
+        const int64_t n_raw = meta_index<I32>(p.wp, replay);
+        assert(n_raw >= 0 && n_raw <= p.capacity);
+        n_val = static_cast<int>(n_raw);
+        base_val = physical_base(meta_index<I32>(p.base, replay), p.capacity, p.extended_base);
+      }
+      const int64_t target = Tracking ? meta_index<I32>(q.track, row) : p.null_slot;
+      const int64_t step = Tracking ? meta_index<I32>(q.steps, row) : -1;
+      const bool track = Tracking && target > p.null_slot && step >= 0;
+      if (!fold && !track) break;
+      const int n = n_val;
+      const int base = base_val;
+      const int64_t accepted_raw = track ? meta_index<I32>(q.accepted, row) : 0;
+      assert(accepted_raw >= 0 && accepted_raw <= p.capacity);
+      const int accepted = static_cast<int>(accepted_raw);
+      const int64_t track_length = track ? int64_t(n) - accepted + step + 1 : 0;
+      assert(!track || (step < p.capacity && target >= 0 && target < p.state_slots));
+      assert(track_length >= 0 && track_length <= p.capacity);
+      const int nt = static_cast<int>(track_length);
+      const bool do_fold = fold && n > 0 && !(track && target == slot);
+      const bool do_track_copy = track && nt == 0 && target != slot;
+      const bool do_track_mm = track && nt > 0;
+      if (!do_fold && !do_track_copy && !do_track_mm) break;
+
+      using Raw = typename std::conditional<sizeof(S) == 4, uint4, uint2>::type;
+      const int64_t state_head_off = layer * p.state.stride[0] + int64_t(hv) * p.value_dim * K;
+      const S* const state_src_base = static_cast<const S*>(p.state.data) + state_head_off + slot * p.state.stride[1];
+      if constexpr (Tracking) {
+        if (do_track_copy) {
+          S* const track_dst = static_cast<S*>(p.state.data) + state_head_off + target * p.state.stride[1];
+          #pragma unroll
+          for (int s = 0; s < V_STEPS; ++s) {
+            #pragma unroll
+            for (int j = 0; j < V_ITERS; ++j) {
+              const int v = vbase + s * 16 + j * RGROUPS + tid / ROW_THREADS, k = (tid % ROW_THREADS) * 4;
+              const int64_t off = int64_t(v) * K + k;
+              __stcs(reinterpret_cast<Raw*>(track_dst + off), *reinterpret_cast<const Raw*>(state_src_base + off));
+            }
+          }
+          if (!do_fold) break;
+        }
+      }
+
+      const int count = max(do_fold ? n : 0, do_track_mm ? nt : 0);
+      if (count == 0) break;
+
+      {
+        const uint4 zero = make_uint4(0, 0, 0, 0);
+        #pragma unroll
+        for (int i = 0; i < CAP * K / (8 * 128); ++i) {
+          const int x = tid + i * 128, t = x / K8, k = (x % K8) * 8;
+          uint4 key = zero, extra = zero;
+          if (t < count) {
+            const int phys = (base + t) & (p.capacity - 1);
+            key = *reinterpret_cast<const uint4*>(static_cast<const BF*>(p.keys.data) +
+                ring_offset(p.keys, layer, replay, h, phys, K, k, p.capacity));
+            if constexpr (Residual)
+              extra = *reinterpret_cast<const uint4*>(static_cast<const BF*>(p.kr.data) +
+                  ring_offset(p.kr, layer, replay, h, phys, K, k, p.capacity));
+          }
+          *reinterpret_cast<uint4*>(keys + t * KP + k) = key;
+          if constexpr (Residual) *reinterpret_cast<uint4*>(key_residual + t * KP + k) = extra;
+        }
+      }
+      uint4 old_kept[KEEP_OLD ? SUB_PASSES * V_ELEMS : (PIPE_OLD ? V_ELEMS : 1)];
+      if constexpr (KEEP_OLD) {
+        #pragma unroll
+        for (int sub = 0; sub < SUB_PASSES; ++sub) {
+          const int vbase_sub = vbase + sub * SUB_V;
+          #pragma unroll
+          for (int j = 0; j < V_ELEMS; ++j) {
+            const int u = j * 128 + tid;
+            old_kept[sub * V_ELEMS + j] = reinterpret_cast<const uint4*>(state_src_base + int64_t(vbase_sub) * K)[u];
+          }
+        }
+      } else if constexpr (PIPE_OLD) {
+        #pragma unroll
+        for (int j = 0; j < V_ELEMS; ++j) {
+          const int u = j * 128 + tid;
+          old_kept[j] = reinterpret_cast<const uint4*>(state_src_base + int64_t(vbase) * K)[u];
+        }
+      }
+      using KeyTile = awmma::fragment<awmma::matrix_b, 16, 16, 16, BF, awmma::row_major>;
+      KeyTile cached_keys[ONE_PASS_64_ALIAS ? 1 : K_TILES], cached_kr[(Residual && !ONE_PASS_64_ALIAS) ? K_TILES : 1];
+      if constexpr (Tracking || ALIAS_KEYS_DELTA) {
+        __syncthreads();
+        #pragma unroll
+        for (int kt_i = 0; kt_i < K_TILES; ++kt_i) {
+          const int kt = (warp + kt_i * 4) * 16;
+          awmma::load_matrix_sync(cached_keys[kt_i], keys + kt, KP);
+          if constexpr (Residual) awmma::load_matrix_sync(cached_kr[kt_i], key_residual + kt, KP);
+        }
+      }
+
+      const int dt = tid >> 3, dv = (tid & 7) * DE;
+      constexpr int PHASES = Tracking ? 2 : 1;
+      #pragma unroll 1
+      for (int phase = 0; phase < PHASES; ++phase) {
+        const bool active = Tracking ? (phase == 0 ? do_track_mm : do_fold) : do_fold;
+        if (!active) continue;
+        const int length = Tracking ? (phase == 0 ? nt : n) : n;
+        const int64_t dst_slot = Tracking ? (phase == 0 ? target : slot) : slot;
+        constexpr bool EARLY_OLD = K == 64 && TILE_V == 64 && sizeof(S) == 4 && !Residual && !Tracking && !KEEP_OLD && !PIPE_OLD;
+        uint4 old_sub[(KEEP_OLD || PIPE_OLD || ONE_PASS_64_ALIAS) ? 1 : V_ELEMS];
+        if constexpr (EARLY_OLD) {
+          #pragma unroll
+          for (int j = 0; j < V_ELEMS; ++j) {
+            const int u = j * 128 + tid;
+            old_sub[j] = reinterpret_cast<const uint4*>(state_src_base + int64_t(vbase) * K)[u];
+          }
+        }
+        const int t_gate = length - 1 - lane;
+        const float gate = t_gate >= 0 ? read<float>(p.g, layer * p.g.stride[0] +
+            replay * p.g.stride[1] + int64_t(hv) * p.capacity +
+            ((base + t_gate) & (p.capacity - 1))) : 0.f;
+        const float prefix = warp_inclusive_sum(gate, lane);
+        const float previous = __shfl_up_sync(0xffffffffu, prefix, 1);
+        const float total = __shfl_sync(0xffffffffu, prefix, 31);
+        const float weight = t_gate >= 0 ? expf(lane == 0 ? 0.f : previous) : 0.f;
+        const float decay = expf(total);
+        const float w = __shfl_sync(0xffffffffu, weight, (length - 1 - dt) & 31);
+
+        alignas(16) BF hi_pack[DE] = {}, lo_pack[DE] = {};
+        if (dt < length) {
+          float u[DE];
+          const int phys = (base + dt) & (p.capacity - 1);
+          if constexpr (DE == 8)
+            load_bf16x8(static_cast<const BF*>(p.d.data) +
+                ring_offset(p.d, layer, replay, hv, phys, p.value_dim, vbase + dv, p.capacity), u);
+          else
+            load_bf16x4(static_cast<const BF*>(p.d.data) +
+                ring_offset(p.d, layer, replay, hv, phys, p.value_dim, vbase + dv, p.capacity), u);
+          if constexpr (Residual) {
+            float r[DE];
+            if constexpr (DE == 8)
+              load_bf16x8(static_cast<const BF*>(p.dr.data) +
+                  ring_offset(p.dr, layer, replay, hv, phys, p.value_dim, vbase + dv, p.capacity), r);
+            else
+              load_bf16x4(static_cast<const BF*>(p.dr.data) +
+                  ring_offset(p.dr, layer, replay, hv, phys, p.value_dim, vbase + dv, p.capacity), r);
+            #pragma unroll
+            for (int e = 0; e < DE; ++e) {
+              const float su = u[e] * w;
+              const BF bhi = BF(su);
+              hi_pack[e] = bhi;
+              lo_pack[e] = BF((su - float(bhi)) + r[e] * w);
+            }
+          } else {
+            #pragma unroll
+            for (int e = 0; e < DE; ++e) {
+              const float scaled = u[e] * w;
+              const BF bhi = BF(scaled);
+              hi_pack[e] = bhi;
+              lo_pack[e] = BF(scaled - float(bhi));
+            }
+          }
+        }
+        using PackVec = typename std::conditional<DE == 8, uint4, uint2>::type;
+        *reinterpret_cast<PackVec*>(hi + dt * VP + dv) = *reinterpret_cast<const PackVec*>(hi_pack);
+        *reinterpret_cast<PackVec*>(lo + dt * VP + dv) = *reinterpret_cast<const PackVec*>(lo_pack);
+        __syncthreads();
+
+        S* const state_dst_base = static_cast<S*>(p.state.data) + state_head_off + dst_slot * p.state.stride[1];
+        if constexpr (ONE_PASS_64_ALIAS) {
+          awmma::fragment<awmma::matrix_a, 16, 16, 16, BF, awmma::col_major> a_hi, a_lo;
+          awmma::load_matrix_sync(a_hi, hi + warp * 16, VP);
+          awmma::load_matrix_sync(a_lo, lo + warp * 16, VP);
+          KeyTile b_k[4];
+          #pragma unroll
+          for (int ki = 0; ki < 4; ++ki) {
+            awmma::load_matrix_sync(b_k[ki], keys + ki * 16, KP);
+          }
+          __syncthreads();
+          #pragma unroll
+          for (int ki = 0; ki < 4; ++ki) {
+            awmma::fragment<awmma::accumulator, 16, 16, 16, float> delta;
+            awmma::fill_fragment(delta, 0.f);
+            awmma::mma_sync(delta, a_hi, b_k[ki], delta);
+            awmma::mma_sync(delta, a_lo, b_k[ki], delta);
+            awmma::store_matrix_sync(delta_smem + (warp * 16) * K + ki * 16, delta, K, awmma::mem_row_major);
+          }
+          __syncthreads();
+          constexpr int V_ELEMS_ALL = (TILE_V * K) / (E * 128);
+          constexpr int CHUNK = V_ELEMS_ALL > 4 ? 4 : V_ELEMS_ALL;
+          #pragma unroll
+          for (int base_j = 0; base_j < V_ELEMS_ALL; base_j += CHUNK) {
+            uint4 old_c[CHUNK];
+            #pragma unroll
+            for (int jj = 0; jj < CHUNK; ++jj) {
+              const int u = (base_j + jj) * 128 + tid;
+              old_c[jj] = reinterpret_cast<const uint4*>(state_src_base + int64_t(vbase) * K)[u];
+            }
+            #pragma unroll
+            for (int jj = 0; jj < CHUNK; ++jj) {
+              const int u = (base_j + jj) * 128 + tid;
+              const int ebase = u * E;
+              const uint4 old_j = old_c[jj];
+              if constexpr (std::is_same_v<S, float>) {
+                const float* oldp = reinterpret_cast<const float*>(&old_j);
+                const float4 dv4 = *reinterpret_cast<const float4*>(delta_smem + ebase);
+                const float4 res = make_float4(
+                    fmaf(oldp[0], decay, dv4.x), fmaf(oldp[1], decay, dv4.y),
+                    fmaf(oldp[2], decay, dv4.z), fmaf(oldp[3], decay, dv4.w));
+                uint4 out_u4;
+                __builtin_memcpy(&out_u4, &res, sizeof(out_u4));
+                __stcs(reinterpret_cast<uint4*>(state_dst_base + int64_t(vbase) * K) + u, out_u4);
+              } else {
+                const S* oldp = reinterpret_cast<const S*>(&old_j);
+                const float4 d0 = *reinterpret_cast<const float4*>(delta_smem + ebase);
+                const float4 d1 = *reinterpret_cast<const float4*>(delta_smem + ebase + 4);
+                S outp[8] = {
+                    S(fmaf(float(oldp[0]), decay, d0.x)), S(fmaf(float(oldp[1]), decay, d0.y)),
+                    S(fmaf(float(oldp[2]), decay, d0.z)), S(fmaf(float(oldp[3]), decay, d0.w)),
+                    S(fmaf(float(oldp[4]), decay, d1.x)), S(fmaf(float(oldp[5]), decay, d1.y)),
+                    S(fmaf(float(oldp[6]), decay, d1.z)), S(fmaf(float(oldp[7]), decay, d1.w))};
+                uint4 out_u4;
+                __builtin_memcpy(&out_u4, outp, sizeof(out_u4));
+                __stcs(reinterpret_cast<uint4*>(state_dst_base + int64_t(vbase) * K) + u, out_u4);
+              }
+            }
+          }
+        } else {
+        if constexpr (!Tracking && !ALIAS_KEYS_DELTA) {
+          #pragma unroll
+          for (int kt_i = 0; kt_i < K_TILES; ++kt_i) {
+            const int kt = (warp + kt_i * 4) * 16;
+            awmma::load_matrix_sync(cached_keys[kt_i], keys + kt, KP);
+            if constexpr (Residual) awmma::load_matrix_sync(cached_kr[kt_i], key_residual + kt, KP);
+          }
+        }
+        #pragma unroll
+        for (int sub = 0; sub < SUB_PASSES; ++sub) {
+          const int vbase_sub = vbase + sub * SUB_V;
+          if constexpr (!KEEP_OLD && !PIPE_OLD && !EARLY_OLD) {
+            if (sub == 0) {
+              #pragma unroll
+              for (int j = 0; j < V_ELEMS; ++j) {
+                const int u = j * 128 + tid;
+                old_sub[j] = reinterpret_cast<const uint4*>(state_src_base + int64_t(vbase) * K)[u];
+              }
+            }
+          }
+          #pragma unroll
+          for (int group = 0; group < GROUPS; ++group) {
+            const int tile = group * 4 + warp;
+            const int vt = (tile / (K / 16)) * 16, kt = (tile % (K / 16)) * 16;
+            const int k_slot = group & (K_TILES - 1);
+            awmma::fragment<awmma::matrix_a, 16, 16, 16, BF, awmma::col_major> a_hi, a_lo;
+            awmma::load_matrix_sync(a_hi, hi + sub * SUB_V + vt, VP);
+            awmma::load_matrix_sync(a_lo, lo + sub * SUB_V + vt, VP);
+            awmma::fragment<awmma::accumulator, 16, 16, 16, float> delta;
+            awmma::fill_fragment(delta, 0.f);
+            awmma::mma_sync(delta, a_hi, cached_keys[k_slot], delta);
+            awmma::mma_sync(delta, a_lo, cached_keys[k_slot], delta);
+            if constexpr (Residual) {
+              awmma::mma_sync(delta, a_hi, cached_kr[k_slot], delta);
+              awmma::mma_sync(delta, a_lo, cached_kr[k_slot], delta);
+            }
+            awmma::store_matrix_sync(delta_smem + vt * K + kt, delta, K, awmma::mem_row_major);
+          }
+          __syncthreads();
+
+          #pragma unroll
+          for (int j = 0; j < V_ELEMS; ++j) {
+            const int u = j * 128 + tid;
+            const int ebase = u * E;
+            const uint4 old_j = KEEP_OLD ? old_kept[sub * V_ELEMS + j] : (PIPE_OLD ? old_kept[j] : old_sub[(!KEEP_OLD && !PIPE_OLD) ? j : 0]);
+            if constexpr (std::is_same_v<S, float>) {
+              const float* oldp = reinterpret_cast<const float*>(&old_j);
+              const float4 dv4 = *reinterpret_cast<const float4*>(delta_smem + ebase);
+              const float4 res = make_float4(
+                  fmaf(oldp[0], decay, dv4.x), fmaf(oldp[1], decay, dv4.y),
+                  fmaf(oldp[2], decay, dv4.z), fmaf(oldp[3], decay, dv4.w));
+              uint4 out_u4;
+              __builtin_memcpy(&out_u4, &res, sizeof(out_u4));
+              __stcs(reinterpret_cast<uint4*>(state_dst_base + int64_t(vbase_sub) * K) + u, out_u4);
+            } else {
+              const S* oldp = reinterpret_cast<const S*>(&old_j);
+              const float4 d0 = *reinterpret_cast<const float4*>(delta_smem + ebase);
+              const float4 d1 = *reinterpret_cast<const float4*>(delta_smem + ebase + 4);
+              S outp[8] = {
+                  S(fmaf(float(oldp[0]), decay, d0.x)), S(fmaf(float(oldp[1]), decay, d0.y)),
+                  S(fmaf(float(oldp[2]), decay, d0.z)), S(fmaf(float(oldp[3]), decay, d0.w)),
+                  S(fmaf(float(oldp[4]), decay, d1.x)), S(fmaf(float(oldp[5]), decay, d1.y)),
+                  S(fmaf(float(oldp[6]), decay, d1.z)), S(fmaf(float(oldp[7]), decay, d1.w))};
+              uint4 out_u4;
+              __builtin_memcpy(&out_u4, outp, sizeof(out_u4));
+              __stcs(reinterpret_cast<uint4*>(state_dst_base + int64_t(vbase_sub) * K) + u, out_u4);
+            }
+          }
+          if constexpr (!KEEP_OLD && !PIPE_OLD) {
+            if (sub + 1 < SUB_PASSES) {
+              const int vbase_next = vbase + (sub + 1) * SUB_V;
+              #pragma unroll
+              for (int j = 0; j < V_ELEMS; ++j) {
+                const int u = j * 128 + tid;
+                old_sub[j] = reinterpret_cast<const uint4*>(state_src_base + int64_t(vbase_next) * K)[u];
+              }
+            }
+          }
+          if constexpr (PIPE_OLD) {
+            if (sub + 1 < SUB_PASSES) {
+              const int vbase_next = vbase + (sub + 1) * SUB_V;
+              #pragma unroll
+              for (int j = 0; j < V_ELEMS; ++j) {
+                const int u = j * 128 + tid;
+                old_kept[j] = reinterpret_cast<const uint4*>(state_src_base + int64_t(vbase_next) * K)[u];
+              }
+            }
+          }
+          if (sub + 1 < SUB_PASSES || (Tracking && phase == 0 && do_fold)) __syncthreads();
+        }
+        }
+      }
+    } while (false);
+    if constexpr (ROWS_PER_CTA > 1) {
+      if (row_mask) __syncthreads();
+    }
+  }
+#endif
+}
+
+template <class BF>
+__device__ __forceinline__ void load_bf16x2_ws(const BF* src, float (&out)[2]) {
+  const uint32_t raw = *reinterpret_cast<const uint32_t*>(src);
+  uint16_t b0 = static_cast<uint16_t>(raw & 0xffffu);
+  uint16_t b1 = static_cast<uint16_t>(raw >> 16);
+  BF f0, f1;
+  memcpy(&f0, &b0, 2);
+  memcpy(&f1, &b1, 2);
+  out[0] = float(f0);
+  out[1] = float(f1);
+}
+
+template <class S, int K, int V, int TILE_V, bool I32, bool I8_FLAG, bool Residual, bool Tracking, int ROWS_PER_CTA = 1, bool CursorStep = false>
+__global__ __launch_bounds__(128, 4) void sglang_ws_commit_kernel(CommitTrackLite q, int batch = 0) {
+#if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ >= 150
+  CommitLite& p = q.base;
+  constexpr int CAP = 16, KP = K + 8, VP = TILE_V + 8;
+  constexpr int K8 = K / 8, DE = TILE_V / 8, V_STEPS = TILE_V / 16, K_STEPS = K / 16;
+  constexpr int ROW_THREADS = K / 4, GROUPS = 128 / ROW_THREADS, V_ITERS = 16 / GROUPS;
+  static_assert((K == 64 && V == 64) || (K == 128 && V == 128));
+  static_assert(TILE_V == 16 || TILE_V == 32 || TILE_V == 64);
+  static_assert(std::is_same_v<S, float> || std::is_same_v<S, BF>);
+  __shared__ __align__(32) BF keys[CAP * KP];
+  __shared__ __align__(32) BF key_residual[Residual ? CAP * KP : 1];
+  __shared__ __align__(32) BF hi[CAP * VP];
+  __shared__ __align__(32) BF lo[CAP * VP];
+  __shared__ __align__(32) float ws_buf[4 * 16 * 16];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int64_t head = blockIdx.z;
+  const int vbase = blockIdx.x * TILE_V;
+  const int layer = head / p.value_heads, hv = head % p.value_heads;
+  const int h = hv / (p.value_heads / p.heads);
+
+  uint32_t row_mask = 1u;
+  if constexpr (ROWS_PER_CTA > 1) {
+    bool active_r = false;
+    if (lane < ROWS_PER_CTA) {
+      const int r = int(blockIdx.y) + lane * int(gridDim.y);
+      if (r < batch) {
+        const int64_t sl = meta_index<I32>(p.slots, r);
+        if (sl > p.null_slot) {
+          const int64_t rp = meta_index<I32>(p.replay, r);
+          assert(sl >= 0 && sl < p.state_slots && rp >= 0 && rp < p.replay_slots);
+          bool fld = false;
+          if constexpr (CursorStep) {
+            const int acc = static_cast<int>(meta_index<I32>(q.accepted, r));
+            const int pos = static_cast<int>(meta_index<I32>(p.wp, rp));
+            const bool fl0 = fold_enabled<I8_FLAG>(p.flush, rp);
+            fld = (fl0 ? acc : pos + acc) > q.flush_threshold;
+          } else {
+            fld = fold_enabled<I8_FLAG>(p.flush, rp);
+          }
+          const int64_t trg = Tracking ? meta_index<I32>(q.track, r) : p.null_slot;
+          const int64_t stp = Tracking ? meta_index<I32>(q.steps, r) : -1;
+          const bool trk = Tracking && trg > p.null_slot && stp >= 0;
+          if (fld || trk) active_r = true;
+        }
+      }
+    }
+    row_mask = __ballot_sync(0xffffffffu, active_r);
+    if (row_mask == 0) return;
+  }
+
+  while (row_mask) {
+    const int r_off = ROWS_PER_CTA == 1 ? 0 : (__ffs(row_mask) - 1);
+    row_mask &= row_mask - 1;
+    const int64_t row = ROWS_PER_CTA == 1 ? int64_t(blockIdx.y) : int64_t(int(blockIdx.y) + r_off * int(gridDim.y));
+    do {
+      const int64_t slot = meta_index<I32>(p.slots, row), replay = meta_index<I32>(p.replay, row);
+      if (slot <= p.null_slot) break;
+      assert(slot >= 0 && slot < p.state_slots && replay >= 0 && replay < p.replay_slots);
+      int n_val, base_val;
+      bool fold;
+      if constexpr (CursorStep) {
+        const int accepted_c = static_cast<int>(meta_index<I32>(q.accepted, row));
+        const int pos_c = static_cast<int>(meta_index<I32>(p.wp, replay));
+        const int b0 = physical_base(meta_index<I32>(p.base, replay), p.capacity, p.extended_base);
+        const bool fl0 = fold_enabled<I8_FLAG>(p.flush, replay);
+        assert(accepted_c >= 0 && accepted_c <= q.max_steps && pos_c >= 0 && pos_c <= p.capacity &&
+               b0 >= 0 && b0 < p.capacity);
+        n_val = fl0 ? accepted_c : pos_c + accepted_c;
+        assert(n_val <= p.capacity);
+        base_val = (fl0 && accepted_c > 0) ? ((b0 + pos_c) & (p.capacity - 1)) : b0;
+        fold = n_val > q.flush_threshold;
+      } else {
+        fold = fold_enabled<I8_FLAG>(p.flush, replay);
+        const int64_t n_raw = meta_index<I32>(p.wp, replay);
+        assert(n_raw >= 0 && n_raw <= p.capacity);
+        n_val = static_cast<int>(n_raw);
+        base_val = physical_base(meta_index<I32>(p.base, replay), p.capacity, p.extended_base);
+      }
+      const int64_t target = Tracking ? meta_index<I32>(q.track, row) : p.null_slot;
+      const int64_t step = Tracking ? meta_index<I32>(q.steps, row) : -1;
+      const bool track = Tracking && target > p.null_slot && step >= 0;
+      if (!fold && !track) break;
+      const int n = n_val, base = base_val;
+      const int64_t accepted_raw = track ? meta_index<I32>(q.accepted, row) : 0;
+      assert(accepted_raw >= 0 && accepted_raw <= p.capacity);
+      const int accepted = static_cast<int>(accepted_raw);
+      const int64_t track_length = track ? int64_t(n) - accepted + step + 1 : 0;
+      assert(!track || (step < p.capacity && target >= 0 && target < p.state_slots));
+      assert(track_length >= 0 && track_length <= p.capacity);
+      const int nt = static_cast<int>(track_length);
+      const bool do_fold = fold && n > 0 && !(track && target == slot);
+      const bool do_track_copy = track && nt == 0 && target != slot;
+      const bool do_track_mm = track && nt > 0;
+      if (!do_fold && !do_track_copy && !do_track_mm) break;
+
+      using Raw = typename std::conditional<sizeof(S) == 4, uint4, uint2>::type;
+      const int64_t state_head_off = layer * p.state.stride[0] + int64_t(hv) * p.value_dim * K;
+      const S* const state_src_base = static_cast<const S*>(p.state.data) + state_head_off + slot * p.state.stride[1];
+      if constexpr (Tracking) {
+        if (do_track_copy) {
+          S* const track_dst = static_cast<S*>(p.state.data) + state_head_off + target * p.state.stride[1];
+          #pragma unroll
+          for (int s = 0; s < V_STEPS; ++s) {
+            #pragma unroll
+            for (int j = 0; j < V_ITERS; ++j) {
+              const int v = vbase + s * 16 + j * GROUPS + tid / ROW_THREADS, k = (tid % ROW_THREADS) * 4;
+              const int64_t off = int64_t(v) * K + k;
+              __stcs(reinterpret_cast<Raw*>(track_dst + off), *reinterpret_cast<const Raw*>(state_src_base + off));
+            }
+          }
+          if (!do_fold) break;
+        }
+      }
+
+      const int count = max(do_fold ? n : 0, do_track_mm ? nt : 0);
+      if (count == 0) break;
+
+      const int s = (V_STEPS == 4) ? warp : ((V_STEPS == 2) ? (warp & 1) : 0);
+      const int vt = s * 16;
+      const int kh_start = (V_STEPS == 4) ? 0 : ((V_STEPS == 2) ? (warp >> 1) : warp);
+      const int kh_step = (V_STEPS == 4) ? 1 : ((V_STEPS == 2) ? 2 : 4);
+      const int sr = lane >> 2, sc4 = (lane & 3) * 4;
+
+      {
+        const uint4 zero = make_uint4(0, 0, 0, 0);
+        #pragma unroll
+        for (int i = 0; i < CAP * K / (8 * 128); ++i) {
+          const int x = tid + i * 128, t = x / K8, k = (x % K8) * 8;
+          uint4 key = zero, extra = zero;
+          if (t < count) {
+            const int phys = (base + t) & (p.capacity - 1);
+            key = *reinterpret_cast<const uint4*>(static_cast<const BF*>(p.keys.data) +
+                ring_offset(p.keys, layer, replay, h, phys, K, k, p.capacity));
+            if constexpr (Residual)
+              extra = *reinterpret_cast<const uint4*>(static_cast<const BF*>(p.kr.data) +
+                  ring_offset(p.kr, layer, replay, h, phys, K, k, p.capacity));
+          }
+          *reinterpret_cast<uint4*>(keys + t * KP + k) = key;
+          if constexpr (Residual) *reinterpret_cast<uint4*>(key_residual + t * KP + k) = extra;
+        }
+      }
+
+      const int dt = tid >> 3, dv = (tid & 7) * DE;
+      float u_cached[Tracking ? DE : 1] = {};
+      if constexpr (Tracking) {
+        if (dt < count) {
+          const int phys = (base + dt) & (p.capacity - 1);
+          if constexpr (DE == 8)
+            load_bf16x8(static_cast<const BF*>(p.d.data) +
+                ring_offset(p.d, layer, replay, hv, phys, p.value_dim, vbase + dv, p.capacity), u_cached);
+          else if constexpr (DE == 4)
+            load_bf16x4(static_cast<const BF*>(p.d.data) +
+                ring_offset(p.d, layer, replay, hv, phys, p.value_dim, vbase + dv, p.capacity), u_cached);
+          else
+            load_bf16x2_ws(static_cast<const BF*>(p.d.data) +
+                ring_offset(p.d, layer, replay, hv, phys, p.value_dim, vbase + dv, p.capacity), u_cached);
+          if constexpr (Residual) {
+            float r[DE];
+            if constexpr (DE == 8)
+              load_bf16x8(static_cast<const BF*>(p.dr.data) +
+                  ring_offset(p.dr, layer, replay, hv, phys, p.value_dim, vbase + dv, p.capacity), r);
+            else if constexpr (DE == 4)
+              load_bf16x4(static_cast<const BF*>(p.dr.data) +
+                  ring_offset(p.dr, layer, replay, hv, phys, p.value_dim, vbase + dv, p.capacity), r);
+            else
+              load_bf16x2_ws(static_cast<const BF*>(p.dr.data) +
+                  ring_offset(p.dr, layer, replay, hv, phys, p.value_dim, vbase + dv, p.capacity), r);
+            #pragma unroll
+            for (int e = 0; e < DE; ++e) u_cached[e] += r[e];
+          }
+        }
+      }
+
+      constexpr int PHASES = Tracking ? 2 : 1;
+      #pragma unroll 1
+      for (int phase = 0; phase < PHASES; ++phase) {
+        const bool active = Tracking ? (phase == 0 ? do_track_mm : do_fold) : do_fold;
+        if (!active) continue;
+        const int length = Tracking ? (phase == 0 ? nt : n) : n;
+        const int64_t dst_slot = Tracking ? (phase == 0 ? target : slot) : slot;
+        const int t_gate = length - 1 - lane;
+        const float gate = t_gate >= 0 ? read<float>(p.g, layer * p.g.stride[0] +
+            replay * p.g.stride[1] + int64_t(hv) * p.capacity +
+            ((base + t_gate) & (p.capacity - 1))) : 0.f;
+        const float prefix = warp_inclusive_sum(gate, lane);
+        const float previous = __shfl_up_sync(0xffffffffu, prefix, 1);
+        const float total = __shfl_sync(0xffffffffu, prefix, 31);
+        const float weight = t_gate >= 0 ? expf(lane == 0 ? 0.f : previous) : 0.f;
+        const float decay = expf(total);
+        const float w = __shfl_sync(0xffffffffu, weight, (length - 1 - dt) & 31);
+
+        alignas(16) BF hi_pack[DE] = {}, lo_pack[DE] = {};
+        if (dt < length) {
+          float u[DE];
+          if constexpr (Tracking) {
+            #pragma unroll
+            for (int e = 0; e < DE; ++e) u[e] = u_cached[e];
+          } else {
+            const int phys = (base + dt) & (p.capacity - 1);
+            if constexpr (DE == 8)
+              load_bf16x8(static_cast<const BF*>(p.d.data) +
+                  ring_offset(p.d, layer, replay, hv, phys, p.value_dim, vbase + dv, p.capacity), u);
+            else if constexpr (DE == 4)
+              load_bf16x4(static_cast<const BF*>(p.d.data) +
+                  ring_offset(p.d, layer, replay, hv, phys, p.value_dim, vbase + dv, p.capacity), u);
+            else
+              load_bf16x2_ws(static_cast<const BF*>(p.d.data) +
+                  ring_offset(p.d, layer, replay, hv, phys, p.value_dim, vbase + dv, p.capacity), u);
+            if constexpr (Residual) {
+              float r[DE];
+              if constexpr (DE == 8)
+                load_bf16x8(static_cast<const BF*>(p.dr.data) +
+                    ring_offset(p.dr, layer, replay, hv, phys, p.value_dim, vbase + dv, p.capacity), r);
+              else if constexpr (DE == 4)
+                load_bf16x4(static_cast<const BF*>(p.dr.data) +
+                    ring_offset(p.dr, layer, replay, hv, phys, p.value_dim, vbase + dv, p.capacity), r);
+              else
+                load_bf16x2_ws(static_cast<const BF*>(p.dr.data) +
+                    ring_offset(p.dr, layer, replay, hv, phys, p.value_dim, vbase + dv, p.capacity), r);
+              #pragma unroll
+              for (int e = 0; e < DE; ++e) u[e] += r[e];
+            }
+          }
+          #pragma unroll
+          for (int e = 0; e < DE; ++e) {
+            const float scaled = u[e] * w;
+            const BF bhi = BF(scaled);
+            hi_pack[e] = bhi;
+            lo_pack[e] = BF(scaled - float(bhi));
+          }
+        }
+        using WsPackVec = typename std::conditional<DE == 8, uint4, typename std::conditional<DE == 4, uint2, uint32_t>::type>::type;
+        *reinterpret_cast<WsPackVec*>(hi + dt * VP + dv) = *reinterpret_cast<const WsPackVec*>(hi_pack);
+        *reinterpret_cast<WsPackVec*>(lo + dt * VP + dv) = *reinterpret_cast<const WsPackVec*>(lo_pack);
+        __syncthreads();
+
+        S* const state_dst_base = static_cast<S*>(p.state.data) + state_head_off + dst_slot * p.state.stride[1];
+        awmma::fragment<awmma::matrix_a, 16, 16, 16, BF, awmma::col_major> a_hi, a_lo;
+        awmma::load_matrix_sync(a_hi, hi + vt, VP);
+        awmma::load_matrix_sync(a_lo, lo + vt, VP);
+        Raw cur_old0 = *reinterpret_cast<const Raw*>(state_src_base + int64_t(vbase + vt + sr) * K + kh_start * 16 + sc4);
+        Raw cur_old1 = *reinterpret_cast<const Raw*>(state_src_base + int64_t(vbase + vt + sr + 8) * K + kh_start * 16 + sc4);
+        #pragma unroll
+        for (int kh = kh_start; kh < K_STEPS; kh += kh_step) {
+          const int kt = kh * 16;
+          Raw raw_old0 = cur_old0, raw_old1 = cur_old1;
+          awmma::fragment<awmma::matrix_b, 16, 16, 16, BF, awmma::row_major> b_hi;
+          awmma::fragment<awmma::accumulator, 16, 16, 16, float> delta;
+          awmma::fill_fragment(delta, 0.f);
+          awmma::load_matrix_sync(b_hi, keys + kt, KP);
+          awmma::mma_sync(delta, a_hi, b_hi, delta);
+          awmma::mma_sync(delta, a_lo, b_hi, delta);
+          if constexpr (Residual) {
+            awmma::load_matrix_sync(b_hi, key_residual + kt, KP);
+            awmma::mma_sync(delta, a_hi, b_hi, delta);
+            awmma::mma_sync(delta, a_lo, b_hi, delta);
+          }
+          if (kh + kh_step < K_STEPS) {
+            const int nkt = (kh + kh_step) * 16;
+            cur_old0 = *reinterpret_cast<const Raw*>(state_src_base + int64_t(vbase + vt + sr) * K + nkt + sc4);
+            cur_old1 = *reinterpret_cast<const Raw*>(state_src_base + int64_t(vbase + vt + sr + 8) * K + nkt + sc4);
+          }
+          float* const ws = ws_buf + warp * (16 * 16);
+          awmma::store_matrix_sync(ws, delta, 16, awmma::mem_row_major);
+          __syncwarp();
+          const float4 d0 = *reinterpret_cast<const float4*>(ws + sr * 16 + sc4);
+          const float4 d1 = *reinterpret_cast<const float4*>(ws + (sr + 8) * 16 + sc4);
+          if constexpr (std::is_same_v<S, float>) {
+            float4 f_old0, f_old1;
+            __builtin_memcpy(&f_old0, &raw_old0, sizeof(f_old0));
+            __builtin_memcpy(&f_old1, &raw_old1, sizeof(f_old1));
+            const float4 out0 = make_float4(fmaf(f_old0.x, decay, d0.x), fmaf(f_old0.y, decay, d0.y),
+                                            fmaf(f_old0.z, decay, d0.z), fmaf(f_old0.w, decay, d0.w));
+            const float4 out1 = make_float4(fmaf(f_old1.x, decay, d1.x), fmaf(f_old1.y, decay, d1.y),
+                                            fmaf(f_old1.z, decay, d1.z), fmaf(f_old1.w, decay, d1.w));
+            uint4 u0, u1;
+            __builtin_memcpy(&u0, &out0, sizeof(u0));
+            __builtin_memcpy(&u1, &out1, sizeof(u1));
+            __stcs(reinterpret_cast<uint4*>(state_dst_base + int64_t(vbase + vt + sr) * K + kt + sc4), u0);
+            __stcs(reinterpret_cast<uint4*>(state_dst_base + int64_t(vbase + vt + sr + 8) * K + kt + sc4), u1);
+          } else {
+            float b_old0[4], b_old1[4];
+            load_bf16x4(reinterpret_cast<const BF*>(&raw_old0), b_old0);
+            load_bf16x4(reinterpret_cast<const BF*>(&raw_old1), b_old1);
+            const uint2 u0 = make_uint2(
+                pack_bf16x2(fmaf(b_old0[0], decay, d0.x), fmaf(b_old0[1], decay, d0.y)),
+                pack_bf16x2(fmaf(b_old0[2], decay, d0.z), fmaf(b_old0[3], decay, d0.w)));
+            const uint2 u1 = make_uint2(
+                pack_bf16x2(fmaf(b_old1[0], decay, d1.x), fmaf(b_old1[1], decay, d1.y)),
+                pack_bf16x2(fmaf(b_old1[2], decay, d1.z), fmaf(b_old1[3], decay, d1.w)));
+            __stcs(reinterpret_cast<uint2*>(state_dst_base + int64_t(vbase + vt + sr) * K + kt + sc4), u0);
+            __stcs(reinterpret_cast<uint2*>(state_dst_base + int64_t(vbase + vt + sr + 8) * K + kt + sc4), u1);
+          }
+        }
+        if (Tracking && phase == 0 && do_fold) __syncthreads();
+      }
+    } while (false);
+    if constexpr (ROWS_PER_CTA > 1) {
+      if (row_mask) __syncthreads();
+    }
+  }
+#endif
+}
+
+template <class S, bool Residual, int ROWS_PER_CTA>
+inline void launch_sglang_ws_commit_dispatch(CommitTrackLite q, dim3 grid, int batch, hggcStream_t stream) {
+  sglang_ws_commit_kernel<S, 64, 64, 64, true, true, Residual, false, ROWS_PER_CTA><<<grid, 128, 0, stream>>>(q, batch);
+}
+
+template <class S, int K, int V, int TILE_V, bool I32, bool I8_FLAG, bool Residual, bool Tracking, bool CursorStep>
+inline void launch_sglang_tensor_commit_rows(CommitTrackLite q, dim3 grid, int batch, int rows_per_cta, hggcStream_t stream) {
+  if constexpr ((std::is_same_v<S, float> || std::is_same_v<S, BF>) && I32 && I8_FLAG) {
+    if constexpr ((std::is_same_v<S, float> || std::is_same_v<S, BF>) && K == 64 && TILE_V == 64 && !Tracking) {
+      if (batch >= 16) {
+        if (rows_per_cta == 32) { sglang_tensor_commit_kernel<S, K, V, TILE_V, I32, I8_FLAG, Residual, Tracking, 32, CursorStep, true><<<grid, 128, 0, stream>>>(q, batch); return; }
+        if (rows_per_cta == 8) { sglang_tensor_commit_kernel<S, K, V, TILE_V, I32, I8_FLAG, Residual, Tracking, 8, CursorStep, true><<<grid, 128, 0, stream>>>(q, batch); return; }
+        if (rows_per_cta == 4) { sglang_tensor_commit_kernel<S, K, V, TILE_V, I32, I8_FLAG, Residual, Tracking, 4, CursorStep, true><<<grid, 128, 0, stream>>>(q, batch); return; }
+      }
+    }
+    if constexpr (TILE_V == 64) {
+      if (rows_per_cta == 32) { sglang_tensor_commit_kernel<S, K, V, TILE_V, I32, I8_FLAG, Residual, Tracking, 32, CursorStep, false><<<grid, 128, 0, stream>>>(q, batch); return; }
+    }
+    if (rows_per_cta == 8) { sglang_tensor_commit_kernel<S, K, V, TILE_V, I32, I8_FLAG, Residual, Tracking, 8, CursorStep, false><<<grid, 128, 0, stream>>>(q, batch); return; }
+    if (rows_per_cta == 4) { sglang_tensor_commit_kernel<S, K, V, TILE_V, I32, I8_FLAG, Residual, Tracking, 4, CursorStep, false><<<grid, 128, 0, stream>>>(q, batch); return; }
+  }
+  sglang_tensor_commit_kernel<S, K, V, TILE_V, I32, I8_FLAG, Residual, Tracking, 1, CursorStep, false><<<grid, 128, 0, stream>>>(q, batch);
+}
+template <class S, int K, int V, int TILE_V, bool I32, bool I8_FLAG, bool Residual, bool Tracking>
+inline void launch_sglang_tensor_commit_cursor(CommitTrackLite q, dim3 grid, bool cursor_step, int batch, int rows_per_cta, hggcStream_t stream) {
+  if constexpr (std::is_same_v<S, float> || std::is_same_v<S, BF>) {
+    if (cursor_step) { launch_sglang_tensor_commit_rows<S, K, V, TILE_V, I32, I8_FLAG, Residual, Tracking, true>(q, grid, batch, rows_per_cta, stream); return; }
+  }
+  launch_sglang_tensor_commit_rows<S, K, V, TILE_V, I32, I8_FLAG, Residual, Tracking, false>(q, grid, batch, rows_per_cta, stream);
+}
+template <class S, int K, int V, int TILE_V, bool I32, bool I8_FLAG, bool Residual>
+inline void launch_sglang_tensor_commit_tracking(CommitTrackLite q, dim3 grid, bool tracking, bool cursor_step, int batch, int rows_per_cta, hggcStream_t stream) {
+  if (tracking) launch_sglang_tensor_commit_cursor<S, K, V, TILE_V, I32, I8_FLAG, Residual, true>(q, grid, cursor_step, batch, rows_per_cta, stream);
+  else launch_sglang_tensor_commit_cursor<S, K, V, TILE_V, I32, I8_FLAG, Residual, false>(q, grid, cursor_step, batch, rows_per_cta, stream);
+}
+template <class S, int K, int V, int TILE_V, bool I32, bool I8_FLAG>
+inline void launch_sglang_tensor_commit_residual(CommitTrackLite q, dim3 grid, bool residual, bool tracking, bool cursor_step, int batch, int rows_per_cta, hggcStream_t stream) {
+  if (residual) launch_sglang_tensor_commit_tracking<S, K, V, TILE_V, I32, I8_FLAG, true>(q, grid, tracking, cursor_step, batch, rows_per_cta, stream);
+  else launch_sglang_tensor_commit_tracking<S, K, V, TILE_V, I32, I8_FLAG, false>(q, grid, tracking, cursor_step, batch, rows_per_cta, stream);
+}
+template <class S, int K, int V, int TILE_V, bool I32>
+inline void launch_sglang_tensor_commit_flag(CommitTrackLite q, dim3 grid, bool i8, bool residual, bool tracking, bool cursor_step, int batch, int rows_per_cta, hggcStream_t stream) {
+  if (i8) launch_sglang_tensor_commit_residual<S, K, V, TILE_V, I32, true>(q, grid, residual, tracking, cursor_step, batch, rows_per_cta, stream);
+  else launch_sglang_tensor_commit_residual<S, K, V, TILE_V, I32, false>(q, grid, residual, tracking, cursor_step, batch, rows_per_cta, stream);
+}
+template <class S, int K, int V, int TILE_V>
+inline void launch_sglang_tensor_commit_index(CommitTrackLite q, dim3 grid, bool i32, bool i8, bool residual, bool tracking, bool cursor_step, int batch, int rows_per_cta, hggcStream_t stream) {
+  if (i32) launch_sglang_tensor_commit_flag<S, K, V, TILE_V, true>(q, grid, i8, residual, tracking, cursor_step, batch, rows_per_cta, stream);
+  else launch_sglang_tensor_commit_flag<S, K, V, TILE_V, false>(q, grid, i8, residual, tracking, cursor_step, batch, rows_per_cta, stream);
+}
+
+inline void launch_sglang_tensor_commit(const Commit& c, hggcStream_t stream, bool is_890p = false,
+                                        bool cursor_step = false, int max_steps = 0, bool fold_every_commit = false) {
+  assert(((c.key_dim == 64 && c.value_dim == 64) || (c.key_dim == 128 && c.value_dim == 128)) &&
+         c.capacity > 0 && c.capacity <= 16);
+  assert(c.d.dtype == BF16 && c.keys.dtype == BF16 && (c.state.dtype == F32 || c.state.dtype == F16 || c.state.dtype == BF16));
+  const int flush_threshold = fold_every_commit ? 0 : c.capacity - 2 * max_steps;
+  CommitTrackLite q{{c.state_slots, c.replay_slots, c.null_slot, c.residual, c.extended_base,
+                     lite(c.slots), lite(c.replay), lite(c.flush), lite(c.wp), lite(c.base),
+                     lite(c.state), lite(c.d), lite(c.keys), lite(c.g), lite(c.dr), lite(c.kr),
+                     c.heads, c.value_heads, c.value_dim, c.capacity},
+                    lite(c.accepted), lite(c.track), lite(c.steps), cursor_step, max_steps, flush_threshold};
+  const bool i32 = c.slots.dtype == I32 && c.replay.dtype == I32 && c.wp.dtype == I32 &&
+                   c.base.dtype == I32 && (!c.tracking || (c.track.dtype == I32 && c.steps.dtype == I32 && c.accepted.dtype == I32)) &&
+                   (!cursor_step || c.accepted.dtype == I32);
+  const int64_t total_heads = int64_t(c.batch) * c.layers * c.value_heads;
+  if (total_heads == 0) return;
+  const bool i8_flag = c.flush.dtype == I8;
+  if (is_890p && !(c.key_dim == 128 && c.state.dtype == F32 && c.tracking && c.value_heads <= 8 && c.batch >= 8 && i32 && i8_flag)) {
+    // The 32-row specialization requires a 64-wide tile. Small grids
+    // use 32-wide tiles, including the single-head batch of 256 rows.
+    const bool narrow_tile = c.key_dim == 64 ? total_heads <= 256 :
+        (total_heads <= 128 || (c.tracking && c.state.dtype == F32 && total_heads <= 256));
+    const int rows_per_cta = (!i32 || !i8_flag || c.state.dtype == F16) ? 1 :
+        ((c.batch >= 256 && !narrow_tile) ? 32 :
+         ((int64_t(c.layers) * c.value_heads >= 64 && c.batch >= 4)
+             ? ((c.batch >= 64) ? 8
+                 : ((c.batch >= 16) ? ((c.value_heads <= 8 || (c.key_dim == 128 && c.value_heads >= 32)) ? 8 : 4)
+                     : (c.tracking ? 1 : ((c.batch >= 8) ? 8 : 4))))
+             : 1));
+    const int grid_y = (c.batch + rows_per_cta - 1) / rows_per_cta;
+    if (c.key_dim == 64) {
+      if (narrow_tile) {
+        const dim3 grid(2, grid_y, c.layers * c.value_heads);
+        if (c.state.dtype == F32)
+          launch_sglang_tensor_commit_index<float, 64, 64, 32>(q, grid, i32, i8_flag, c.residual, c.tracking, cursor_step, c.batch, rows_per_cta, stream);
+        else if (c.state.dtype == F16)
+          launch_sglang_tensor_commit_index<HF, 64, 64, 32>(q, grid, i32, i8_flag, c.residual, c.tracking, cursor_step, c.batch, rows_per_cta, stream);
+        else
+          launch_sglang_tensor_commit_index<BF, 64, 64, 32>(q, grid, i32, i8_flag, c.residual, c.tracking, cursor_step, c.batch, rows_per_cta, stream);
+      } else {
+        const dim3 grid(1, grid_y, c.layers * c.value_heads);
+        if (c.state.dtype == F32)
+          launch_sglang_tensor_commit_index<float, 64, 64, 64>(q, grid, i32, i8_flag, c.residual, c.tracking, cursor_step, c.batch, rows_per_cta, stream);
+        else if (c.state.dtype == F16)
+          launch_sglang_tensor_commit_index<HF, 64, 64, 64>(q, grid, i32, i8_flag, c.residual, c.tracking, cursor_step, c.batch, rows_per_cta, stream);
+        else
+          launch_sglang_tensor_commit_index<BF, 64, 64, 64>(q, grid, i32, i8_flag, c.residual, c.tracking, cursor_step, c.batch, rows_per_cta, stream);
+      }
+    } else {
+      if (narrow_tile) {
+        const dim3 grid(4, grid_y, c.layers * c.value_heads);
+        if (c.state.dtype == F32)
+          launch_sglang_tensor_commit_index<float, 128, 128, 32>(q, grid, i32, i8_flag, c.residual, c.tracking, cursor_step, c.batch, rows_per_cta, stream);
+        else if (c.state.dtype == F16)
+          launch_sglang_tensor_commit_index<HF, 128, 128, 32>(q, grid, i32, i8_flag, c.residual, c.tracking, cursor_step, c.batch, rows_per_cta, stream);
+        else
+          launch_sglang_tensor_commit_index<BF, 128, 128, 32>(q, grid, i32, i8_flag, c.residual, c.tracking, cursor_step, c.batch, rows_per_cta, stream);
+      } else {
+        const dim3 grid(2, grid_y, c.layers * c.value_heads);
+        if (c.state.dtype == F32)
+          launch_sglang_tensor_commit_index<float, 128, 128, 64>(q, grid, i32, i8_flag, c.residual, c.tracking, cursor_step, c.batch, rows_per_cta, stream);
+        else if (c.state.dtype == F16)
+          launch_sglang_tensor_commit_index<HF, 128, 128, 64>(q, grid, i32, i8_flag, c.residual, c.tracking, cursor_step, c.batch, rows_per_cta, stream);
+        else
+          launch_sglang_tensor_commit_index<BF, 128, 128, 64>(q, grid, i32, i8_flag, c.residual, c.tracking, cursor_step, c.batch, rows_per_cta, stream);
+      }
+    }
+    return;
+  }
+  assert(c.state.dtype == F32 || c.state.dtype == BF16);
+  if (!is_890p && total_heads <= 256 && c.state.dtype == F32 && i32 && i8_flag &&
+      cursor_step && c.residual && c.tracking) {
+    // One state load per output, shared by both phases even at K=128.
+    const dim3 grid(c.value_dim / 16, c.batch, c.layers * c.value_heads);
+    if (c.key_dim == 64)
+      sglang_fma_commit_kernel<float, 64, 64, 16, true, true, true, true, true><<<grid, 128, 0, stream>>>(q);
+    else
+      sglang_fma_commit_kernel<float, 128, 128, 16, true, true, true, true, true><<<grid, 128, 0, stream>>>(q);
+    return;
+  }
+  if (c.key_dim == 64) {
+    if (total_heads <= 256) {
+      const dim3 grid(c.value_dim / 16, c.batch, c.layers * c.value_heads);
+      if (c.state.dtype == F32)
+        launch_sglang_fma_commit_index<float, 64, 64, 16>(q, grid, i32, c.flush.dtype == I8, c.residual, c.tracking, stream);
+      else
+        launch_sglang_fma_commit_index<BF, 64, 64, 16>(q, grid, i32, c.flush.dtype == I8, c.residual, c.tracking, stream);
+    } else {
+      const dim3 grid(c.value_dim / 64, c.batch, c.layers * c.value_heads);
+      if (c.state.dtype == F32)
+        launch_sglang_fma_commit_index<float, 64, 64, 64>(q, grid, i32, c.flush.dtype == I8, c.residual, c.tracking, stream);
+      else
+        launch_sglang_fma_commit_index<BF, 64, 64, 64>(q, grid, i32, c.flush.dtype == I8, c.residual, c.tracking, stream);
+    }
+  } else {
+    const dim3 grid(c.value_dim / 64, c.batch, c.layers * c.value_heads);
+    if (c.state.dtype == F32)
+      launch_sglang_fma_commit_index<float, 128, 128, 64>(q, grid, i32, c.flush.dtype == I8, c.residual, c.tracking, stream);
+    else
+      launch_sglang_fma_commit_index<BF, 128, 128, 64>(q, grid, i32, c.flush.dtype == I8, c.residual, c.tracking, stream);
+  }
 }

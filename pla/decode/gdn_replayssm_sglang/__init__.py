@@ -8,10 +8,12 @@ from inspect import signature
 
 import torch
 
+from ..gdn_replayssm import _C as _gdn_c
 from ..gdn_replayssm._C import commit as _commit
 from ..gdn_replayssm._C import commit_after_verify as _commit_after_verify
 from ..gdn_replayssm._C import cursors as _cursors
 from ..gdn_replayssm._C import verify as _verify
+_commit_after_verify_with_conv = getattr(_gdn_c, "commit_after_verify_with_conv", None)
 
 __all__ = [
     "gdn_replayssm_spec_decode",
@@ -195,6 +197,17 @@ def commit_gdn_replayssm_after_verify(
         raise ValueError("tracking indices and steps must be supplied together")
     if len(spec_state.conv) != len(spec_state.intermediate_conv_window):
         raise ValueError("conv states and windows must have matching lengths")
+
+    if _commit_after_verify_with_conv is not None and isinstance(state_batch_indices, torch.Tensor):
+        _commit_after_verify_with_conv(
+            spec_state.temporal, spec_state.replayssm_d, spec_state.replayssm_k,
+            spec_state.replayssm_g, spec_state.replayssm_rawv, spec_state.replayssm_rawk,
+            state_batch_indices, replay_indices, write_pos, cache_base, is_flush, accept_lens,
+            mamba_track_indices, mamba_steps_to_track, null_block_id, max_spec_len,
+            fold_every_commit, spec_state.conv, spec_state.intermediate_conv_window,
+            last_correct_step_indices, src_indices_raw,
+        )
+        return
 
     conv_windows = []
     if state_batch_indices.numel():

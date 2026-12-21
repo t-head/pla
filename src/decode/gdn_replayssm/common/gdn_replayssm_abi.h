@@ -64,5 +64,6 @@ void launch_materialize(const Materialize&, hggcStream_t);
 FastCommitPlan plan_fast_commit(const Commit&);
 void launch_fast_commit(const Commit&, const FastCommitPlan&, hggcStream_t);
 bool launch_fast_commit(const Commit&, hggcStream_t);
+void launch_fast_commit_after_verify(const Commit&, int, bool, hggcStream_t);
 
 }

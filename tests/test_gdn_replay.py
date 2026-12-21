@@ -669,6 +669,42 @@ class DeviceTests(unittest.TestCase):
         for name in before:
             self.assertTrue(self.torch.equal(data[name], before[name]), name)
 
+    def test_single_head_commit_covers_every_row_at_tile_boundary(self):
+        t = self.torch
+        for batch in (255, 256, 257):
+            with self.subTest(batch=batch):
+                case = Case(B=batch, H=1, HV=1, K=64, V=64, layers=1, history=1)
+                data = make_case(case, device=self.device, tight_pool=True,
+                                 strided=False, residual=False)
+                state = data["checkpoint_state"]
+                state.zero_()
+                data["k_cache"].fill_(1)
+                data["d_cache"].fill_(1)
+                data["g_cache"].zero_()
+                data["is_flush"][1:] = 1
+                self.api.commit_gdn_replayssm_circular(**compact_kwargs(data, residual=False))
+                t.cuda.synchronize(self.device)
+                # One outer product of ones per slot. Slot zero is never mapped.
+                self.assertTrue(t.all(state[:, 1:] == 1).item())
+                self.assertTrue(t.all(state[:, 0] == 0).item())
+                self.assertTrue(t.all(data["write_pos"][1:] == 0).item())
+
+    def test_cursor_invalid_vectors_leave_metadata_untouched(self):
+        t = self.torch
+        data = make_case(device=self.device, strided=False)
+        before = snapshot_mutated(data)
+        kwargs = cursor_kwargs(data)
+        invalid = (dict(num_accepted=data["accept_lens"][0]),
+                   dict(cache_base=data["write_pos"]),
+                   dict(write_pos=data["write_pos"][:1].expand_as(data["write_pos"])))
+        for i, change in enumerate(invalid):
+            with self.subTest(case=i):
+                with self.assertRaises((RuntimeError, ValueError, IndexError)):
+                    self.api.commit_gdn_replayssm_spec(**(kwargs | change))
+                t.cuda.synchronize(self.device)
+                for key in ("cache_base", "write_pos", "is_flush"):
+                    self.assertTrue(t.equal(data[key], before[key]), key)
+
     def test_contiguous_metadata_zero_accept_flush_and_wrap(self):
         data = make_case(device=self.device, strided=False)
         t = self.torch
@@ -727,6 +763,74 @@ class DeviceTests(unittest.TestCase):
                 expected[0, slot, :, 17, 0] = 1
                 expected[0, slot, :, 17, 1] = 1.25
                 self.api.commit_gdn_replayssm_circular(**compact_kwargs(data))
+                self.torch.testing.assert_close(data["checkpoint_state"], expected, atol=0, rtol=0)
+
+    def test_compact_keeps_key_residual_after_cancellation(self):
+        # B=8 with tracking, FP32 state, I32 cursors and I8 flush selects
+        # the 128-wide FMA kernel on both 810E and 890P.
+        for B, K, state_dtype, cursor in (
+            (8, 128, "float32", False), (1, 128, "bfloat16", False),
+            (1, 64, "float32", False), (8, 64, "bfloat16", False),
+            (1, 64, "float32", True), (1, 128, "float32", True),
+        ):
+            with self.subTest(batch=B, key_dim=K, state_dtype=state_dtype, cursor=cursor):
+                data = make_case(Case(B=B, H=1, HV=1, K=K, V=K, T=4 if cursor else 2, L=16,
+                                      history=8 if cursor else 2, layers=1),
+                                 device=self.device, strided=False, state_dtype=state_dtype)
+                for name in ("checkpoint_state", "d_cache", "k_cache", "g_cache", "rawv_cache", "rawk_cache"):
+                    data[name].zero_()
+                r = int(data["replay_indices"][0])
+                slot = int(data["ssm_state_indices"][0])
+                data["is_flush"][r] = int(not cursor)
+                # 1 + 2**-24 rounds to 1 in FP32. Retain K_low until the
+                # two high products cancel, including the D_low * K_low term.
+                data["k_cache"][0, r, 0, -2:, :] = 1
+                data["rawk_cache"][0, r, 0, -2, :] = 2 ** -24
+                for name, v in (("d_cache", 17), ("rawv_cache", K - 1)):
+                    data[name][0, r, 0, -2, v] = 2 ** 24
+                    data[name][0, r, 0, -1, v] = -(2 ** 24)
+                expected = self.torch.zeros_like(data["checkpoint_state"])
+                expected[0, slot, 0, 17, :] = 1
+                expected[0, slot, 0, -1, :] = 1
+                track = steps = None
+                if B == 8:
+                    track = self.torch.full_like(data["ssm_state_indices"], -1)
+                    steps = self.torch.full_like(track, -1)
+                    track[0] = steps[0] = 1
+                    expected[0, 1].copy_(expected[0, slot])
+                if cursor:
+                    from types import SimpleNamespace
+
+                    # The first nine tokens are tracked. Only the fold includes
+                    # position nine (physical index seven in the wrapped ring).
+                    data["d_cache"][0, r, 0, 7, 17] = 2
+                    data["k_cache"][0, r, 0, 7] = 1
+                    expected[0, 1].copy_(expected[0, slot])
+                    expected[0, slot, 0, 17] = 3
+                    t = self.torch
+                    pool = t.full((1, 11, 8, 3), -1., device=self.device)
+                    window = t.arange(2 * 4 * 8 * 3, dtype=t.float32, device=self.device).view(1, 2, 4, 8, 3)
+                    wanted = pool.clone()
+                    wanted[:, slot].copy_(window[:, 1, 2])
+                    wanted[:, 1].copy_(window[:, 1, 0])
+                    state = SimpleNamespace(
+                        temporal=data["checkpoint_state"], replayssm_d=data["d_cache"],
+                        replayssm_k=data["k_cache"], replayssm_g=data["g_cache"],
+                        replayssm_rawv=data["rawv_cache"], replayssm_rawk=data["rawk_cache"],
+                        conv=[pool], intermediate_conv_window=[window])
+                    self.api.commit_gdn_replayssm_after_verify(
+                        spec_state=state, write_pos=data["write_pos"], cache_base=data["cache_base"],
+                        is_flush=data["is_flush"], state_batch_indices=data["ssm_state_indices"],
+                        replay_indices=data["replay_indices"], accept_lens=data["accept_lens"],
+                        last_correct_step_indices=data["accept_lens"] - 1, fold_every_commit=False,
+                        max_spec_len=4, mamba_track_indices=self.torch.ones_like(data["accept_lens"]),
+                        mamba_steps_to_track=t.zeros_like(data["accept_lens"]), null_block_id=-1,
+                        src_indices_raw=t.ones_like(data["accept_lens"]))
+                    t.testing.assert_close(pool, wanted, atol=0, rtol=0)
+                    self.assertEqual([int(data[n][r]) for n in ("write_pos", "cache_base", "is_flush")],
+                                     [0, 9, 0])
+                else:
+                    self.api.commit_gdn_replayssm_circular(**compact_kwargs(data, track, steps))
                 self.torch.testing.assert_close(data["checkpoint_state"], expected, atol=0, rtol=0)
 
     def test_all_layer_compact_tracking_null_reset_and_wrap(self):

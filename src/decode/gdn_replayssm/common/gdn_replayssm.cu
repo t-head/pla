@@ -9,6 +9,25 @@ namespace {
 
 using namespace detail;
 
+inline bool is_890p() {
+  // The tc01 fast path can be compiled out of the tc02 image. Never
+  // let a failed device query silently skip a fold before cursor reset.
+  static thread_local int cached_device = -1;
+  static thread_local bool cached_890p = false;
+  int device = -1;
+  if (hggcGetDevice(&device) != hggcSuccess || device < 0)
+    throw std::runtime_error("GDN replay could not determine the current device");
+  if (device != cached_device) {
+    int major = 0, minor = 0;
+    if (hggcDeviceGetAttribute(&major, hggcDevAttrComputeCapabilityMajor, device) != hggcSuccess ||
+        hggcDeviceGetAttribute(&minor, hggcDevAttrComputeCapabilityMinor, device) != hggcSuccess)
+      throw std::runtime_error("GDN replay could not determine device capability");
+    cached_890p = major == 8 && minor == 9;
+    cached_device = device;
+  }
+  return cached_890p;
+}
+
 __device__ __forceinline__ float log_gate(const Verify& p, float a, int hv) {
   if (p.processed_gates) return a;
   const float x = a + read_any(p.dt_bias, hv * p.dt_bias.stride[0]);
@@ -296,8 +315,8 @@ __device__ __forceinline__ float input_gate(const TT& t, int64_t offset) {
 }
 
 template <int STEPS, int MAXC, bool I32, int VROWS = 32, bool BF_RAW = false, int VGROUP = 4,
-          bool STATIC_TF32 = false>
-__global__ __launch_bounds__(VROWS * VGROUP) void small_verify_kernel(VerifyLite p) {
+          bool STATIC_TF32 = false, class S = float>
+__global__ __launch_bounds__(VROWS * VGROUP) void small_verify_kernel(VerifyLite p, int mode) {
   constexpr int THREADS = VROWS * VGROUP, ROWS = VROWS, WARPS = THREADS / 32;
   const bool tf32 = STATIC_TF32 || p.tf32;
   constexpr int K = 128, V = 128, TOKENS_PER_WARP = (STEPS + WARPS - 1) / WARPS;
@@ -312,7 +331,7 @@ __global__ __launch_bounds__(VROWS * VGROUP) void small_verify_kernel(VerifyLite
   const int n = static_cast<int>(eos - bos);
   if (n == 0) return;
   if (slot <= p.null_slot) {
-    if (group_lane == 0)
+    if (mode != 2 && group_lane == 0)
       for (int t = 0; t < n; ++t)
         write<BF>(p.out, (bos + t) * p.out.stride[0] + hv * V + vr, 0.f);
     return;
@@ -321,15 +340,23 @@ __global__ __launch_bounds__(VROWS * VGROUP) void small_verify_kernel(VerifyLite
   const int64_t safe_slot = slot >= 0 && slot < p.state_slots ? slot : 0;
   const int64_t safe_replay = replay >= 0 && replay < p.replay_slots ? replay : 0;
   const bool flush = p.flush.data && index(p.flush, safe_replay) != 0;
+  if ((mode == 1 && flush) || (mode == 2 && !flush)) return;
   const int64_t wp_raw = meta_index<I32>(p.wp, safe_replay);
   const int64_t base_raw = meta_index<I32>(p.base, safe_replay);
   auto token_row = [&](int t) { return max(int64_t(0), min(bos + t, int64_t(p.tokens) - 1)); };
-  const float* state_row = static_cast<const float*>(p.state.data) + safe_slot * p.state.stride[0] +
+  const S* state_row = static_cast<const S*>(p.state.data) + safe_slot * p.state.stride[0] +
                            (hv * int64_t(V) + vr) * K + group_lane * 4;
   float4 state_values[K / (VGROUP * 4)];
   #pragma unroll
-  for (int i = 0; i < K / (VGROUP * 4); ++i)
-    state_values[i] = *reinterpret_cast<const float4*>(state_row + VGROUP * 4 * i);
+  for (int i = 0; i < K / (VGROUP * 4); ++i) {
+    if constexpr (std::is_same_v<S, float>) {
+      state_values[i] = *reinterpret_cast<const float4*>(state_row + VGROUP * 4 * i);
+    } else {
+      float values[4];
+      load_bf16x4(state_row + VGROUP * 4 * i, values);
+      state_values[i] = make_float4(values[0], values[1], values[2], values[3]);
+    }
+  }
   float raw_v[STEPS];
   #pragma unroll
   for (int t = 0; t < STEPS; ++t)
@@ -354,15 +381,15 @@ __global__ __launch_bounds__(VROWS * VGROUP) void small_verify_kernel(VerifyLite
     A_log = read_any(p.A_log, hv * p.A_log.stride[0]);
   }
 
-  if (flush) return;
   assert(wp_raw >= 0 && wp_raw <= p.capacity);
   const int wp = static_cast<int>(wp_raw);
   const int base = physical_base(base_raw, p.capacity, p.flush.data != nullptr);
   assert(wp + n <= p.capacity);
   if (n == 0) return;
-  const int history = wp;
+  const int history = flush ? 0 : wp;
 
   __shared__ float qs[STEPS * K], ks[STEPS * K], kk[STEPS * STEPS], kq[STEPS * STEPS];
+  __shared__ float k_hi[std::is_same_v<S, BF> ? STEPS * K : 1];
   __shared__ float gates[STEPS], G[STEPS], beta[STEPS], total_decay;
   extern __shared__ float small_verify_mem[];
   float* hist_k = small_verify_mem;
@@ -395,7 +422,7 @@ __global__ __launch_bounds__(VROWS * VGROUP) void small_verify_kernel(VerifyLite
   if (warp == 0) {
     const float exp_total = history_decay(p.g, replay * p.g.stride[0] + hv * p.capacity,
                                           base, history, p.capacity, decay, lane);
-    if (lane == 0) total_decay = exp_total;
+    if (lane == 0) total_decay = flush ? 1.f : exp_total;
   }
   #pragma unroll
   for (int i = 0; i < TOKENS_PER_WARP; ++i) {
@@ -417,8 +444,15 @@ __global__ __launch_bounds__(VROWS * VGROUP) void small_verify_kernel(VerifyLite
       const int x = lane * 4 + j;
       const float precise_k = kv[i][j] * kscale;
       const float hi = rounded<BF>(precise_k);
-      qs[t * K + x] = operand(qv[i][j] * qscale, tf32);
-      ks[t * K + x] = operand(precise_k, tf32);
+      if constexpr (std::is_same_v<S, BF>) {
+        const float lo = p.residual ? rounded<BF>(precise_k - hi) : 0.f;
+        qs[t * K + x] = rounded<BF>(qv[i][j] * qscale);
+        ks[t * K + x] = hi + lo;
+        k_hi[t * K + x] = hi;
+      } else {
+        qs[t * K + x] = operand(qv[i][j] * qscale, tf32);
+        ks[t * K + x] = operand(precise_k, tf32);
+      }
       if (blockIdx.x == 0 && hv % (p.value_heads / p.heads) == 0) {
         const int64_t off = (h * p.capacity + phys) * int64_t(K) + x;
         write<BF>(p.keys, replay * p.keys.stride[0] + off, hi);
@@ -469,8 +503,9 @@ __global__ __launch_bounds__(VROWS * VGROUP) void small_verify_kernel(VerifyLite
         #pragma unroll 8
         for (int m = 0; m < K / 4; ++m) {
           const int x = 4 * ((m + rotation) % (K / 4)) + pair_lane;
-          const float l = token_pair ? left[x] : operand(left[x], tf32);
-          a += l * ks[second * K + x];
+          const float l = token_pair || std::is_same_v<S, BF> ? left[x] : operand(left[x], tf32);
+          const float k = !token_pair && std::is_same_v<S, BF> ? k_hi[second * K + x] : ks[second * K + x];
+          a += l * k;
           b += l * qs[second * K + x];
         }
       }
@@ -487,8 +522,8 @@ __global__ __launch_bounds__(VROWS * VGROUP) void small_verify_kernel(VerifyLite
           kk[first * STEPS + second] = second < first ? (beta[first] * expf(gi - gj)) * a : 0.f;
           kq[first * STEPS + second] = first <= second ? expf(gj - gi) * b : 0.f;
         } else {
-          hist_k[first * STEPS + second] = operand(a, tf32);
-          hist_q[first * STEPS + second] = operand(b, tf32);
+          hist_k[first * STEPS + second] = std::is_same_v<S, BF> ? rounded<BF>(a) : operand(a, tf32);
+          hist_q[first * STEPS + second] = std::is_same_v<S, BF> ? rounded<BF>(b) : operand(b, tf32);
         }
       }
     }
@@ -503,8 +538,9 @@ __global__ __launch_bounds__(VROWS * VGROUP) void small_verify_kernel(VerifyLite
   for (int i = 0; i < K / (VGROUP * 4); ++i) {
     const int x0 = group_lane * 4 + VGROUP * 4 * i;
     const float4 s = state_values[i];
-    const float s0 = operand(s.x, tf32), s1 = operand(s.y, tf32);
-    const float s2 = operand(s.z, tf32), s3 = operand(s.w, tf32);
+    const bool state_tf32 = std::is_same_v<S, float> && tf32;
+    const float s0 = operand(s.x, state_tf32), s1 = operand(s.y, state_tf32);
+    const float s2 = operand(s.z, state_tf32), s3 = operand(s.w, state_tf32);
     #pragma unroll
     for (int t = 0; t < STEPS; ++t) {
       if (t < n) {
@@ -530,7 +566,8 @@ __global__ __launch_bounds__(VROWS * VGROUP) void small_verify_kernel(VerifyLite
     // G now holds exp(G); every lane of a row group evaluates the row, lane 0 stores it.
     float d[STEPS] = {}, hk[STEPS] = {}, hq_old[STEPS] = {};
     for (int old = group_lane; old < history; old += VGROUP) {
-      const float scaled = operand(hist_d[old * ROWS + local_v] * decay[old], tf32);
+      const float decayed = hist_d[old * ROWS + local_v] * decay[old];
+      const float scaled = std::is_same_v<S, BF> ? rounded<BF>(decayed) : operand(decayed, tf32);
       #pragma unroll
       for (int t = 0; t < STEPS; ++t) {
         if (t < n) {
@@ -581,7 +618,7 @@ __global__ __launch_bounds__(VROWS * VGROUP) void small_verify_kernel(VerifyLite
   }
 }
 
-template <int STEPS>
+template <int STEPS, class S = float>
 void small_verify_steps(const Verify& v, hggcStream_t stream) {
   const VerifyLite p = verify_lite(v);
   const size_t shared = sizeof(float) *
@@ -595,7 +632,7 @@ void small_verify_steps(const Verify& v, hggcStream_t stream) {
   if constexpr (STEPS == 2) {
     if (v.legacy_dot_precision && i32 && bf_raw && p.tf32 && !p.exact && p.flush.dtype == I8 &&
         p.capacity == 16 && v.batch <= 8 && head_work <= 32) {
-      small_verify_kernel<2, 16, true, 32, true, 4, true><<<grid, THREADS, shared, stream>>>(p);
+      small_verify_kernel<2, 16, true, 32, true, 4, true, S><<<grid, THREADS, shared, stream>>>(p, v.mode);
       return;
     }
   }
@@ -603,13 +640,13 @@ void small_verify_steps(const Verify& v, hggcStream_t stream) {
     if (i32 && bf_raw && p.capacity <= 16 && head_work < 32) {
       if constexpr (STEPS == 4) {
         if (p.tf32) {
-          small_verify_kernel<STEPS, 16, true, 32, true, 8, true>
-              <<<grid, 256, shared, stream>>>(p);
+          small_verify_kernel<STEPS, 16, true, 32, true, 8, true, S>
+              <<<grid, 256, shared, stream>>>(p, v.mode);
           return;
         }
       }
-      small_verify_kernel<STEPS, 16, true, 32, true, 8>
-          <<<grid, 256, shared, stream>>>(p);
+      small_verify_kernel<STEPS, 16, true, 32, true, 8, false, S>
+          <<<grid, 256, shared, stream>>>(p, v.mode);
       return;
     }
   }
@@ -622,28 +659,28 @@ void small_verify_steps(const Verify& v, hggcStream_t stream) {
         const bool static_tf32 = head_work < 128 ||
             (v.legacy_dot_precision && v.batch <= 32 && p.capacity == 16 && head_work == 128);
         if (i32 && bf_raw && p.tf32 && static_tf32)
-          small_verify_kernel<STEPS, 16, true, 64, true, 4, true><<<wide_grid, 256, wide_shared, stream>>>(p);
+          small_verify_kernel<STEPS, 16, true, 64, true, 4, true, S><<<wide_grid, 256, wide_shared, stream>>>(p, v.mode);
         else if (i32 && bf_raw)
-          small_verify_kernel<STEPS, 16, true, 64, true><<<wide_grid, 256, wide_shared, stream>>>(p);
-        else if (i32) small_verify_kernel<STEPS, 16, true, 64><<<wide_grid, 256, wide_shared, stream>>>(p);
-        else small_verify_kernel<STEPS, 16, false, 64><<<wide_grid, 256, wide_shared, stream>>>(p);
+          small_verify_kernel<STEPS, 16, true, 64, true, 4, false, S><<<wide_grid, 256, wide_shared, stream>>>(p, v.mode);
+        else if (i32) small_verify_kernel<STEPS, 16, true, 64, false, 4, false, S><<<wide_grid, 256, wide_shared, stream>>>(p, v.mode);
+        else small_verify_kernel<STEPS, 16, false, 64, false, 4, false, S><<<wide_grid, 256, wide_shared, stream>>>(p, v.mode);
       } else {
-        if (i32) small_verify_kernel<STEPS, 32, true, 64><<<wide_grid, 256, wide_shared, stream>>>(p);
-        else small_verify_kernel<STEPS, 32, false, 64><<<wide_grid, 256, wide_shared, stream>>>(p);
+        if (i32) small_verify_kernel<STEPS, 32, true, 64, false, 4, false, S><<<wide_grid, 256, wide_shared, stream>>>(p, v.mode);
+        else small_verify_kernel<STEPS, 32, false, 64, false, 4, false, S><<<wide_grid, 256, wide_shared, stream>>>(p, v.mode);
       }
       return;
     }
     if (i32 && bf_raw && p.capacity <= 16) {
-      small_verify_kernel<STEPS, 16, true, 32, true><<<grid, THREADS, shared, stream>>>(p);
+      small_verify_kernel<STEPS, 16, true, 32, true, 4, false, S><<<grid, THREADS, shared, stream>>>(p, v.mode);
       return;
     }
   }
   if (p.capacity <= 16) {
-    if (i32) small_verify_kernel<STEPS, 16, true><<<grid, THREADS, shared, stream>>>(p);
-    else small_verify_kernel<STEPS, 16, false><<<grid, THREADS, shared, stream>>>(p);
+    if (i32) small_verify_kernel<STEPS, 16, true, 32, false, 4, false, S><<<grid, THREADS, shared, stream>>>(p, v.mode);
+    else small_verify_kernel<STEPS, 16, false, 32, false, 4, false, S><<<grid, THREADS, shared, stream>>>(p, v.mode);
   } else {
-    if (i32) small_verify_kernel<STEPS, 32, true><<<grid, THREADS, shared, stream>>>(p);
-    else small_verify_kernel<STEPS, 32, false><<<grid, THREADS, shared, stream>>>(p);
+    if (i32) small_verify_kernel<STEPS, 32, true, 32, false, 4, false, S><<<grid, THREADS, shared, stream>>>(p, v.mode);
+    else small_verify_kernel<STEPS, 32, false, 32, false, 4, false, S><<<grid, THREADS, shared, stream>>>(p, v.mode);
   }
 }
 
@@ -670,6 +707,29 @@ void verify_typed(const Verify& p, hggcStream_t stream) {
 }  // namespace
 
 FastCommitPlan plan_fast_commit(const Commit& p) {
+  if (p.extended_base &&
+      ((p.key_dim == 64 && p.value_dim == 64) ||
+       (p.key_dim == 128 && p.value_dim == 128)) &&
+      p.capacity >= 1 && p.capacity <= 16 && (p.capacity & (p.capacity - 1)) == 0 &&
+      p.batch >= 1 && p.layers >= 1 && p.heads >= 1 && p.value_heads >= 1 &&
+      p.value_heads % p.heads == 0 && p.d.dtype == BF16 && p.keys.dtype == BF16 &&
+      p.g.dtype == F32 && (p.state.dtype == F32 || p.state.dtype == BF16) &&
+      (!p.residual || (p.dr.dtype == BF16 && p.kr.dtype == BF16)) &&
+      p.batch <= 65535 && int64_t(p.value_heads) * p.layers <= 65535) {
+    auto aligned = [](const Tensor& t, int vector) {
+      return t.data && (reinterpret_cast<uintptr_t>(t.data) & 15) == 0 &&
+             t.stride[0] % vector == 0 && t.stride[1] % vector == 0;
+    };
+    const bool indices = (p.slots.dtype == I32 || p.slots.dtype == I64) &&
+        p.replay.dtype == p.slots.dtype && p.wp.dtype == p.slots.dtype &&
+        p.base.dtype == p.slots.dtype &&
+        (!p.tracking || (p.accepted.dtype == p.slots.dtype &&
+                         p.track.dtype == p.slots.dtype && p.steps.dtype == p.slots.dtype));
+    if (indices && aligned(p.state, p.state.dtype == F32 ? 4 : 8) &&
+        aligned(p.keys, 8) && aligned(p.d, 8) &&
+        (!p.residual || (aligned(p.kr, 8) && aligned(p.dr, 8))))
+      return {32, int64_t(p.batch) * p.value_heads * p.layers, 0};
+  }
   if (p.tracking || p.state.dtype != F32 || p.key_dim != FAST_COMMIT_K ||
       p.capacity < 1 || p.capacity > 32 || (p.capacity & (p.capacity - 1)) != 0 ||
       p.value_dim < 1 || p.batch < 1 || p.layers < 1 || p.heads < 1 ||
@@ -703,6 +763,10 @@ FastCommitPlan plan_fast_commit(const Commit& p) {
 }
 
 void launch_fast_commit(const Commit& p, const FastCommitPlan& plan, hggcStream_t stream) {
+  if (plan.shared == 0 && plan.tile_v == 32 && p.extended_base) {
+    launch_sglang_tensor_commit(p, stream, is_890p());
+    return;
+  }
   const auto [tile_v, head_work, shared] = plan;
   const dim3 grid(static_cast<unsigned int>((int64_t(p.value_dim) + tile_v - 1) / tile_v),
                   p.batch, static_cast<unsigned int>(int64_t(p.value_heads) * p.layers));
@@ -756,26 +820,40 @@ bool launch_fast_commit(const Commit& p, hggcStream_t stream) {
   return true;
 }
 
+void launch_fast_commit_after_verify(const Commit& p, int max_steps, bool fold_every_commit, hggcStream_t stream) {
+  launch_sglang_tensor_commit(p, stream, is_890p(), true, max_steps, fold_every_commit);
+}
+
 void launch_verify(const Verify& p, hggcStream_t stream) {
-  if (p.batch == 0 || launch_project_verify(p, stream)) return;
-  if (p.mode == 1 && p.key_dim == 128 && p.max_steps <= 8 &&
-      p.q.dtype == BF16 && p.state.dtype == F32 && p.d.dtype == BF16) {
+  if (p.batch == 0 || launch_project_verify(p, stream, is_890p())) return;
+  if (p.mode >= 0 && p.mode <= 2 && p.key_dim == 128 && p.max_steps <= 8 &&
+      p.q.dtype == BF16 && (p.state.dtype == F32 || p.state.dtype == BF16) && p.d.dtype == BF16) {
     auto aligned = [](const Tensor& t, int bytes, int elements) {
       return t.data && (reinterpret_cast<uintptr_t>(t.data) & (bytes - 1)) == 0 &&
              t.stride[0] % elements == 0;
     };
-    if (p.value_dim == 128 && p.capacity <= 32 && aligned(p.state, 16, 4) &&
+    if (p.value_dim == 128 && p.capacity <= 32 && aligned(p.state, 16, p.state.dtype == F32 ? 4 : 8) &&
         aligned(p.keys, 16, 8) && aligned(p.d, 16, 8) && aligned(p.q, 8, 4) && aligned(p.k, 16, 8)) {
-      if (p.max_steps == 1) small_verify_steps<1>(p, stream);
-      else if (p.max_steps == 2) small_verify_steps<2>(p, stream);
-      else if (p.max_steps <= 4) small_verify_steps<4>(p, stream);
-      else small_verify_steps<8>(p, stream);
+      auto launch = [&](auto state_type) {
+        using S = decltype(state_type);
+        if (p.max_steps == 1) small_verify_steps<1, S>(p, stream);
+        else if (p.max_steps == 2) small_verify_steps<2, S>(p, stream);
+        else if (p.max_steps <= 4) small_verify_steps<4, S>(p, stream);
+        else small_verify_steps<8, S>(p, stream);
+      };
+      if (p.state.dtype == F32) launch(float{});
+      else launch(BF{});
       return;
     }
-    if (p.max_steps == 1) verify_steps<BF, float, BF, 1, 128>(p, stream);
-    else if (p.max_steps == 2) verify_steps<BF, float, BF, 2, 128>(p, stream);
-    else if (p.max_steps <= 4) verify_steps<BF, float, BF, 4, 128>(p, stream);
-    else verify_steps<BF, float, BF, 8, 128>(p, stream);
+    auto launch = [&](auto state_type) {
+      using S = decltype(state_type);
+      if (p.max_steps == 1) verify_steps<BF, S, BF, 1, 128>(p, stream);
+      else if (p.max_steps == 2) verify_steps<BF, S, BF, 2, 128>(p, stream);
+      else if (p.max_steps <= 4) verify_steps<BF, S, BF, 4, 128>(p, stream);
+      else verify_steps<BF, S, BF, 8, 128>(p, stream);
+    };
+    if (p.state.dtype == F32) launch(float{});
+    else launch(BF{});
     return;
   }
   PLA_GDN_REPLAY_DISPATCH(p.q.dtype, A, PLA_GDN_REPLAY_DISPATCH(p.state.dtype, S, PLA_GDN_REPLAY_DISPATCH(p.d.dtype, C, (verify_typed<A, S, C>(p, stream)))));
@@ -793,7 +871,18 @@ void launch_materialize(const Materialize& p, hggcStream_t stream) {
       // Narrow FP32 tiles expose more parallelism on small grids.
       launch_cached_tiles<float, 16>(p, heads, stream);
     else
-      launch_cached_tiles<float, 32>(p, heads, stream);
+      launch_cached_tiles<float, 32>(p, heads, stream, is_890p());
+    return;
+  }
+  // The general FP32 path also supports indexed ranges and separate targets.
+  // Limit the grid to 16 tiles per head so uint32 work increments stay in range.
+  if (p.format == CachedUKG && p.values.dtype == BF16 && p.state.dtype == F32 &&
+      p.capacity <= 16 && p.key_dim == 128 && p.value_dim <= 256 && p.value_dim % 16 == 0) {
+    const unsigned heads = unsigned(p.batch) * p.layers * p.value_heads;
+    if (p.value_dim % 32 || heads <= 48)
+      launch_cached_tiles<float, 16, true>(p, heads, stream);
+    else
+      launch_cached_tiles<float, 32, true>(p, heads, stream);
     return;
   }
   if (p.format == CompactDKG && !p.items.data && !p.n_items.data && !p.targets.data &&

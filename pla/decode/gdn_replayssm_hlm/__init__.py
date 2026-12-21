@@ -9,6 +9,7 @@ from typing import Optional
 
 import torch
 
+from ..gdn_replayssm import _C as _gdn_c
 from ..gdn_replayssm._C import cached_verify as _cached_verify
 from ..gdn_replayssm.contracts import (
     HistoryFormat,
@@ -26,6 +27,7 @@ __all__ = [
 ]
 
 _FLOATING = (torch.float16, torch.bfloat16, torch.float32)
+_commit_cached_fast = getattr(_gdn_c, "commit_cached_fast", None)
 
 
 def _integer(value, name, minimum=1, maximum=2**31 - 1):
@@ -295,6 +297,25 @@ def commit_gdn_cached_replay_history_layers(
     commit_pipeline_stages: Optional[int] = None,
 ) -> None:
     """Materialize old buffers across layers; caller retains descriptor pointees through completion."""
+    if (
+        _commit_cached_fast is not None
+        and ssm_state_descriptors is None
+        and ssm_state_num_layers is None
+        and ssm_state_layer_stride is None
+        and ssm_state_slot_stride is None
+        and commit_block_v is None
+        and commit_num_warps is None
+        and commit_pipeline_stages is None
+        and type(history_size) is int
+        and 1 <= history_size <= 16
+        and type(persistent_waves) is int
+        and 1 <= persistent_waves <= 0x7FFFFFFF
+        and _commit_cached_fast(
+            ssm_states, old_u, old_k, old_G, replay_work_items, n_writes, history_size
+        )
+    ):
+        return
+
     from ..gdn_replayssm import gdn_replay_materialize
 
     if not isinstance(ssm_states, torch.Tensor):

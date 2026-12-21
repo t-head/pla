@@ -948,6 +948,46 @@ class LifecycleTests(DeviceBase):
                         d["counts"][r] = 0
                         d["buffers"][r] = 1 - bank
 
+    def test_fixed_128_t3_history_survives_projection_cancellation(self):
+        c = CachedCase(B=1, H=1, HV=1, K=128, V=128, T=3, L=16)
+        d = make_cached_case(c, counts=[1], buffers=[0], shared_mapping=True, device=self.device)
+        # FP32 rounds 2**20 + 2**-5 back to 2**20. Cancel the projection
+        # first so the new U preserves the negative history contribution.
+        d["state"][1].zero_()[..., 0].fill_(2**20)
+        d["v"].fill_(2**20)
+        d["k"].zero_()[..., 0].fill_(1)
+        d["q"].zero_()[..., 1].fill_(1)
+        d["hk"][1, 0, 0].zero_()[..., 0].fill_(1)
+        d["u"][1, 0, 0].fill_(2**-5)
+        d["G"][1, 0, :, 0].zero_()
+        d["gate"].zero_()
+        d["beta"].fill_(1)
+        before = copy_case(d)
+        expected, masks = reference_cached(before)
+        self.assertTrue((expected["u"][1, 0, 1] == -(2**-5)).all())
+        getattr(self.adapter, UPDATE)(**adapter_kwargs(d))
+        self.t.cuda.synchronize(self.device)
+        self.check_writes(d, before, expected, masks)
+        self.bits(d["u"][1, 0, 1], self.t.full_like(before["u"][1, 0, 1], -(2**-5)))
+        self.read_only(d, before)
+
+    def test_fixed_128_fp32_mixed_overflow_large_grid(self):
+        # Keep all four boundary cases live on grids with 128, 208, 504, 512 or 520 heads.
+        # Null entries must leave their checkpoints and output bytes intact.
+        for steps, batch in ((1, 16), (3, 26), (4, 26), (3, 63), (3, 64), (3, 65), (4, 63), (4, 64), (4, 65)):
+            with self.subTest(T=steps, B=batch):
+                c = CachedCase(B=batch, H=2, HV=8, K=128, V=128, T=steps, L=16)
+                counts = [0, 16 - steps, 17 - steps, 16] + [0] * (batch - 4)
+                d = make_cached_case(c, counts=counts, shared_mapping=True, integer="int64",
+                                     null_rows=range(4, batch), device=self.device)
+                before = copy_case(d)
+                expected, masks = reference_cached(before)
+                getattr(self.adapter, UPDATE)(**adapter_kwargs(d))
+                self.t.cuda.synchronize(self.device)
+                self.check_writes(d, before, expected, masks)
+                self.check_fold(d, before, self.overflow_work(before))
+                self.read_only(d, before, state=False)
+
     def test_fixed_128_graph_device_metadata(self):
         for T, state_dtype in itertools.product((1, 4, 8), ("bfloat16", "float32")):
             c = CachedCase(B=2, H=2, HV=4, K=128, V=128, T=T, L=16, state_dtype=state_dtype)
@@ -1115,13 +1155,26 @@ class LifecycleTests(DeviceBase):
             self.read_only(d, fresh)
 
     def test_layered_workitems_ignored_column_partial_and_zero_device_counter(self):
-        c = CachedCase(H=1, HV=2)
-        layers = [make_cached_case(c, shared_mapping=True, counts=[3, 7, 11], seed=101 + layer, device=self.device)
+        self._layered_workitems(CachedCase(H=1, HV=2))
+
+    def test_layered_workitems_graph_counts_banks_and_null(self):
+        for value_dim in (16, 48, 128, 240, 256):
+            with self.subTest(V=value_dim):
+                self._layered_workitems(CachedCase(H=1, HV=2, K=128, V=value_dim, L=16), include_null=True)
+
+    def _layered_workitems(self, c, *, include_null=False, work_capacity=None):
+        counts = [0, 7, c.L] if include_null else [3, 7, 11]
+        layers = [make_cached_case(c, shared_mapping=True, counts=counts, seed=101 + layer, device=self.device)
                   for layer in range(2)]
         state = self.t.stack([d["state"] for d in layers])
         us, ks, gs = [self.t.stack([d[key] for d in layers]) for key in ("u", "hk", "G")]
-        items = self.t.tensor([[2147483647, 1, 3, 0], [-2147483648, 2, 7, 1], [-9, 3, 11, 0]],
-                              dtype=self.t.int32, device=self.device)
+        rows = [[2147483647, 1, counts[0], 0], [-2147483648, 2, counts[1], 1], [-9, 3, counts[2], 0]]
+        if include_null:
+            # Null sources must return before inspecting invalid history metadata.
+            rows.append([123, -1, -99, -99])
+        if work_capacity is not None:
+            rows.extend([[0, -1, -99, -99]] * (work_capacity - len(rows)))
+        items = self.t.tensor(rows, dtype=self.t.int32, device=self.device)
         n = self.t.tensor([0], dtype=self.t.int32, device=self.device)
         saved = [self.cpu(x) for x in (state, us, ks, gs, items)]
         graph = self.t.cuda.CUDAGraph()
@@ -1130,15 +1183,20 @@ class LifecycleTests(DeviceBase):
         getattr(self.adapter, COMMIT)(**kwargs)
         with self.t.cuda.graph(graph):
             getattr(self.adapter, COMMIT)(**kwargs)
-        for active in (0, 1, 2, 0, 3):
+        # Destinations are unique. Compute each reference only once, then
+        # select the slots written by each prefix of the captured work list.
+        work = [(slot, slot, count, bank) for _, slot, count, bank in rows]
+        folded = [reference_fold(d, work) for d in layers]
+        for active in (0, 1, 2, 0, len(rows)):
             state.copy_(saved[0])
             n.fill_(active)
             graph.replay()
             self.t.cuda.synchronize(self.device)
-            for layer, d in enumerate(layers):
-                work = [(int(row[1]), int(row[1]), int(row[2]), int(row[3])) for row in saved[-1][:active]]
-                self.close(state[layer], reference_fold(d, work), c.dtype, "state")
-                untouched = [slot for slot in range(state.shape[1]) if slot not in [w[0] for w in work]]
+            written = [w[0] for w in work[:active] if w[0] >= 0 and w[2] > 0]
+            untouched = [slot for slot in range(state.shape[1]) if slot not in written]
+            for layer, expected in enumerate(folded):
+                if written:
+                    self.close(state[layer, written], expected[written], c.dtype, "state")
                 self.bits(state[layer, untouched], saved[0][layer, untouched])
             for actual, before in zip((us, ks, gs, items), saved[1:]):
                 self.bits(actual, before)
@@ -1204,13 +1262,28 @@ class LifecycleTests(DeviceBase):
         self.bits(pool[[0, -1]], t.ones(2, dtype=t.float32))
 
     def test_layered_descriptors_and_sliced_slot_views(self):
-        c = CachedCase(B=2, H=1, HV=2)
+        self._layered_descriptors(CachedCase(B=2, H=1, HV=2))
+
+    def test_layered_descriptors_unaligned_pointees(self):
+        for value_dim in (16, 48, 128):
+            with self.subTest(V=value_dim):
+                self._layered_descriptors(CachedCase(B=2, H=1, HV=2, K=128, V=value_dim, L=16),
+                                          unaligned=True)
+
+    def _layered_descriptors(self, c, *, unaligned=False):
         layers = [make_cached_case(c, shared_mapping=True, counts=[3, 7], seed=811 + i, device=self.device) for i in range(2)]
         owners, views = [], []
         for d in layers:
-            owner = self.t.full((d["state"].shape[0] * 2 + 1, c.HV, c.V, c.K), 19.0,
-                                dtype=d["state"].dtype, device=self.device)
-            view = owner[1::2]
+            if unaligned:
+                width = c.HV * c.V * c.K
+                owner = self.t.full((2 + d["state"].shape[0] * (width + 3),), 19.0,
+                                    dtype=d["state"].dtype, device=self.device)
+                view = owner.as_strided(d["state"].shape, (width + 3, *d["state"].stride()[1:]),
+                                        storage_offset=1)
+            else:
+                owner = self.t.full((d["state"].shape[0] * 2 + 1, c.HV, c.V, c.K), 19.0,
+                                    dtype=d["state"].dtype, device=self.device)
+                view = owner[1::2]
             view.copy_(d["state"])
             owners.append(owner)
             views.append(view)
@@ -1225,14 +1298,24 @@ class LifecycleTests(DeviceBase):
                                      old_u=us, old_k=ks, old_G=gs, replay_work_items=items, n_writes=n, history_size=c.L)
         for layer, d in enumerate(layers):
             self.close(views[layer], reference_fold(d, [(2, 2, 7, 1)]), c.dtype, "state")
-            self.bits(owners[layer][::2], saved[layer][::2], "descriptor slot padding")
+            touched = self.t.zeros_like(saved[layer], dtype=self.t.bool)
+            touched.as_strided(views[layer].shape, views[layer].stride(),
+                               views[layer].storage_offset()).fill_(True)
+            self.bits(self.cpu(owners[layer])[~touched], saved[layer][~touched], "descriptor slot padding")
             for slot in (0, 1, 3, 4):
                 self.bits(views[layer][slot], d["state"][slot])
         for actual, before in zip((template, descriptors, us, ks, gs, items, n), saved[2:]):
             self.bits(actual, before)
 
     def test_layered_explicit_state_stride_arguments(self):
-        c = CachedCase(B=2, H=1, HV=2)
+        self._layered_explicit_strides(CachedCase(B=2, H=1, HV=2))
+
+    def test_layered_explicit_strides_for_cached_tiles(self):
+        for value_dim in (16, 48, 128):
+            with self.subTest(V=value_dim):
+                self._layered_explicit_strides(CachedCase(B=2, H=1, HV=2, K=128, V=value_dim, L=16))
+
+    def _layered_explicit_strides(self, c):
         ds = [make_cached_case(c, shared_mapping=True, counts=[3, 7], seed=90 + i, device=self.device) for i in range(2)]
         owner = self.t.full((2, ds[0]["state"].shape[0] * 2, c.HV, c.V, c.K), 19.0,
                             dtype=ds[0]["state"].dtype, device=self.device)
@@ -1249,6 +1332,86 @@ class LifecycleTests(DeviceBase):
         for i, d in enumerate(ds):
             self.close(views[i], reference_fold(d, [(1, 1, 3, 0)]), c.dtype, "state")
         self.bits(owner[:, ::2], saved[:, ::2])
+
+    def test_layered_indexed_targets_subranges_and_zero_copy(self):
+        for value_dim in (16, 128):
+            c = CachedCase(H=1, HV=2, K=128, V=value_dim, L=16)
+            with self.subTest(V=value_dim):
+                d = make_cached_case(c, shared_mapping=True, counts=[16, 0, 16],
+                                     strided=True, device=self.device)
+                before = copy_case(d)
+                expected = before["state"].double().clone()
+                for hv in range(c.HV):
+                    gates = before["G"][1, 0, hv, 3:7] - before["G"][1, 0, hv, 2]
+                    value = fold_head(c, before["state"][1, hv].tolist(),
+                                      before["u"][1, 0, 3:7, hv].tolist(),
+                                      before["hk"][1, 0, 3:7, 0].tolist(), gates.tolist(), typed=True)
+                    expected[4, hv] = self.t.tensor(value, dtype=self.t.float64)
+                expected[5].copy_(before["state"][2])
+                ints = lambda values: self.t.tensor(values, dtype=self.t.int64, device=self.device)
+                work = self.api.MaterializeWork(state_indices=ints([1, 2, -1, 3]),
+                                               replay_indices=ints([1, 2, -99, -99]),
+                                               metadata_indices=ints([0, 1, -99, -99]),
+                                               lengths=ints([4, 0, -99, -99]), starts=ints([3, 0, -99, -99]),
+                                               buffers=ints([0, 1, -99, -99]), target_state_indices=ints([4, 5, 3, -1]))
+                metadata = [(value, self.cpu(value)) for value in vars(work).values() if value is not None]
+                history = self.api.ReplayHistory(self.api.HistoryFormat.CACHED_UKG_DOUBLE,
+                                                d["u"].unsqueeze(0), d["hk"].unsqueeze(0), d["G"].unsqueeze(0))
+                self.api.gdn_replay_materialize(d["state"].unsqueeze(0), history, work)
+                self.t.cuda.synchronize(self.device)
+                self.close(d["state"], expected, c.dtype, "state")
+                self.bits(d["state"][:4], before["state"][:4], "source and null-target checkpoints")
+                self.bits(d["state"][5], before["state"][2], "zero-count target copy")
+                for key in ("u", "hk", "G"):
+                    self.bits(d[key], before[key])
+                for actual, saved in metadata:
+                    self.bits(actual, saved)
+
+    def test_layered_grouped_heads_with_partial_device_count(self):
+        # More than 48 heads selects 32-row tiles for V=64 and V=128.
+        for heads, value_heads, width in ((2, 6, 64), (8, 16, 128)):
+            with self.subTest(H=heads, HV=value_heads, V=width):
+                self._layered_workitems(CachedCase(H=heads, HV=value_heads, K=128, V=width, L=16),
+                                        include_null=True, work_capacity=128)
+
+    def test_layered_all_history_capacities_and_counts(self):
+        for width in (32, 128):
+            for capacity in range(1, 17):
+                c = CachedCase(B=1, H=1, HV=1, K=128, V=width, T=1, L=capacity)
+                d = make_cached_case(c, shared_mapping=True, counts=[capacity], device=self.device)
+                before = copy_case(d)
+                bank = int(d["buffers"][1])
+                items = self.t.tensor([[0, 1, capacity, bank]], dtype=self.t.int32, device=self.device)
+                n = self.t.tensor([1], dtype=self.t.int32, device=self.device)
+                for count in range(capacity + 1):
+                    with self.subTest(V=width, capacity=capacity, count=count):
+                        d["state"].copy_(before["state"])
+                        items[0, 2] = count
+                        saved_items = self.cpu(items)
+                        self.adapter_commit(d, items, n)
+                        self.t.cuda.synchronize(self.device)
+                        self.check_fold(d, before, [(1, 1, count, bank)])
+                        self.bits(items, saved_items)
+                        self.assertEqual(int(n), 1)
+                        for key in ("u", "hk", "G"):
+                            self.bits(d[key], before[key])
+
+    def test_layered_scaled_hi_lo_cancellation(self):
+        c = CachedCase(B=1, H=1, HV=1, K=128, V=128, L=16)
+        d = make_cached_case(c, shared_mapping=True, counts=[16], device=self.device)
+        d["state"].fill_(0.015625)
+        d["u"][1, 0].fill_(1.0078125)
+        d["hk"][1, 0].fill_(0.125)
+        d["hk"][1, 0, 1::2].neg_()
+        d["G"][1, 0, 0] = -self.t.arange(1, 17, dtype=self.t.float32, device=self.device) * 0.03125
+        before = copy_case(d)
+        items = self.t.tensor([[0, 1, 16, 0]], dtype=self.t.int32, device=self.device)
+        n = self.t.tensor([1], dtype=self.t.int32, device=self.device)
+        self.adapter_commit(d, items, n)
+        self.t.cuda.synchronize(self.device)
+        self.check_fold(d, before, [(1, 1, 16, 0)])
+        for key in ("u", "hk", "G"):
+            self.bits(d[key], before[key])
 
     def test_adapter_performance_hints_do_not_change_math(self):
         c = CachedCase(H=1, HV=4, K=32, V=32)
@@ -1382,6 +1545,7 @@ class BoundaryTests(DeviceBase):
                   old_k=d["hk"].unsqueeze(0), old_G=d["G"].unsqueeze(0), replay_work_items=items,
                   n_writes=n, history_size=d["config"].L)
         mutations = [dict(replay_work_items=items[:, :3]), dict(replay_work_items=items.float()),
+                     dict(replay_work_items=items.long()), dict(n_writes=n.long()),
                      dict(n_writes=n.float()), dict(n_writes=t.zeros((1, 1), dtype=t.int32, device=self.device)),
                      dict(n_writes=n.cpu()), dict(old_G=kw["old_G"].half()),
                      dict(ssm_states=d["state"], ssm_state_descriptors=t.zeros((1, 2), dtype=t.float32, device=self.device)),
