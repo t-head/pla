@@ -90,7 +90,8 @@ __device__ __forceinline__ S* materialize_state(const Materialize& p, int layer,
 // A short launch encodes the V partition in grid.x. The persistent launch
 // (ShortSplits == 0) picks its partition from the device-resident count.
 template <class S, int V, bool General, bool Packed = false, unsigned ShortSplits = 0,
-          bool TwoPass = true, bool GateCache = false, bool PairRows = false>
+          bool TwoPass = true, bool GateCache = false, bool PairRows = false,
+          bool StreamState = false>
 __global__ __launch_bounds__(128) void materialize_cached_kernel(Materialize p) {
   constexpr int K = 128, T = 16, E = sizeof(uint4) / sizeof(S);
   constexpr int U = T * V / 128;  // One group of adjacent values per thread.
@@ -102,6 +103,7 @@ __global__ __launch_bounds__(128) void materialize_cached_kernel(Materialize p) 
   constexpr bool Short = ShortSplits != 0;
   static_assert(!Short || (Packed && TwoPass && (ShortSplits == 1 || ShortSplits == 2)));
   static_assert(!PairRows || (!Short && Packed && TwoPass));
+  static_assert(!StreamState || (Packed && TwoPass && GateCache && !Short && !PairRows));
   // The single-batch launch uses y and z directly for the value head
   // and layer. Read the split from the grid to share the loop schedule.
   constexpr bool Single = ShortSplits == 2 && !GateCache;
@@ -140,10 +142,12 @@ __global__ __launch_bounds__(128) void materialize_cached_kernel(Materialize p) 
   constexpr unsigned reuse_limit = TwoPass ? 128u : 384u;
   const unsigned threshold = !Packed ? gridDim.x :
       (gridDim.x / 2u < reuse_limit ? gridDim.x / 2u : reuse_limit);
-  const bool reuse = PairRows || (!single_tile && work >= threshold);
+  // StreamState has more than half a grid of heads even for a single
+  // active request. Its CTAs always own all four V tiles of a head.
+  const bool reuse = StreamState || PairRows || (!single_tile && work >= threshold);
   // A power-of-two split avoids dividing CTA indices by a runtime count.
   const unsigned split_shift = PairRows ? unsigned(work == 1) : Short ? (ShortSplits == 2 ? 1u : 0u) :
-      (!Packed || !reuse) ? 0u :
+      (StreamState || !Packed || !reuse) ? 0u :
       (TwoPass && work <= gridDim.x / 4u ? 2u : (work <= gridDim.x / 2u ? 1u : 0u));
   const unsigned first = Short ? 0u : (reuse ? blockIdx.x >> split_shift : blockIdx.x / tiles);
   const unsigned stride = PairRows ? 2u : (reuse ? gridDim.x >> split_shift : gridDim.x / tiles);
@@ -229,9 +233,10 @@ __global__ __launch_bounds__(128) void materialize_cached_kernel(Materialize p) 
     const int tiles_per_cta = v_count;
     const int swizzle = (Packed && TwoPass && (Short || reuse)) ? ((layer + hv) & (tiles_per_cta - 1)) : 0;
     // Stagger the first four state rows across the 2 KiB quarters of an
-    // 8 KiB stripe. The V tile already alternates on the low bit of hv.
+    // 8 KiB stripe. Skip the head bits already used to select the V tile.
     // Prefetch, shared delta and output all use the same row permutation.
-    const int quarter = Single ? ((layer + (hv >> 1)) & 3) : 0;
+    const int quarter = StreamState ? ((layer + (hv >> 2)) & 3) :
+                        Single ? ((layer + (hv >> 1)) & 3) : 0;
     const int row_local_s = (tid >> 5), col_local_s = (tid & 31) * 4;
     uint2 first_values{};
     if constexpr (StageInput) {
@@ -241,7 +246,7 @@ __global__ __launch_bounds__(128) void materialize_cached_kernel(Materialize p) 
         first_values = *reinterpret_cast<const uint2*>(src);
       }
     }
-    constexpr bool PrefetchState = Packed && TwoPass && (Short || PairRows);
+    constexpr bool PrefetchState = Packed && TwoPass && (Short || PairRows || StreamState);
     uint4 old_pre[PrefetchState ? 4 : 1];
     if constexpr (PrefetchState) {
       const S* const s0 = state + ((base_tile + swizzle) * V) * K;
@@ -456,6 +461,10 @@ void launch_cached_tiles(const Materialize& p, unsigned heads, hggcStream_t stre
         return;
       }
       const unsigned row_heads = p.layers * p.value_heads;
+      constexpr unsigned persistent_blocks = 768;
+      // At capacity, 2^18 heads read and write 32 GiB of FP32 state.
+      // Keep the shorter loops on the original schedule.
+      constexpr unsigned stream_threshold = 1u << 18;
       if (heads < 128) {
         const unsigned packed_grid = (p.value_dim / V) * heads;
         materialize_cached_kernel<S, V, General, true, 0, true, false><<<packed_grid, 128, 0, stream>>>(p);
@@ -486,8 +495,12 @@ void launch_cached_tiles(const Materialize& p, unsigned heads, hggcStream_t stre
         // head's keys for all V tiles and process two rows per grid stride.
         const dim3 pairs(2u, p.value_heads, p.layers);
         materialize_cached_kernel<S, V, General, true, 0, true, false, true><<<pairs, 128, 0, stream>>>(p);
+      } else if (heads >= stream_threshold && row_heads > persistent_blocks / 2) {
+        materialize_cached_kernel<S, V, General, true, 0, true, true, false, true>
+            <<<persistent_blocks, 128, 0, stream>>>(p);
       } else {
-        materialize_cached_kernel<S, V, General, true, 0, true, true><<<768u, 128, 0, stream>>>(p);
+        materialize_cached_kernel<S, V, General, true, 0, true, true>
+            <<<persistent_blocks, 128, 0, stream>>>(p);
       }
       return;
     }

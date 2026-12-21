@@ -732,6 +732,43 @@ inline void launch_sglang_fma_commit_index(CommitTrackLite q, dim3 grid, bool i3
   else launch_sglang_fma_commit_flag<S, K, V, TILE_V, false>(q, grid, i8, residual, tracking, stream);
 }
 
+#if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ >= 150
+// Same transposed TC02 operand layout as the cached fold matrix kernel.
+template <bool OperandA, class Fragment>
+__device__ __forceinline__ void sglang_load_fold_tile(Fragment& fragment, const BF* base,
+                                                       int pitch, int lane) {
+  static_assert(sizeof(fragment.x) == sizeof(uint4));
+  const int row = (lane & 7) + (OperandA ? (lane & 16) / 2 : (lane & 8));
+  const int col = OperandA ? (lane & 8) : (lane & 16) / 2;
+  const auto addr = static_cast<uint32_t>(__cvta_generic_to_shared(base + row * pitch + col));
+  uint4 raw;
+  asm volatile(
+      "ppu.tc02.ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
+      : "=r"(raw.x), "=r"(raw.y), "=r"(raw.z), "=r"(raw.w) : "r"(addr) : "memory");
+  __builtin_memcpy(fragment.x, &raw, sizeof(raw));
+}
+
+// Each lane transfers aligned 16-byte vectors. A K128 FP32 tile needs two
+// copy groups. The caller waits for both before any warp reads the tile.
+template <int K, int Pitch, int Vectors, class S>
+__device__ __forceinline__ void sglang_prefetch_checkpoint(S* state_tile, const S* source, int tid) {
+  constexpr int E = sizeof(uint4) / sizeof(S);
+  static_assert(K % E == 0 && Pitch % E == 0);
+  static_assert(Vectors >= 1 && Vectors <= 16);
+  #pragma unroll
+  for (int j = 0; j < Vectors; ++j) {
+    const int x = (j * 128 + tid) * E;
+    const int sm = (x / K) * Pitch + x % K;
+    const auto dst = static_cast<uint32_t>(__cvta_generic_to_shared(state_tile + sm));
+    const S* src = source + x;
+    asm volatile("ppu.cp.async.cg.shared.global [%0], [%1], 16;"
+                 :: "r"(dst), "l"(src) : "memory");
+    if ((j & 7) == 7 || j + 1 == Vectors)
+      asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+  }
+}
+#endif
+
 template <class S, int K, int V, int TILE_V, bool I32, bool I8_FLAG, bool Residual, bool Tracking, int ROWS_PER_CTA = 1, bool CursorStep = false, bool PipeOld = false>
 __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLite q, int batch = 0) {
 #if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ >= 150
@@ -742,21 +779,26 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
   constexpr int K8 = K / 8, DE = TILE_V / 8, K_TILES = K / 64, GROUPS = ((SUB_V / 16) * (K / 16)) / 4;
   constexpr int E = sizeof(uint4) / sizeof(S);
   constexpr int V_ELEMS = (SUB_V * K) / (E * 128);
-  // Stream FP32 checkpoints straight into the accumulator tile on residual folds.
-  // Carrying a vector array across passes here costs a stack frame on 890P.
-  constexpr bool DIRECT_OLD = Residual && std::is_same_v<S, float>;
-  constexpr bool KEEP_OLD = !DIRECT_OLD && Tracking && (sizeof(S) == 2 || TILE_V == 32);
-  constexpr bool PIPE_OLD = !DIRECT_OLD && PipeOld && !Tracking && (SUB_PASSES > 1);
+  // The residual path stages a full tile in checkpoint precision.
+  constexpr int STATE_PITCH = K + 8;
+  // A tracked output and its fold consume the same original checkpoint.
+  constexpr bool REUSE_STATE = Residual && Tracking && K == 64 && sizeof(S) == 4;
+  constexpr int STATE_VECTORS = TILE_V * K / (128 * E);
+  constexpr bool KEEP_OLD = !Residual && Tracking && (sizeof(S) == 2 || TILE_V == 32);
+  constexpr bool PIPE_OLD = !Residual && PipeOld && !Tracking && (SUB_PASSES > 1);
   constexpr int ROW_THREADS = K / 4, RGROUPS = 128 / ROW_THREADS, V_ITERS = 16 / RGROUPS, V_STEPS = TILE_V / 16;
   static_assert((K == 64 && V == 64) || (K == 128 && V == 128));
   static_assert(TILE_V == 32 || TILE_V == 64);
   static_assert(15 * VP + TILE_V - 1 < CAP * VP && 15 * KP + K - 1 < CAP * KP);
   constexpr bool ONE_PASS_64_ALIAS = (K == 64 && TILE_V == 64 && !Residual && !Tracking && sizeof(S) == 2);
-  constexpr bool ALIAS_KEYS_DELTA = Residual || (K == 128 && Tracking) || (K == 64 && !Tracking && !ONE_PASS_64_ALIAS);
+  // Reuse key storage on all wide K128 residual tiles to lower shared memory usage.
+  constexpr bool ALIAS_KEYS_DELTA = Residual ? (K == 128 && TILE_V == 64)
+      : ((K == 128 && Tracking) || (K == 64 && !Tracking && !ONE_PASS_64_ALIAS));
   constexpr int KEY_SLOTS = Residual ? 2 * CAP * KP : CAP * KP;
   constexpr size_t KEY_BYTES = sizeof(BF) * KEY_SLOTS;
   constexpr size_t HI_BYTES = sizeof(BF) * CAP * VP;
-  constexpr size_t DELTA_BYTES = ONE_PASS_64_ALIAS ? sizeof(float) * TILE_V * K : sizeof(float) * SUB_V * K;
+  constexpr size_t DELTA_BYTES = Residual ? sizeof(S) * TILE_V * STATE_PITCH
+      : sizeof(float) * (ONE_PASS_64_ALIAS ? TILE_V : SUB_V) * K;
   constexpr size_t ALIAS_MIN_BYTES = KEY_BYTES + 2 * HI_BYTES;
   constexpr size_t BUF_U4 = ONE_PASS_64_ALIAS
       ? (((DELTA_BYTES > ALIAS_MIN_BYTES ? DELTA_BYTES : ALIAS_MIN_BYTES) + 15) / 16)
@@ -912,6 +954,31 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
       const int count = max(do_fold ? n : 0, do_track_mm ? nt : 0);
       if (count == 0) break;
 
+      // Both phases consume prefixes of the same ring. Stage raw BF16 bits
+      // before key loading, but apply each phase's weight independently.
+      constexpr bool CACHE_INPUTS = REUSE_STATE && TILE_V == 64;
+      uint4 cached_d{}, cached_dr{};
+      float cached_gate = 0.f;
+      if constexpr (CACHE_INPUTS) {
+        const int t = tid >> 3, v = vbase + (tid & 7) * DE;
+        if (t < count) {
+          const int phys = (base + t) & (p.capacity - 1);
+          cached_d = *reinterpret_cast<const uint4*>(static_cast<const BF*>(p.d.data) +
+              ring_offset(p.d, layer, replay, hv, phys, p.value_dim, v, p.capacity));
+          cached_dr = *reinterpret_cast<const uint4*>(static_cast<const BF*>(p.dr.data) +
+              ring_offset(p.dr, layer, replay, hv, phys, p.value_dim, v, p.capacity));
+        }
+        if (lane < count)
+          cached_gate = read<float>(p.g, layer * p.g.stride[0] +
+              replay * p.g.stride[1] + int64_t(hv) * p.capacity +
+              ((base + lane) & (p.capacity - 1)));
+      }
+
+      S* const state_tile = reinterpret_cast<S*>(smem.std_mem.buf);
+      if constexpr (REUSE_STATE) {
+        sglang_prefetch_checkpoint<K, STATE_PITCH, STATE_VECTORS>(state_tile, state_src_base + vbase * K, tid);
+      }
+
       {
         const uint4 zero = make_uint4(0, 0, 0, 0);
         #pragma unroll
@@ -950,14 +1017,19 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
       }
       using KeyTile = awmma::fragment<awmma::matrix_b, 16, 16, 16, BF, awmma::row_major>;
       KeyTile cached_keys[ONE_PASS_64_ALIAS ? 1 : K_TILES], cached_kr[(Residual && !ONE_PASS_64_ALIAS) ? K_TILES : 1];
-      if constexpr (Tracking || ALIAS_KEYS_DELTA) {
+      if constexpr ((!Residual && Tracking) || ALIAS_KEYS_DELTA) {
         __syncthreads();
         #pragma unroll
         for (int kt_i = 0; kt_i < K_TILES; ++kt_i) {
           const int kt = (warp + kt_i * 4) * 16;
-          awmma::load_matrix_sync(cached_keys[kt_i], keys + kt, KP);
-          if constexpr (Residual) awmma::load_matrix_sync(cached_kr[kt_i], key_residual + kt, KP);
+          if constexpr (Residual) {
+            sglang_load_fold_tile<false>(cached_keys[kt_i], keys + kt, KP, lane);
+            sglang_load_fold_tile<false>(cached_kr[kt_i], key_residual + kt, KP, lane);
+          } else {
+            awmma::load_matrix_sync(cached_keys[kt_i], keys + kt, KP);
+          }
         }
+        if constexpr (Residual) __syncthreads();
       }
 
       const int dt = tid >> 3, dv = (tid & 7) * DE;
@@ -969,7 +1041,12 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
         const int length = Tracking ? (phase == 0 ? nt : n) : n;
         const int64_t dst_slot = Tracking ? (phase == 0 ? target : slot) : slot;
         constexpr bool EARLY_OLD = K == 64 && TILE_V == 64 && sizeof(S) == 4 && !Residual && !Tracking && !KEEP_OLD && !PIPE_OLD;
-        uint4 old_sub[(KEEP_OLD || PIPE_OLD || ONE_PASS_64_ALIAS) ? 1 : V_ELEMS];
+        uint4 old_sub[(Residual || KEEP_OLD || PIPE_OLD || ONE_PASS_64_ALIAS) ? 1 : V_ELEMS];
+        if constexpr (Residual && !REUSE_STATE) {
+          // Every lane copies aligned, consecutive 16-byte vectors. Keep the
+          // checkpoint transfer in flight during the gate scan and D/Dr split.
+          sglang_prefetch_checkpoint<K, STATE_PITCH, STATE_VECTORS>(state_tile, state_src_base + vbase * K, tid);
+        }
         if constexpr (EARLY_OLD) {
           #pragma unroll
           for (int j = 0; j < V_ELEMS; ++j) {
@@ -978,9 +1055,17 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
           }
         }
         const int t_gate = length - 1 - lane;
-        const float gate = t_gate >= 0 ? read<float>(p.g, layer * p.g.stride[0] +
-            replay * p.g.stride[1] + int64_t(hv) * p.capacity +
-            ((base + t_gate) & (p.capacity - 1))) : 0.f;
+        float gate;
+        if constexpr (CACHE_INPUTS) {
+          // All lanes must participate. Preserve the original reverse scan
+          // including its zero padding and FP32 reduction order.
+          const float g = __shfl_sync(0xffffffffu, cached_gate, t_gate & 31);
+          gate = t_gate >= 0 ? g : 0.f;
+        } else {
+          gate = t_gate >= 0 ? read<float>(p.g, layer * p.g.stride[0] +
+              replay * p.g.stride[1] + int64_t(hv) * p.capacity +
+              ((base + t_gate) & (p.capacity - 1))) : 0.f;
+        }
         const float prefix = warp_inclusive_sum(gate, lane);
         const float previous = __shfl_up_sync(0xffffffffu, prefix, 1);
         const float total = __shfl_sync(0xffffffffu, prefix, 31);
@@ -993,7 +1078,9 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
         if (dt < length) {
           float u[DE];
           const int phys = (base + dt) & (p.capacity - 1);
-          if constexpr (DE == 8)
+          if constexpr (CACHE_INPUTS)
+            load_bf16x8(&cached_d, u);
+          else if constexpr (DE == 8)
             load_bf16x8(static_cast<const BF*>(p.d.data) +
                 ring_offset(p.d, layer, replay, hv, phys, p.value_dim, vbase + dv, p.capacity), u);
           else
@@ -1007,7 +1094,9 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
           }
           if constexpr (Residual) {
             float r[DE];
-            if constexpr (DE == 8)
+            if constexpr (CACHE_INPUTS)
+              load_bf16x8(&cached_dr, r);
+            else if constexpr (DE == 8)
               load_bf16x8(static_cast<const BF*>(p.dr.data) +
                   ring_offset(p.dr, layer, replay, hv, phys, p.value_dim, vbase + dv, p.capacity), r);
             else
@@ -1031,10 +1120,89 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
           *reinterpret_cast<PackVec*>(hi + off) = *reinterpret_cast<const PackVec*>(dr_hi);
           *reinterpret_cast<PackVec*>(lo + off) = *reinterpret_cast<const PackVec*>(dr_lo);
         }
+        if constexpr (Residual) {
+          if (!REUSE_STATE || phase == 0 || !do_track_mm)
+            asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
+        }
         __syncthreads();
 
         S* const state_dst_base = static_cast<S*>(p.state.data) + state_head_off + dst_slot * p.state.stride[1];
-        if constexpr (ONE_PASS_64_ALIAS) {
+        if constexpr (Residual) {
+          using A = awmma::fragment<awmma::matrix_a, 16, 16, 16, BF, awmma::col_major>;
+          using Acc = awmma::fragment<awmma::accumulator, 16, 16, 16, float>;
+          using Pair = typename std::conditional<sizeof(S) == 4, uint2, uint32_t>::type;
+          static_assert(Acc::num_elements == 8 && sizeof(Pair) == 2 * sizeof(S));
+          if constexpr (!ALIAS_KEYS_DELTA) {
+            #pragma unroll
+            for (int ks = 0; ks < K_TILES; ++ks) {
+              const int kt = 16 * warp + 64 * ks;
+              sglang_load_fold_tile<false>(cached_keys[ks], keys + kt, KP, lane);
+              sglang_load_fold_tile<false>(cached_kr[ks], key_residual + kt, KP, lane);
+            }
+          }
+          // A warp owns the same K columns for the whole tile. Each accumulator
+          // pair replaces its own two checkpoint values, without a CTA round trip.
+          constexpr int V_UNROLL = K == 64 && TILE_V == 32 ? 2 : 1;
+          #pragma unroll V_UNROLL
+          for (int vt = 0; vt < TILE_V; vt += 16) {
+            A a_hi, a_lo, r_hi, r_lo;
+            sglang_load_fold_tile<true>(a_hi, hi + vt, VP, lane);
+            sglang_load_fold_tile<true>(a_lo, lo + vt, VP, lane);
+            sglang_load_fold_tile<true>(r_hi, hi + CAP * VP + vt, VP, lane);
+            sglang_load_fold_tile<true>(r_lo, lo + CAP * VP + vt, VP, lane);
+            #pragma unroll
+            for (int ks = 0; ks < K_TILES; ++ks) {
+              const int kt = 16 * warp + 64 * ks;
+              Acc delta, key_low, value_low, cross;
+              awmma::fill_fragment(delta, 0.f);
+              awmma::fill_fragment(key_low, 0.f);
+              awmma::fill_fragment(value_low, 0.f);
+              awmma::fill_fragment(cross, 0.f);
+              awmma::mma_sync(delta, a_hi, cached_keys[ks], delta);
+              awmma::mma_sync(delta, a_lo, cached_keys[ks], delta);
+              awmma::mma_sync(key_low, a_hi, cached_kr[ks], key_low);
+              awmma::mma_sync(key_low, a_lo, cached_kr[ks], key_low);
+              awmma::mma_sync(value_low, r_hi, cached_keys[ks], value_low);
+              awmma::mma_sync(value_low, r_lo, cached_keys[ks], value_low);
+              awmma::mma_sync(cross, r_hi, cached_kr[ks], cross);
+              awmma::mma_sync(cross, r_lo, cached_kr[ks], cross);
+              #pragma unroll
+              for (int i = 0; i < 4; ++i) {
+                const int v = vt + (lane >> 2) + (i & 1) * 8;
+                const int k = kt + (lane & 3) * 2 + (i >> 1) * 8;
+                Pair* const ptr = reinterpret_cast<Pair*>(state_tile + v * STATE_PITCH + k);
+                const Pair old_pair = *ptr;
+                S old[2], out[2];
+                __builtin_memcpy(old, &old_pair, sizeof(Pair));
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                  const int e = 2 * i + j;
+                  const float correction = (key_low.x[e] + value_low.x[e]) + cross.x[e];
+                  out[j] = S(fmaf(float(old[j]), decay, delta.x[e]) + correction);
+                }
+                Pair packed;
+                __builtin_memcpy(&packed, out, sizeof(Pair));
+                if constexpr (REUSE_STATE) {
+                  // Keep the original tile intact for a possible second prefix.
+                  __stcs(reinterpret_cast<Pair*>(state_dst_base + (vbase + v) * K + k), packed);
+                } else {
+                  *ptr = packed;
+                }
+              }
+            }
+          }
+          if constexpr (!REUSE_STATE) {
+            __syncthreads();
+            #pragma unroll 4
+            for (int j = 0; j < STATE_VECTORS; ++j) {
+              const int x = (j * 128 + tid) * E;
+              const int sm = (x / K) * STATE_PITCH + x % K;
+              const uint4 out = *reinterpret_cast<const uint4*>(state_tile + sm);
+              __stcs(reinterpret_cast<uint4*>(state_dst_base + vbase * K + x), out);
+            }
+          }
+          if (Tracking && phase == 0 && do_fold) __syncthreads();
+        } else if constexpr (ONE_PASS_64_ALIAS) {
           awmma::fragment<awmma::matrix_a, 16, 16, 16, BF, awmma::col_major> a_hi, a_lo;
           awmma::load_matrix_sync(a_hi, hi + warp * 16, VP);
           awmma::load_matrix_sync(a_lo, lo + warp * 16, VP);
@@ -1098,13 +1266,12 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
           for (int kt_i = 0; kt_i < K_TILES; ++kt_i) {
             const int kt = (warp + kt_i * 4) * 16;
             awmma::load_matrix_sync(cached_keys[kt_i], keys + kt, KP);
-            if constexpr (Residual) awmma::load_matrix_sync(cached_kr[kt_i], key_residual + kt, KP);
           }
         }
         #pragma unroll
         for (int sub = 0; sub < SUB_PASSES; ++sub) {
           const int vbase_sub = vbase + sub * SUB_V;
-          if constexpr (!DIRECT_OLD && !KEEP_OLD && !PIPE_OLD && !EARLY_OLD) {
+          if constexpr (!KEEP_OLD && !PIPE_OLD && !EARLY_OLD) {
             if (sub == 0) {
               #pragma unroll
               for (int j = 0; j < V_ELEMS; ++j) {
@@ -1112,27 +1279,6 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
                 old_sub[j] = reinterpret_cast<const uint4*>(state_src_base + int64_t(vbase) * K)[u];
               }
             }
-          }
-          if constexpr (Residual) {
-            // All warps have cached both key planes. Reuse their storage for the
-            // checkpoint so each warp can finish its own tile in FP32.
-            #pragma unroll
-            for (int j = 0; j < V_ELEMS; ++j) {
-              const int u = j * 128 + tid;
-              if constexpr (DIRECT_OLD) {
-                reinterpret_cast<uint4*>(delta_smem)[u] =
-                    reinterpret_cast<const uint4*>(state_src_base + int64_t(vbase_sub) * K)[u];
-              } else {
-                const uint4 old_j = KEEP_OLD ? old_kept[sub * V_ELEMS + j]
-                    : (PIPE_OLD ? old_kept[j] : old_sub[(!KEEP_OLD && !PIPE_OLD) ? j : 0]);
-                const S* src = reinterpret_cast<const S*>(&old_j);
-                #pragma unroll
-                for (int i = 0; i < E; i += 4)
-                  *reinterpret_cast<float4*>(delta_smem + u * E + i) =
-                      make_float4(float(src[i]), float(src[i + 1]), float(src[i + 2]), float(src[i + 3]));
-              }
-            }
-            __syncthreads();
           }
           #pragma unroll
           for (int group = 0; group < GROUPS; ++group) {
@@ -1146,28 +1292,6 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
             awmma::fill_fragment(delta, 0.f);
             awmma::mma_sync(delta, a_hi, cached_keys[k_slot], delta);
             awmma::mma_sync(delta, a_lo, cached_keys[k_slot], delta);
-            if constexpr (Residual) {
-              decltype(delta) key_low, value_low, cross, checkpoint;
-              awmma::fill_fragment(key_low, 0.f);
-              awmma::fill_fragment(value_low, 0.f);
-              awmma::fill_fragment(cross, 0.f);
-              awmma::mma_sync(key_low, a_hi, cached_kr[k_slot], key_low);
-              awmma::mma_sync(key_low, a_lo, cached_kr[k_slot], key_low);
-              const int off = CAP * VP + sub * SUB_V + vt;
-              awmma::load_matrix_sync(a_hi, hi + off, VP);
-              awmma::load_matrix_sync(a_lo, lo + off, VP);
-              awmma::mma_sync(value_low, a_hi, cached_keys[k_slot], value_low);
-              awmma::mma_sync(value_low, a_lo, cached_keys[k_slot], value_low);
-              awmma::mma_sync(cross, a_hi, cached_kr[k_slot], cross);
-              awmma::mma_sync(cross, a_lo, cached_kr[k_slot], cross);
-              awmma::load_matrix_sync(checkpoint, delta_smem + vt * K + kt, K, awmma::mem_row_major);
-              // Cancel the checkpoint against the high product before adding corrections.
-              #pragma unroll
-              for (int e = 0; e < decltype(delta)::num_elements; ++e) {
-                const float correction = (key_low.x[e] + value_low.x[e]) + cross.x[e];
-                delta.x[e] = fmaf(checkpoint.x[e], decay, delta.x[e]) + correction;
-              }
-            }
             awmma::store_matrix_sync(delta_smem + vt * K + kt, delta, K, awmma::mem_row_major);
           }
           __syncthreads();
@@ -1176,19 +1300,6 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
           for (int j = 0; j < V_ELEMS; ++j) {
             const int u = j * 128 + tid;
             const int ebase = u * E;
-            if constexpr (Residual) {
-              uint4 out_u4;
-              if constexpr (std::is_same_v<S, float>) {
-                out_u4 = reinterpret_cast<const uint4*>(delta_smem)[u];
-              } else {
-                S outp[E];
-                #pragma unroll
-                for (int i = 0; i < E; ++i) outp[i] = S(delta_smem[ebase + i]);
-                __builtin_memcpy(&out_u4, outp, sizeof(out_u4));
-              }
-              __stcs(reinterpret_cast<uint4*>(state_dst_base + int64_t(vbase_sub) * K) + u, out_u4);
-              continue;
-            }
             const uint4 old_j = KEEP_OLD ? old_kept[sub * V_ELEMS + j] : (PIPE_OLD ? old_kept[j] : old_sub[(!KEEP_OLD && !PIPE_OLD) ? j : 0]);
             if constexpr (std::is_same_v<S, float>) {
               const float* oldp = reinterpret_cast<const float*>(&old_j);
@@ -1213,7 +1324,7 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
               __stcs(reinterpret_cast<uint4*>(state_dst_base + int64_t(vbase_sub) * K) + u, out_u4);
             }
           }
-          if constexpr (!DIRECT_OLD && !KEEP_OLD && !PIPE_OLD) {
+          if constexpr (!KEEP_OLD && !PIPE_OLD) {
             if (sub + 1 < SUB_PASSES) {
               const int vbase_next = vbase + (sub + 1) * SUB_V;
               #pragma unroll
@@ -1633,15 +1744,33 @@ inline void launch_sglang_tensor_commit(const Commit& c, hggcStream_t stream, bo
   if (is_890p && !(c.key_dim == 128 && c.state.dtype == F32 && c.tracking && c.value_heads <= 8 && c.batch >= 8 && i32 && i8_flag)) {
     // The 32-row specialization requires a 64-wide tile. Small grids
     // use 32-wide tiles, including the single-head batch of 256 rows.
-    const bool narrow_tile = c.key_dim == 64 ? total_heads <= 256 :
-        (total_heads <= 128 || (c.tracking && c.state.dtype == F32 && total_heads <= 256));
-    const int rows_per_cta = (!i32 || !i8_flag || c.state.dtype == F16) ? 1 :
-        ((c.batch >= 256 && !narrow_tile) ? 32 :
-         ((int64_t(c.layers) * c.value_heads >= 64 && c.batch >= 4)
-             ? ((c.batch >= 64) ? 8
-                 : ((c.batch >= 16) ? ((c.value_heads <= 8 || (c.key_dim == 128 && c.value_heads >= 32)) ? 8 : 4)
-                     : (c.tracking ? 1 : ((c.batch >= 8) ? 8 : 4))))
-             : 1));
+    const bool small_fp32 = c.residual && c.state.dtype == F32 &&
+        total_heads <= 1536 && (c.key_dim == 128 || !c.tracking);
+    const bool narrow_tile = small_fp32 || (c.key_dim == 64 ? total_heads <= 256 :
+        (total_heads <= 128 || (c.tracking && c.state.dtype == F32 && total_heads <= 256)));
+    // Keep tracking rows independent when enough heads are available.
+    const bool independent = c.residual && c.tracking && total_heads > 1536 &&
+        (c.key_dim == 64 || c.state.dtype == BF16);
+    const bool group_cursor = cursor_step && c.residual && !c.tracking && i32 && i8_flag &&
+        c.batch >= 16 && total_heads > 1536 &&
+        ((c.key_dim == 64 && c.state.dtype == BF16) || (c.key_dim == 128 && c.state.dtype == F32));
+    int rows_per_cta = 1;
+    if (group_cursor) {
+      // Scan several cursor rows per CTA to skip rows with no pending fold.
+      rows_per_cta = 8;
+    } else if (i32 && i8_flag && c.state.dtype != F16 && !independent) {
+      if (c.batch >= 256 && !narrow_tile) {
+        rows_per_cta = 32;
+      } else if (int64_t(c.layers) * c.value_heads >= 64 && c.batch >= 4) {
+        if (c.batch >= 64) {
+          rows_per_cta = 8;
+        } else if (c.batch >= 16) {
+          rows_per_cta = (c.value_heads <= 8 || (c.key_dim == 128 && c.value_heads >= 32)) ? 8 : 4;
+        } else if (!c.tracking) {
+          rows_per_cta = c.batch >= 8 ? 8 : 4;
+        }
+      }
+    }
     const int grid_y = (c.batch + rows_per_cta - 1) / rows_per_cta;
     if (c.key_dim == 64) {
       if (narrow_tile) {
