@@ -748,13 +748,13 @@ __device__ __forceinline__ void sglang_load_fold_tile(Fragment& fragment, const 
   __builtin_memcpy(fragment.x, &raw, sizeof(raw));
 }
 
-// Each lane transfers aligned 16-byte vectors. A K128 FP32 tile needs two
-// copy groups. The caller waits for both before any warp reads the tile.
+// The K64 tracking and fold phases share a single FP32 checkpoint.
+// Issue one group before either phase reads the tile.
 template <int K, int Pitch, int Vectors, class S>
 __device__ __forceinline__ void sglang_prefetch_checkpoint(S* state_tile, const S* source, int tid) {
   constexpr int E = sizeof(uint4) / sizeof(S);
   static_assert(K % E == 0 && Pitch % E == 0);
-  static_assert(Vectors >= 1 && Vectors <= 16);
+  static_assert(K == 64 && sizeof(S) == 4 && Vectors >= 1 && Vectors <= 8);
   #pragma unroll
   for (int j = 0; j < Vectors; ++j) {
     const int x = (j * 128 + tid) * E;
@@ -763,9 +763,8 @@ __device__ __forceinline__ void sglang_prefetch_checkpoint(S* state_tile, const 
     const S* src = source + x;
     asm volatile("ppu.cp.async.cg.shared.global [%0], [%1], 16;"
                  :: "r"(dst), "l"(src) : "memory");
-    if ((j & 7) == 7 || j + 1 == Vectors)
-      asm volatile("ppu.cp.async.commit_group;" ::: "memory");
   }
+  asm volatile("ppu.cp.async.commit_group;" ::: "memory");
 }
 #endif
 
@@ -1043,9 +1042,22 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
         constexpr bool EARLY_OLD = K == 64 && TILE_V == 64 && sizeof(S) == 4 && !Residual && !Tracking && !KEEP_OLD && !PIPE_OLD;
         uint4 old_sub[(Residual || KEEP_OLD || PIPE_OLD || ONE_PASS_64_ALIAS) ? 1 : V_ELEMS];
         if constexpr (Residual && !REUSE_STATE) {
-          // Every lane copies aligned, consecutive 16-byte vectors. Keep the
-          // checkpoint transfer in flight during the gate scan and D/Dr split.
-          sglang_prefetch_checkpoint<K, STATE_PITCH, STATE_VECTORS>(state_tile, state_src_base + vbase * K, tid);
+          // Start the phase-local copy before scanning the gates and splitting D/Dr.
+          // A wide FP32 tile needs two groups. Moving this loop into the shared
+          // prefetch helper increases code size on the K128 tracking path.
+          static_assert(K % E == 0 && STATE_PITCH % E == 0);
+          static_assert(STATE_VECTORS >= 1 && STATE_VECTORS <= 16);
+          #pragma unroll
+          for (int j = 0; j < STATE_VECTORS; ++j) {
+            const int x = (j * 128 + tid) * E;
+            const int sm = (x / K) * STATE_PITCH + x % K;
+            const auto dst = static_cast<uint32_t>(__cvta_generic_to_shared(state_tile + sm));
+            const S* src = state_src_base + vbase * K + x;
+            asm volatile("ppu.cp.async.cg.shared.global [%0], [%1], 16;"
+                         :: "r"(dst), "l"(src) : "memory");
+            if ((j & 7) == 7 || j + 1 == STATE_VECTORS)
+              asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+          }
         }
         if constexpr (EARLY_OLD) {
           #pragma unroll
