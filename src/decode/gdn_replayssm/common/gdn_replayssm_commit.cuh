@@ -742,8 +742,11 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
   constexpr int K8 = K / 8, DE = TILE_V / 8, K_TILES = K / 64, GROUPS = ((SUB_V / 16) * (K / 16)) / 4;
   constexpr int E = sizeof(uint4) / sizeof(S);
   constexpr int V_ELEMS = (SUB_V * K) / (E * 128);
-  constexpr bool KEEP_OLD = Tracking && (sizeof(S) == 2 || TILE_V == 32);
-  constexpr bool PIPE_OLD = PipeOld && !KEEP_OLD && !Tracking && (SUB_PASSES > 1);
+  // Stream FP32 checkpoints straight into the accumulator tile on residual folds.
+  // Carrying a vector array across passes here costs a stack frame on 890P.
+  constexpr bool DIRECT_OLD = Residual && std::is_same_v<S, float>;
+  constexpr bool KEEP_OLD = !DIRECT_OLD && Tracking && (sizeof(S) == 2 || TILE_V == 32);
+  constexpr bool PIPE_OLD = !DIRECT_OLD && PipeOld && !Tracking && (SUB_PASSES > 1);
   constexpr int ROW_THREADS = K / 4, RGROUPS = 128 / ROW_THREADS, V_ITERS = 16 / RGROUPS, V_STEPS = TILE_V / 16;
   static_assert((K == 64 && V == 64) || (K == 128 && V == 128));
   static_assert(TILE_V == 32 || TILE_V == 64);
@@ -1101,7 +1104,7 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
         #pragma unroll
         for (int sub = 0; sub < SUB_PASSES; ++sub) {
           const int vbase_sub = vbase + sub * SUB_V;
-          if constexpr (!KEEP_OLD && !PIPE_OLD && !EARLY_OLD) {
+          if constexpr (!DIRECT_OLD && !KEEP_OLD && !PIPE_OLD && !EARLY_OLD) {
             if (sub == 0) {
               #pragma unroll
               for (int j = 0; j < V_ELEMS; ++j) {
@@ -1110,17 +1113,19 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
               }
             }
           }
-          const uint4* old = KEEP_OLD ? old_kept + sub * V_ELEMS : (PIPE_OLD ? old_kept : old_sub);
           if constexpr (Residual) {
             // All warps have cached both key planes. Reuse their storage for the
             // checkpoint so each warp can finish its own tile in FP32.
             #pragma unroll
             for (int j = 0; j < V_ELEMS; ++j) {
               const int u = j * 128 + tid;
-              if constexpr (std::is_same_v<S, float>) {
-                reinterpret_cast<uint4*>(delta_smem)[u] = old[j];
+              if constexpr (DIRECT_OLD) {
+                reinterpret_cast<uint4*>(delta_smem)[u] =
+                    reinterpret_cast<const uint4*>(state_src_base + int64_t(vbase_sub) * K)[u];
               } else {
-                const S* src = reinterpret_cast<const S*>(old + j);
+                const uint4 old_j = KEEP_OLD ? old_kept[sub * V_ELEMS + j]
+                    : (PIPE_OLD ? old_kept[j] : old_sub[(!KEEP_OLD && !PIPE_OLD) ? j : 0]);
+                const S* src = reinterpret_cast<const S*>(&old_j);
                 #pragma unroll
                 for (int i = 0; i < E; i += 4)
                   *reinterpret_cast<float4*>(delta_smem + u * E + i) =
@@ -1182,8 +1187,11 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
                 __builtin_memcpy(&out_u4, outp, sizeof(out_u4));
               }
               __stcs(reinterpret_cast<uint4*>(state_dst_base + int64_t(vbase_sub) * K) + u, out_u4);
-            } else if constexpr (std::is_same_v<S, float>) {
-              const float* oldp = reinterpret_cast<const float*>(old + j);
+              continue;
+            }
+            const uint4 old_j = KEEP_OLD ? old_kept[sub * V_ELEMS + j] : (PIPE_OLD ? old_kept[j] : old_sub[(!KEEP_OLD && !PIPE_OLD) ? j : 0]);
+            if constexpr (std::is_same_v<S, float>) {
+              const float* oldp = reinterpret_cast<const float*>(&old_j);
               const float4 dv4 = *reinterpret_cast<const float4*>(delta_smem + ebase);
               const float4 res = make_float4(
                   fmaf(oldp[0], decay, dv4.x), fmaf(oldp[1], decay, dv4.y),
@@ -1192,7 +1200,7 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
               __builtin_memcpy(&out_u4, &res, sizeof(out_u4));
               __stcs(reinterpret_cast<uint4*>(state_dst_base + int64_t(vbase_sub) * K) + u, out_u4);
             } else {
-              const S* oldp = reinterpret_cast<const S*>(old + j);
+              const S* oldp = reinterpret_cast<const S*>(&old_j);
               const float4 d0 = *reinterpret_cast<const float4*>(delta_smem + ebase);
               const float4 d1 = *reinterpret_cast<const float4*>(delta_smem + ebase + 4);
               S outp[8] = {
@@ -1205,7 +1213,7 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
               __stcs(reinterpret_cast<uint4*>(state_dst_base + int64_t(vbase_sub) * K) + u, out_u4);
             }
           }
-          if constexpr (!KEEP_OLD && !PIPE_OLD) {
+          if constexpr (!DIRECT_OLD && !KEEP_OLD && !PIPE_OLD) {
             if (sub + 1 < SUB_PASSES) {
               const int vbase_next = vbase + (sub + 1) * SUB_V;
               #pragma unroll
