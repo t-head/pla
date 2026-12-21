@@ -18,6 +18,7 @@ import ast
 import importlib
 import importlib.util
 import json
+import math
 from pathlib import Path
 import sys
 import unittest
@@ -743,29 +744,63 @@ class DeviceTests(unittest.TestCase):
                 self.run_compact(data)
                 self.assertTrue(bool((data["cache_base"][active] == 11).all()))
 
+    def compact_residual_case(self, case, state_dtype="float32", flush=True):
+        data = make_case(case, device=self.device, strided=False, state_dtype=state_dtype)
+        for name in ("checkpoint_state", "d_cache", "k_cache", "g_cache", "rawv_cache", "rawk_cache"):
+            data[name].zero_()
+        r = int(data["replay_indices"][0])
+        data["is_flush"][r] = int(flush)
+        return data, r, int(data["ssm_state_indices"][0]), int(data["cache_base"][r])
+
     def test_compact_keeps_value_residual_and_cross_term(self):
         for K, HV, L in ((32, 1, 16), (128, 1, 16), (128, 48, 16), (128, 48, 32)):
             with self.subTest(key_dim=K, value_heads=HV, capacity=L):
-                data = make_case(Case(B=1, H=1, HV=HV, K=K, V=128, T=4, L=L, history=2,
-                                      layers=1), device=self.device, strided=False)
-                for name in ("checkpoint_state", "d_cache", "k_cache", "g_cache", "rawv_cache", "rawk_cache"):
-                    data[name].zero_()
-                r = int(data["replay_indices"][0])
-                slot = int(data["ssm_state_indices"][0])
-                base = data["case"].L - 2
+                case = Case(B=1, H=1, HV=HV, K=K, V=128, T=4, L=L, history=2, layers=1)
+                data, r, slot, base = self.compact_residual_case(case)
                 data["d_cache"][0, r, :, base, 17] = 2 ** 24
                 data["d_cache"][0, r, :, base + 1, 17] = -(2 ** 24)
                 data["rawv_cache"][0, r, :, base, 17] = 1
                 data["k_cache"][0, r, 0, base:, :2] = 1
                 data["rawk_cache"][0, r, 0, base:, 1] = 0.25
-                data["is_flush"][r] = 1
                 expected = self.torch.zeros_like(data["checkpoint_state"])
                 expected[0, slot, :, 17, 0] = 1
                 expected[0, slot, :, 17, 1] = 1.25
                 self.api.commit_gdn_replayssm_circular(**compact_kwargs(data))
                 self.torch.testing.assert_close(data["checkpoint_state"], expected, atol=0, rtol=0)
 
+        with self.subTest(key_dim=64, weighted_residual=True):
+            case = Case(B=1, H=1, HV=1, K=64, V=64, history=3, layers=1)
+            data, r, slot, base = self.compact_residual_case(case)
+            # The high products cancel. Only D_low survives the decay at the wrapped position.
+            data["d_cache"][0, r, 0, base, 17] = 2 ** 24
+            data["d_cache"][0, r, 0, base + 1, 17] = -(2 ** 24)
+            data["rawv_cache"][0, r, 0, base, 17] = 2
+            data["k_cache"][0, r, 0].fill_(1)
+            data["g_cache"][0, r, 0, (base + 2) % case.L] = -0.01
+            expected = self.torch.zeros_like(data["checkpoint_state"])
+            expected[0, slot, 0, 17] = 2 * math.exp(-0.01)
+            self.api.commit_gdn_replayssm_circular(**compact_kwargs(data))
+            self.assert_close(data["checkpoint_state"], expected, "float32")
+
     def test_compact_keeps_key_residual_after_cancellation(self):
+        for K in (64, 128):
+            for residual in ("rawk_cache", "rawv_cache"):
+                with self.subTest(key_dim=K, checkpoint_cancellation=residual):
+                    case = Case(B=1, H=1, HV=1, K=K, V=K, T=1, history=1, layers=1)
+                    data, r, slot, base = self.compact_residual_case(case)
+                    # Adding the unit residual to the high product before the checkpoint loses it.
+                    data["checkpoint_state"][0, slot, 0, 17] = -(2 ** 24)
+                    data["d_cache"][0, r, 0, base, 17] = 2 ** 24
+                    data["k_cache"][0, r, 0, base] = 1
+                    if residual == "rawk_cache":
+                        data["rawk_cache"][0, r, 0, base] = 2 ** -24
+                    else:
+                        data["rawv_cache"][0, r, 0, base, 17] = 1
+                    expected = self.torch.zeros_like(data["checkpoint_state"])
+                    expected[0, slot, 0, 17] = 1
+                    self.api.commit_gdn_replayssm_circular(**compact_kwargs(data))
+                    self.torch.testing.assert_close(data["checkpoint_state"], expected, atol=0, rtol=0)
+
         # B=8 with tracking, FP32 state, I32 cursors and I8 flush selects
         # the 128-wide FMA kernel on both 810E and 890P.
         for B, K, state_dtype, cursor in (
@@ -774,14 +809,9 @@ class DeviceTests(unittest.TestCase):
             (1, 64, "float32", True), (1, 128, "float32", True),
         ):
             with self.subTest(batch=B, key_dim=K, state_dtype=state_dtype, cursor=cursor):
-                data = make_case(Case(B=B, H=1, HV=1, K=K, V=K, T=4 if cursor else 2, L=16,
-                                      history=8 if cursor else 2, layers=1),
-                                 device=self.device, strided=False, state_dtype=state_dtype)
-                for name in ("checkpoint_state", "d_cache", "k_cache", "g_cache", "rawv_cache", "rawk_cache"):
-                    data[name].zero_()
-                r = int(data["replay_indices"][0])
-                slot = int(data["ssm_state_indices"][0])
-                data["is_flush"][r] = int(not cursor)
+                case = Case(B=B, H=1, HV=1, K=K, V=K, T=4 if cursor else 2, L=16,
+                            history=8 if cursor else 2, layers=1)
+                data, r, slot, _ = self.compact_residual_case(case, state_dtype, flush=not cursor)
                 # 1 + 2**-24 rounds to 1 in FP32. Retain K_low until the
                 # two high products cancel, including the D_low * K_low term.
                 data["k_cache"][0, r, 0, -2:, :] = 1

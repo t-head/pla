@@ -192,7 +192,8 @@ def gdn_replay_workspace_elements(inputs: ReplayInputs, state: torch.Tensor,
     if (head_work >= threshold
             and inputs.q.shape[2] == 128 and inputs.v.shape[2] == 128
             and (steps <= 4 or steps in (6, 8)) and length <= 32 and inputs.q.dtype == torch.bfloat16
-            and history.values.dtype == torch.bfloat16 and state.dtype == torch.float32):
+            and history.values.dtype == torch.bfloat16
+            and state.dtype in (torch.float32, torch.bfloat16)):
         return batch * inputs.v.shape[1] * 4 * steps * 128
     return 0
 

@@ -737,8 +737,13 @@ __global__ __launch_bounds__(128) void project_verify_tensor_kernel(VerifyLite p
         for (int p4 = 0; p4 < 4; ++p4) {
           const int r = (lane >> 3) + p4 * 4;
           const int c4 = (lane & 7) * 4;
-          const float4 sv = *reinterpret_cast<const float4*>(
+          float4 sv = *reinterpret_cast<const float4*>(
               static_cast<const float*>(p.state.data) + state_warp_off + r * 128 + k_blk + c4);
+          // Truncate before splitting so the low plane cannot restore discarded TF32 bits.
+          sv.x = operand(sv.x, CompatTf32 || p.tf32);
+          sv.y = operand(sv.y, CompatTf32 || p.tf32);
+          sv.z = operand(sv.z, CompatTf32 || p.tf32);
+          sv.w = operand(sv.w, CompatTf32 || p.tf32);
           BF shi[4] = {BF(sv.x), BF(sv.y), BF(sv.z), BF(sv.w)};
           BF slo[4] = {BF(sv.x - float(shi[0])), BF(sv.y - float(shi[1])),
                        BF(sv.z - float(shi[2])), BF(sv.w - float(shi[3]))};

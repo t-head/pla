@@ -749,7 +749,7 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
   static_assert(TILE_V == 32 || TILE_V == 64);
   static_assert(15 * VP + TILE_V - 1 < CAP * VP && 15 * KP + K - 1 < CAP * KP);
   constexpr bool ONE_PASS_64_ALIAS = (K == 64 && TILE_V == 64 && !Residual && !Tracking && sizeof(S) == 2);
-  constexpr bool ALIAS_KEYS_DELTA = ((K == 128) && (Residual || Tracking)) || (K == 64 && !Tracking && !ONE_PASS_64_ALIAS);
+  constexpr bool ALIAS_KEYS_DELTA = Residual || (K == 128 && Tracking) || (K == 64 && !Tracking && !ONE_PASS_64_ALIAS);
   constexpr int KEY_SLOTS = Residual ? 2 * CAP * KP : CAP * KP;
   constexpr size_t KEY_BYTES = sizeof(BF) * KEY_SLOTS;
   constexpr size_t HI_BYTES = sizeof(BF) * CAP * VP;
@@ -759,17 +759,19 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
       ? (((DELTA_BYTES > ALIAS_MIN_BYTES ? DELTA_BYTES : ALIAS_MIN_BYTES) + 15) / 16)
       : (ALIAS_KEYS_DELTA ? (((KEY_BYTES > DELTA_BYTES ? KEY_BYTES : DELTA_BYTES) + 15) / 16)
                           : ((DELTA_BYTES + 15) / 16));
+  constexpr int VALUE_SLOTS = ONE_PASS_64_ALIAS ? 1 : (Residual ? 2 : 1) * CAP * VP;
   union SharedCommit {
     struct {
       __align__(32) uint4 buf[ONE_PASS_64_ALIAS ? 1 : BUF_U4];
       __align__(32) BF keys_sep[(ALIAS_KEYS_DELTA || ONE_PASS_64_ALIAS) ? 1 : KEY_SLOTS];
-      __align__(32) BF hi[ONE_PASS_64_ALIAS ? 1 : CAP * VP];
-      __align__(32) BF lo[ONE_PASS_64_ALIAS ? 1 : CAP * VP];
+      __align__(32) BF hi[VALUE_SLOTS];
+      __align__(32) BF lo[VALUE_SLOTS];
     } std_mem;
     __align__(32) uint4 alias_buf[ONE_PASS_64_ALIAS ? BUF_U4 : 1];
   };
   __shared__ SharedCommit smem;
   static_assert(!ONE_PASS_64_ALIAS || sizeof(smem) == 16384);
+  static_assert(sizeof(smem) <= 48 * 1024);
   BF* const keys = ONE_PASS_64_ALIAS
       ? reinterpret_cast<BF*>(smem.alias_buf)
       : (ALIAS_KEYS_DELTA ? reinterpret_cast<BF*>(smem.std_mem.buf) : smem.std_mem.keys_sep);
@@ -984,6 +986,7 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
         const float w = __shfl_sync(0xffffffffu, weight, (length - 1 - dt) & 31);
 
         alignas(16) BF hi_pack[DE] = {}, lo_pack[DE] = {};
+        alignas(16) BF dr_hi[Residual ? DE : 1] = {}, dr_lo[Residual ? DE : 1] = {};
         if (dt < length) {
           float u[DE];
           const int phys = (base + dt) & (p.capacity - 1);
@@ -993,6 +996,12 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
           else
             load_bf16x4(static_cast<const BF*>(p.d.data) +
                 ring_offset(p.d, layer, replay, hv, phys, p.value_dim, vbase + dv, p.capacity), u);
+          #pragma unroll
+          for (int e = 0; e < DE; ++e) {
+            const float scaled = u[e] * w;
+            hi_pack[e] = BF(scaled);
+            lo_pack[e] = BF(scaled - float(hi_pack[e]));
+          }
           if constexpr (Residual) {
             float r[DE];
             if constexpr (DE == 8)
@@ -1001,26 +1010,24 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
             else
               load_bf16x4(static_cast<const BF*>(p.dr.data) +
                   ring_offset(p.dr, layer, replay, hv, phys, p.value_dim, vbase + dv, p.capacity), r);
+            // D_low can be smaller than one ULP of the weighted D_high rounding error.
+            // Split it independently so cancellation of D_high cannot erase D_low.
             #pragma unroll
             for (int e = 0; e < DE; ++e) {
-              const float su = u[e] * w;
-              const BF bhi = BF(su);
-              hi_pack[e] = bhi;
-              lo_pack[e] = BF((su - float(bhi)) + r[e] * w);
-            }
-          } else {
-            #pragma unroll
-            for (int e = 0; e < DE; ++e) {
-              const float scaled = u[e] * w;
-              const BF bhi = BF(scaled);
-              hi_pack[e] = bhi;
-              lo_pack[e] = BF(scaled - float(bhi));
+              const float scaled = r[e] * w;
+              dr_hi[e] = BF(scaled);
+              dr_lo[e] = BF(scaled - float(dr_hi[e]));
             }
           }
         }
         using PackVec = typename std::conditional<DE == 8, uint4, uint2>::type;
         *reinterpret_cast<PackVec*>(hi + dt * VP + dv) = *reinterpret_cast<const PackVec*>(hi_pack);
         *reinterpret_cast<PackVec*>(lo + dt * VP + dv) = *reinterpret_cast<const PackVec*>(lo_pack);
+        if constexpr (Residual) {
+          const int off = (CAP + dt) * VP + dv;
+          *reinterpret_cast<PackVec*>(hi + off) = *reinterpret_cast<const PackVec*>(dr_hi);
+          *reinterpret_cast<PackVec*>(lo + off) = *reinterpret_cast<const PackVec*>(dr_lo);
+        }
         __syncthreads();
 
         S* const state_dst_base = static_cast<S*>(p.state.data) + state_head_off + dst_slot * p.state.stride[1];
@@ -1103,6 +1110,25 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
               }
             }
           }
+          const uint4* old = KEEP_OLD ? old_kept + sub * V_ELEMS : (PIPE_OLD ? old_kept : old_sub);
+          if constexpr (Residual) {
+            // All warps have cached both key planes. Reuse their storage for the
+            // checkpoint so each warp can finish its own tile in FP32.
+            #pragma unroll
+            for (int j = 0; j < V_ELEMS; ++j) {
+              const int u = j * 128 + tid;
+              if constexpr (std::is_same_v<S, float>) {
+                reinterpret_cast<uint4*>(delta_smem)[u] = old[j];
+              } else {
+                const S* src = reinterpret_cast<const S*>(old + j);
+                #pragma unroll
+                for (int i = 0; i < E; i += 4)
+                  *reinterpret_cast<float4*>(delta_smem + u * E + i) =
+                      make_float4(float(src[i]), float(src[i + 1]), float(src[i + 2]), float(src[i + 3]));
+              }
+            }
+            __syncthreads();
+          }
           #pragma unroll
           for (int group = 0; group < GROUPS; ++group) {
             const int tile = group * 4 + warp;
@@ -1116,8 +1142,26 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
             awmma::mma_sync(delta, a_hi, cached_keys[k_slot], delta);
             awmma::mma_sync(delta, a_lo, cached_keys[k_slot], delta);
             if constexpr (Residual) {
-              awmma::mma_sync(delta, a_hi, cached_kr[k_slot], delta);
-              awmma::mma_sync(delta, a_lo, cached_kr[k_slot], delta);
+              decltype(delta) key_low, value_low, cross, checkpoint;
+              awmma::fill_fragment(key_low, 0.f);
+              awmma::fill_fragment(value_low, 0.f);
+              awmma::fill_fragment(cross, 0.f);
+              awmma::mma_sync(key_low, a_hi, cached_kr[k_slot], key_low);
+              awmma::mma_sync(key_low, a_lo, cached_kr[k_slot], key_low);
+              const int off = CAP * VP + sub * SUB_V + vt;
+              awmma::load_matrix_sync(a_hi, hi + off, VP);
+              awmma::load_matrix_sync(a_lo, lo + off, VP);
+              awmma::mma_sync(value_low, a_hi, cached_keys[k_slot], value_low);
+              awmma::mma_sync(value_low, a_lo, cached_keys[k_slot], value_low);
+              awmma::mma_sync(cross, a_hi, cached_kr[k_slot], cross);
+              awmma::mma_sync(cross, a_lo, cached_kr[k_slot], cross);
+              awmma::load_matrix_sync(checkpoint, delta_smem + vt * K + kt, K, awmma::mem_row_major);
+              // Cancel the checkpoint against the high product before adding corrections.
+              #pragma unroll
+              for (int e = 0; e < decltype(delta)::num_elements; ++e) {
+                const float correction = (key_low.x[e] + value_low.x[e]) + cross.x[e];
+                delta.x[e] = fmaf(checkpoint.x[e], decay, delta.x[e]) + correction;
+              }
             }
             awmma::store_matrix_sync(delta_smem + vt * K + kt, delta, K, awmma::mem_row_major);
           }
@@ -1127,9 +1171,19 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
           for (int j = 0; j < V_ELEMS; ++j) {
             const int u = j * 128 + tid;
             const int ebase = u * E;
-            const uint4 old_j = KEEP_OLD ? old_kept[sub * V_ELEMS + j] : (PIPE_OLD ? old_kept[j] : old_sub[(!KEEP_OLD && !PIPE_OLD) ? j : 0]);
-            if constexpr (std::is_same_v<S, float>) {
-              const float* oldp = reinterpret_cast<const float*>(&old_j);
+            if constexpr (Residual) {
+              uint4 out_u4;
+              if constexpr (std::is_same_v<S, float>) {
+                out_u4 = reinterpret_cast<const uint4*>(delta_smem)[u];
+              } else {
+                S outp[E];
+                #pragma unroll
+                for (int i = 0; i < E; ++i) outp[i] = S(delta_smem[ebase + i]);
+                __builtin_memcpy(&out_u4, outp, sizeof(out_u4));
+              }
+              __stcs(reinterpret_cast<uint4*>(state_dst_base + int64_t(vbase_sub) * K) + u, out_u4);
+            } else if constexpr (std::is_same_v<S, float>) {
+              const float* oldp = reinterpret_cast<const float*>(old + j);
               const float4 dv4 = *reinterpret_cast<const float4*>(delta_smem + ebase);
               const float4 res = make_float4(
                   fmaf(oldp[0], decay, dv4.x), fmaf(oldp[1], decay, dv4.y),
@@ -1138,7 +1192,7 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
               __builtin_memcpy(&out_u4, &res, sizeof(out_u4));
               __stcs(reinterpret_cast<uint4*>(state_dst_base + int64_t(vbase_sub) * K) + u, out_u4);
             } else {
-              const S* oldp = reinterpret_cast<const S*>(&old_j);
+              const S* oldp = reinterpret_cast<const S*>(old + j);
               const float4 d0 = *reinterpret_cast<const float4*>(delta_smem + ebase);
               const float4 d1 = *reinterpret_cast<const float4*>(delta_smem + ebase + 4);
               S outp[8] = {
