@@ -1686,3 +1686,380 @@ def test_output_offset_view(monkeypatch, tracking, offset):
     if tracking:
         torch.testing.assert_close(kwargs["track_state"], expected_track, atol=0, rtol=0)
     assert torch.all(storage[:offset] == -11) and torch.all(storage[offset + v.numel():] == -11)
+
+
+def _assert_tile_flags_k1_guard(monkeypatch, k_tile, b_tile, raw_gate, dim):
+    """Deterministically assert that (k_tile, b_tile, raw_gate) triggers K1's repair guard."""
+    with monkeypatch.context() as mp:
+        mp.setenv("PLA_FLASHKDA_VALUE_GUARD", "0")
+        mp.setenv("PLA_FLASHKDA_CP", "0")
+        tokens, heads = 128, 3
+        q = torch.zeros(tokens, heads, dim, dtype=torch.bfloat16)
+        q[0, :, :64] = 1.0
+        q[0, :, 64:] = -1.0
+        k = torch.randn(tokens, heads, dim, dtype=torch.bfloat16)
+        k[16:32] = k_tile.unsqueeze(1).expand(16, heads, dim)
+        v = torch.zeros(tokens, heads, dim, dtype=torch.bfloat16)
+        beta = torch.full((tokens, heads), -100.0, dtype=torch.bfloat16)
+        beta[16:32] = b_tile.unsqueeze(1).expand(16, heads)
+        initial = torch.ones(1, heads, dim, dim, dtype=torch.float32)
+        initial[..., :64] = 1.003
+        q, k, v, beta, initial = [x.cuda() for x in (q, k, v, beta, initial)]
+        gate = torch.full_like(q, raw_gate)
+        alog = torch.zeros(heads, device="cuda")
+        bias = torch.zeros(heads, dim, device="cuda")
+        out = torch.empty_like(v)
+        final = torch.empty_like(initial)
+        cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
+        flashkda_fwd(
+            q, k, v, gate, beta, alog, bias, out,
+            initial_state=initial, final_state=final, cu_seqlens=cu, raw_cu_seqlens=(0, tokens),
+        )
+        torch.cuda.synchronize()
+        probe = out[0, :, 0].abs().cpu()
+        assert float(probe.min()) > 5e-4, (
+            f"injected tile did not trigger K1 repair guard (probe={probe.tolist()})"
+        )
+
+
+def _measure_cuda_ms(fn, warmup=1, iters=3):
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize()
+    times = []
+    for _ in range(iters):
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        fn()
+        end.record()
+        torch.cuda.synchronize()
+        times.append(start.elapsed_time(end))
+    return sorted(times)[len(times) // 2]
+
+
+def _inspect_repair(inputs, out, pool, slots, cu, offsets):
+    """Run the native forward with the same indexed, in-place state as flashkda_fwd."""
+    from pla.prefill.flashkdapro import _C
+
+    counts, sparse_mma = _C._flashkda_fwd_repair_selection(
+        *inputs, out, 128**-.5, -5., pool, pool, cu, slots, offsets, None, None,
+    )
+    assert counts is not None, "block repair was not admitted"
+    return counts, sparse_mma
+
+
+def test_cp_sparse_ragged_replay(monkeypatch):
+    """Change live tile flags across requests without recapturing the Graph."""
+    from pla.prefill.flashkdapro import _C
+
+    monkeypatch.setenv("PLA_FLASHKDA_CP", "1")
+    monkeypatch.setenv("PLA_FLASHKDA_CP_STATE_FP16", "0")
+    monkeypatch.setenv("PLA_FLASHKDA_VALUE_GUARD", "0")
+    torch.manual_seed(61210)
+    offsets = tuple(_offsets([2051, 6403]))
+    tokens, heads, dim = offsets[-1], 12, 128
+    cu = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+    assert _C.flashkda_cp_plan(tokens, heads, cu, offsets, False)["engage"]
+    q, k, v = [torch.randn(tokens, heads, dim, dtype=torch.bfloat16) * .1 for _ in range(3)]
+    beta = torch.zeros(tokens, heads, dtype=torch.bfloat16)
+    live_beta = beta.cuda()
+    inputs = (q.cuda(), k.cuda(), v.cuda(), torch.full_like(q, -2., device="cuda"),
+              live_beta, torch.zeros(heads, device="cuda"), torch.zeros(heads, dim, device="cuda"))
+    slots = torch.tensor([3, 1], device="cuda", dtype=torch.int32)
+    initial = torch.randn(4, heads, dim, dim) * .05
+    before = initial.cuda()
+    pool, out = before.clone(), torch.empty_like(inputs[2])
+    _inspect_repair(inputs, out, pool, slots, cu, offsets)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        counts, sparse_mma = _inspect_repair(inputs, out, pool, slots, cu, offsets)
+    assert not sparse_mma
+
+    query, key = _normalize_qk(q[:, :2], k[:, :2])
+    values = v[:, :2].double()
+    decay = torch.exp(-5. * torch.sigmoid(torch.tensor(-2., dtype=torch.float64)))
+    # Flag a partial last tile, clear it, cross the dense threshold, then
+    # move the sparse selection to the other side of the unaligned boundary.
+    for seq, count in [(0, 1), (0, 0), (1, 13), (1, 1)]:
+        beta.zero_()
+        begin, end = offsets[seq:seq + 2]
+        if seq == 0 and count:
+            beta[end - 1, 0] = 100.
+        else:
+            beta[begin:begin + 16 * count, 0] = 100.
+        live_beta.copy_(beta)
+        pool.copy_(before)
+        out.fill_(float("nan"))
+        graph.replay()
+        expected_counts = torch.zeros(2, heads, dtype=torch.int32)
+        expected_counts[seq, 0] = count
+        torch.testing.assert_close(counts.cpu(), expected_counts)
+        expected_out, expected_state = _reference(
+            query, key, values, initial[[3, 1], :2], offsets, decay, beta[:, :2].double().sigmoid(),
+        )
+        for start, stop in zip(offsets, offsets[1:]):
+            _assert_relative(out[start:stop, :2].cpu().double(), expected_out[start:stop], (0, 2))
+        _assert_relative(pool[[3, 1], :2].cpu().double(), expected_state, (2, 3))
+        torch.testing.assert_close(pool[[0, 2]], before[[0, 2]], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("tokens", [8000, 8192])
+@pytest.mark.parametrize("storage", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("trigger", ["dense_ill_conditioned", "saturated_beta"])
+def test_cp_sparse_tile_local_repair(monkeypatch, tokens, storage, trigger):
+    """Sparse risky tiles on CP and serial long prefill use local FP32 tile repair."""
+    from pla.prefill.flashkdapro import _C
+
+    monkeypatch.setenv("PLA_FLASHKDA_TC02_INVERSE_REPAIR", "1" if trigger == "dense_ill_conditioned" else "0")
+    monkeypatch.setenv("PLA_FLASHKDA_VALUE_GUARD", "0")
+    monkeypatch.setenv("PLA_FLASHKDA_CP", "1")
+    monkeypatch.setenv("PLA_FLASHKDA_CP_STATE_FP16", "0")
+    torch.manual_seed(20261209)
+    heads, dim = 12, 128
+    cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
+    plan = _C.flashkda_cp_plan(tokens, heads, cu, (0, tokens), False)
+    assert plan["engage"], f"expected CP to engage for T={tokens}, H={heads}"
+
+    q, k, v = [torch.randn(tokens, heads, dim, dtype=torch.bfloat16) * 0.1 for _ in range(3)]
+    beta = torch.zeros(tokens, heads, dtype=torch.bfloat16)
+    # Inject 1 risky tile on head 0 and 2 on head 3 (below dense_mma_repair threshold).
+    if trigger == "dense_ill_conditioned":
+        gen = torch.Generator().manual_seed(20261207)
+        k_tile = (torch.ones(16, dim) * 0.98 + torch.randn(16, dim, generator=gen) * 0.02).to(torch.bfloat16)
+        b_tile = torch.full((16,), -2.5, dtype=torch.bfloat16)
+        b_tile[15] = 4.5
+        for head, tile_idx in ((0, 77), (3, 120), (3, 305)):
+            sl = slice(tile_idx * 16, (tile_idx + 1) * 16)
+            k[sl, head] = k_tile
+            beta[sl, head] = b_tile
+    else:
+        k_tile = torch.randn(16, dim, dtype=torch.bfloat16) * 0.1
+        b_tile = torch.full((16,), 100.0, dtype=torch.bfloat16)
+        for head, tile_idx in ((0, 77), (3, 120), (3, 305)):
+            sl = slice(tile_idx * 16, (tile_idx + 1) * 16)
+            k[sl, head] = k_tile
+            beta[sl, head] = b_tile
+
+    # Use weak decay (-8.0) for dense_ill_conditioned so injected tiles cross K1's inverse
+    # conditioning guard (||inv||_inf ~ 9.95 >= 6.0, ||I+L||_inf * ||inv||_inf ~ 155.5 >= 64.0).
+    raw_gate = -8.0 if trigger == "dense_ill_conditioned" else -2.0
+    _assert_tile_flags_k1_guard(monkeypatch, k_tile, b_tile, raw_gate, dim)
+    g = torch.full((tokens, heads, dim), raw_gate, dtype=torch.bfloat16)
+    initial = (torch.randn(1, heads, dim, dim) * 0.05).to(storage)
+    check_heads = [0, 1, 3]
+    q_ref, k_ref = _normalize_qk(q[:, check_heads], k[:, check_heads])
+    decay = torch.exp(-5.0 * torch.sigmoid(torch.tensor(raw_gate, dtype=torch.float64)))
+    expected_out, expected_state = _reference(
+        q_ref, k_ref, v[:, check_heads].double(), initial[:, check_heads],
+        (0, tokens), decay, beta[:, check_heads].double().sigmoid(),
+    )
+
+    q_d, k_d, v_d, g_d, beta_d = [x.cuda() for x in (q, k, v, g, beta)]
+    alog = torch.zeros(heads, device="cuda")
+    bias = torch.zeros(heads, dim, device="cuda")
+    pool = torch.full((3, heads, dim, dim), -7.0, device="cuda", dtype=storage)
+    pool[1:2].copy_(initial.cuda())
+    before = pool.clone()
+    slots = torch.tensor([1], device="cuda", dtype=torch.int32)
+    out = torch.empty_like(v_d)
+
+    def invoke():
+        pool.copy_(before)
+        flashkda_fwd(
+            q_d, k_d, v_d, g_d, beta_d, alog, bias, out,
+            state_pool=pool, state_indices=slots, cu_seqlens=cu, raw_cu_seqlens=(0, tokens),
+        )
+
+    def check_result():
+        torch.cuda.synchronize()
+        _assert_relative(out[:, check_heads].cpu().double(), expected_out, (0, 2))
+        _assert_relative(pool[1:2, check_heads].cpu().double(), expected_state, (2, 3))
+        torch.testing.assert_close(pool[[0, 2]], before[[0, 2]], atol=0, rtol=0)
+
+    out.fill_(float("nan"))
+    invoke()
+    check_result()
+    if tokens == 8000 and storage == torch.float32:
+        # No host offsets. The 4096-token prefix excludes head 3's second
+        # injected tile and sits exactly at the 256-tile admission floor.
+        for length, expected in [(4096, [1, 0, 1]), (tokens, [1, 0, 2])]:
+            pool.copy_(before)
+            out.fill_(float("nan"))
+            device_cu = torch.tensor([0, length], device="cuda", dtype=torch.int32)
+            inputs = (q_d[:length], k_d[:length], v_d[:length], g_d[:length],
+                      beta_d[:length], alog, bias)
+            counts, sparse_mma = _inspect_repair(inputs, out[:length], pool, slots, device_cu, None)
+            assert not sparse_mma
+            assert counts[0, check_heads].tolist() == expected
+            _assert_relative(out[:length, check_heads].cpu().double(), expected_out[:length], (0, 2))
+        check_result()
+        monkeypatch.setenv("PLA_FLASHKDA_CP", "0")
+        serial_plan = _C.flashkda_cp_plan(tokens, heads, cu, (0, tokens), False)
+        assert not serial_plan["engage"], "expected CP=0 to use serial path"
+        out.fill_(float("nan"))
+        invoke()
+        check_result()
+        # Time both eager calls before restoring CP for Graph capture.
+        fast_ms = _measure_cuda_ms(invoke)
+        with monkeypatch.context() as mp:
+            mp.setenv("PLA_FLASHKDA_VALUE_GUARD", "1")
+            scalar_ms = _measure_cuda_ms(invoke)
+        assert fast_ms < .35 * scalar_ms, f"CP=0: {fast_ms=:.2f}, {scalar_ms=:.2f}"
+
+    # Verify CUDA Graph capture & replay with in-place state_pool on CP path.
+    monkeypatch.setenv("PLA_FLASHKDA_CP", "1")
+    pool.copy_(before)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        flashkda_fwd(
+            q_d, k_d, v_d, g_d, beta_d, alog, bias, out,
+            state_pool=pool, state_indices=slots, cu_seqlens=cu, raw_cu_seqlens=(0, tokens),
+        )
+    pool.copy_(before)
+    out.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    _assert_relative(out[:, check_heads].cpu().double(), expected_out, (0, 2))
+    _assert_relative(pool[1:2, check_heads].cpu().double(), expected_state, (2, 3))
+    torch.testing.assert_close(pool[[0, 2]], before[[0, 2]], atol=0, rtol=0)
+
+    # Guard against regression back to the ~34 ms scalar repair_kernel cliff.
+    if storage == torch.float32:
+        fast_ms = _measure_cuda_ms(lambda: (pool.copy_(before), graph.replay()))
+        monkeypatch.setenv("PLA_FLASHKDA_VALUE_GUARD", "1")
+        scalar_ms = _measure_cuda_ms(
+            lambda: (
+                pool.copy_(before),
+                flashkda_fwd(
+                    q_d, k_d, v_d, g_d, beta_d, alog, bias, out,
+                    state_pool=pool, state_indices=slots, cu_seqlens=cu, raw_cu_seqlens=(0, tokens),
+                ),
+            ),
+            warmup=0,
+            iters=1,
+        )
+        assert fast_ms < scalar_ms * 0.35, (
+            f"expected local_recurrence fast path (got fast={fast_ms:.2f}ms vs scalar={scalar_ms:.2f}ms)"
+        )
+
+
+@pytest.mark.parametrize("storage", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("trigger", ["dense_ill_conditioned", "saturated_beta"])
+@pytest.mark.parametrize("mode", ["cp_fp16_varlen", "fixed_len"])
+def test_cp_sparse_tile_non_padded_mma_repair(monkeypatch, storage, trigger, mode):
+    """Non-padded_raw routes sparse risky heads through sparse MMA repair in eager and Graph."""
+    from pla.prefill.flashkdapro import _C
+
+    monkeypatch.setenv("PLA_FLASHKDA_TC02_INVERSE_REPAIR", "1" if trigger == "dense_ill_conditioned" else "0")
+    monkeypatch.setenv("PLA_FLASHKDA_VALUE_GUARD", "0")
+    monkeypatch.setenv("PLA_FLASHKDA_CP", "1" if mode == "cp_fp16_varlen" else "0")
+    monkeypatch.setenv("PLA_FLASHKDA_CP_STATE_FP16", "1" if mode == "cp_fp16_varlen" else "0")
+    for k_env in ("PLA_FLASHKDA_K1_THREADS", "PLA_FLASHKDA_K2_NOWS",
+                  "PLA_FLASHKDA_K2_DVSPLIT", "PLA_FLASHKDA_K2_DKSPLIT", "PLA_FLASHKDA_K2_DKLEADER"):
+        monkeypatch.delenv(k_env, raising=False)
+    torch.manual_seed(20261209)
+    tokens, heads, dim = 8192, 12, 128
+    cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
+    plan = _C.flashkda_cp_plan(
+        tokens, heads, cu if mode == "cp_fp16_varlen" else None,
+        (0, tokens) if mode == "cp_fp16_varlen" else None, False,
+    )
+    if mode == "cp_fp16_varlen":
+        assert plan["engage"], f"expected CP to engage for mode={mode}, T={tokens}, H={heads}"
+    else:
+        assert not plan["engage"], "expected CP disabled for fixed_len kNormalAffineP route"
+
+    q, k, v = [torch.randn(tokens, heads, dim, dtype=torch.bfloat16) * 0.1 for _ in range(3)]
+    beta = torch.zeros(tokens, heads, dtype=torch.bfloat16)
+    if trigger == "dense_ill_conditioned":
+        gen = torch.Generator().manual_seed(20261207)
+        k_tile = (torch.ones(16, dim) * 0.98 + torch.randn(16, dim, generator=gen) * 0.02).to(torch.bfloat16)
+        b_tile = torch.full((16,), -2.5, dtype=torch.bfloat16)
+        b_tile[15] = 4.5
+        for head, tile_idx in ((0, 77), (3, 120), (3, 305)):
+            sl = slice(tile_idx * 16, (tile_idx + 1) * 16)
+            k[sl, head] = k_tile
+            beta[sl, head] = b_tile
+    else:
+        k_tile = torch.randn(16, dim, dtype=torch.bfloat16) * 0.1
+        b_tile = torch.full((16,), 100.0, dtype=torch.bfloat16)
+        for head, tile_idx in ((0, 77), (3, 120), (3, 305)):
+            sl = slice(tile_idx * 16, (tile_idx + 1) * 16)
+            k[sl, head] = k_tile
+            beta[sl, head] = b_tile
+
+    raw_gate = -8.0 if trigger == "dense_ill_conditioned" else -2.0
+    g = torch.full((tokens, heads, dim), raw_gate, dtype=torch.bfloat16)
+    initial = (torch.randn(1, heads, dim, dim) * 0.05).to(storage)
+    check_heads = [0, 1, 3]
+    q_ref, k_ref = _normalize_qk(q[:, check_heads], k[:, check_heads])
+    decay = torch.exp(-5.0 * torch.sigmoid(torch.tensor(raw_gate, dtype=torch.float64)))
+    expected_out, expected_state = _reference(
+        q_ref, k_ref, v[:, check_heads].double(), initial[:, check_heads],
+        (0, tokens), decay, beta[:, check_heads].double().sigmoid(),
+    )
+
+    q_d, k_d, v_d, g_d, beta_d = [x.cuda() for x in (q, k, v, g, beta)]
+    alog = torch.zeros(heads, device="cuda")
+    bias = torch.zeros(heads, dim, device="cuda")
+
+    def invoke(pool_tensor, out_tensor):
+        if mode == "cp_fp16_varlen":
+            flashkda_fwd(
+                q_d, k_d, v_d, g_d, beta_d, alog, bias, out_tensor,
+                state_pool=pool_tensor, state_indices=slots, cu_seqlens=cu, raw_cu_seqlens=(0, tokens),
+            )
+        else:
+            flashkda_fwd(
+                q_d, k_d, v_d, g_d, beta_d, alog, bias, out_tensor,
+                state_pool=pool_tensor, state_indices=slots,
+            )
+
+    pool = torch.full((3, heads, dim, dim), -7.0, device="cuda", dtype=storage)
+    pool[1:2].copy_(initial.cuda())
+    before = pool.clone()
+    slots = torch.tensor([1], device="cuda", dtype=torch.int32)
+    out = torch.empty_like(v_d)
+
+    # Read the actual non-padded producer's counts. At 8192 tokens, dense
+    # repair starts at 16 tiles, so both injected heads must use sparse MMA.
+    out.fill_(float("nan"))
+    varlen = mode == "cp_fp16_varlen"
+    counts, sparse_mma = _inspect_repair(
+        (q_d, k_d, v_d, g_d, beta_d, alog, bias), out, pool, slots,
+        cu if varlen else None, (0, tokens) if varlen else None,
+    )
+    assert sparse_mma, mode
+    assert counts[0, check_heads].tolist() == [1, 0, 2], mode
+    torch.cuda.synchronize()
+    _assert_relative(out[:, check_heads].cpu().double(), expected_out, (0, 2))
+    _assert_relative(pool[1:2, check_heads].cpu().double(), expected_state, (2, 3))
+    torch.testing.assert_close(pool[[0, 2]], before[[0, 2]], atol=0, rtol=0)
+
+    # CUDA Graph capture & replay.
+    pool.copy_(before)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        invoke(pool, out)
+    pool.copy_(before)
+    out.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    _assert_relative(out[:, check_heads].cpu().double(), expected_out, (0, 2))
+    _assert_relative(pool[1:2, check_heads].cpu().double(), expected_state, (2, 3))
+    torch.testing.assert_close(pool[[0, 2]], before[[0, 2]], atol=0, rtol=0)
+
+    # Guard against regression back to the ~34 ms scalar repair_kernel cliff.
+    if storage == torch.float32:
+        fast_ms = _measure_cuda_ms(lambda: (pool.copy_(before), graph.replay()))
+        monkeypatch.setenv("PLA_FLASHKDA_VALUE_GUARD", "1")
+        scalar_ms = _measure_cuda_ms(
+            lambda: (pool.copy_(before), invoke(pool, out)),
+            warmup=0,
+            iters=1,
+        )
+        assert fast_ms < scalar_ms * 0.35, (
+            f"expected sparse MMA repair fast path for mode={mode} "
+            f"(got fast={fast_ms:.2f}ms vs scalar={scalar_ms:.2f}ms)"
+        )

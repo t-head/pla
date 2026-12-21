@@ -70,7 +70,7 @@ struct ConditionedArguments {
     int initial_slots, final_slots;
     bool state_fp32, fla_normalization;
     bool value_guard = false, preserve_initial = false, publish_fast_state = false;
-    bool force_direct = false, defer_repair = false;
+    bool force_direct = false, defer_repair = false, sparse_mma_repair = false;
     bool nonempty = false;
     double scale, lower_bound;
 };
@@ -85,6 +85,9 @@ bool conditioned_mma_enabled(ConditionedArguments args, int passes = 1);
 void launch_conditioned_mma_recurrence(ConditionedArguments args, const void* workspace,
     int tiles, const int32_t* prefix, const int32_t* counts, const float* snapshot,
     hggcStream_t stream, TrackState track = {}, int rows = 0);
+void launch_conditioned_local_recurrence(ConditionedArguments args, const void* workspace,
+    int tiles, const int32_t* prefix, const int32_t* counts, const float* snapshot,
+    bool preswizzled_kr, hggcStream_t stream);
 void launch_conditioned_repair(ConditionedArguments args, const int32_t* flags,
                                const float* snapshot, hggcStream_t stream,
                                bool cache_short_tokens = false);

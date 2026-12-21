@@ -424,7 +424,7 @@ __global__ __launch_bounds__(128) void repair_kernel(
         const int eos = a.cu ? a.cu[seq + 1] : a.tokens;
         const int checkpoint = Track ? track_token(track, seq, eos - bos) : -1;
         if constexpr (Stripes == 0)
-            if (a.defer_repair && flags && dense_mma_repair(int64_t(eos) - bos, flags[sh])) continue;
+            if (a.defer_repair && flags && int64_t(eos) - bos > KDA_DIRECT_MAX_TOKENS) continue;
         if (bos == eos) {
             copy_empty_values(a, seq, head, dv_group * 4, 4, threadIdx.x, 128, snapshot);
             if (a.value_flags && threadIdx.x == 0)
