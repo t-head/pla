@@ -3,17 +3,17 @@
 // SPDX-License-Identifier: BSD-3-Clause AND MIT
 // Adapted from FlashKDA.
 
+#pragma once
+
 #include "pla_sdk_builtins.h"
 #include "prefill/flashkdapro/common/launch_api.h"
 #include <type_traits>
 #include <algorithm>
-#define ACOMPUTE_VERSION 10500
-#include "prefill/flashkdapro/common/tc02/memory.cuh"
+#include "traits.cuh"
 #include "conditioned_repair.cuh"
 
-namespace pla_c16_bf16 {
+namespace flashkda::c16::consumer {
 using namespace flashkda_paired;
-using namespace flashkda;
 
 // One input producer per CTA. A lone MMA warp can drain its own tile
 // in one packet per lane, without an inter-warp output pipeline.
@@ -81,6 +81,8 @@ template <int Rows, class Fragment>
 CUTE_DEVICE void repair_tile(Arguments const& a, Fragment (&master)[8],
     BF16 const* keys, BF16* output, int token_begin, int eos, int head, int dv,
     int worker, int lane) {
+    auto kq = repair_kq(keys);
+    auto out = padded_tile<16, Rows>(output);
     const float a_exp = expf(a.repair.a_log[head]);
     for (int row = 0; row < min(16, eos - token_begin); ++row) {
         const int token = token_begin + row;
@@ -101,7 +103,7 @@ CUTE_DEVICE void repair_tile(Arguments const& a, Fragment (&master)[8],
                 const auto c = frag_coord_mn(lane, j);
                 master[k](j) *= decay[(j & 1) + 2 * (j / 4)];
                 prediction[(j / 2) & 1] = fmaf(master[k](j),
-                    float(keys[row * 128 + k * 16 + c.n]), prediction[(j / 2) & 1]);
+                    float(kq(row, k * 16 + c.n, 0)), prediction[(j / 2) & 1]);
             }
         }
         float delta[2];
@@ -121,10 +123,10 @@ CUTE_DEVICE void repair_tile(Arguments const& a, Fragment (&master)[8],
             CUTE_UNROLL
             for (int j = 0; j < 8; ++j) {
                 const auto c = frag_coord_mn(lane, j);
-                const int col = row * 128 + k * 16 + c.n;
-                master[k](j) = fmaf(delta[(j / 2) & 1], float(keys[col]), master[k](j));
+                const int col = k * 16 + c.n;
+                master[k](j) = fmaf(delta[(j / 2) & 1], float(kq(row, col, 0)), master[k](j));
                 result[(j / 2) & 1] = fmaf(master[k](j),
-                    float(keys[16 * 128 + col]), result[(j / 2) & 1]);
+                    float(kq(row, col, 1)), result[(j / 2) & 1]);
             }
         }
         CUTE_UNROLL
@@ -133,7 +135,7 @@ CUTE_DEVICE void repair_tile(Arguments const& a, Fragment (&master)[8],
             value += __shfl_xor_sync(0xffffffff, value, 1, 4);
             value += __shfl_xor_sync(0xffffffff, value, 2, 4);
             if ((lane & 3) == 0)
-                output[row * (Rows + 8) + worker * 16 + lane / 4 + i * 8]
+                out(row, worker * 16 + lane / 4 + i * 8)
                     = BF16(value * float(a.repair.scale));
         }
     }
@@ -243,11 +245,9 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
     // FlashKDA, without specializing any public tensor dimensions.
     int const worker = warp;
     int const dv = dv_cta + worker * 16;
-    auto mma = make_tiled_mma(MMA_Atom<MmaBF16>{}, Layout<Shape<_1, _1, _1>>{},
-                              Tile<_16, _16, _16>{});
+    TiledMma mma;
     auto thr = mma.get_slice(lane);
-    Tensor ref = make_tensor(make_smem_ptr(sm.in[0].mqk),
-                             Layout<Shape<_16, _16>, Stride<Int<24>, _1>>{});
+    Tensor ref = padded_tile<16, 16>(sm.in[0].mqk);
     using AF = decltype(thr.partition_fragment_A(ref));
     using BF = decltype(thr.partition_fragment_B(ref));
     using AC = decltype(thr.make_fragment_C(thr.partition_C(ref)));
@@ -289,8 +289,7 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
         }
         __syncthreads();
         if (warp < Workers) {
-            auto matrix = make_tensor(make_smem_ptr(sm.initial_linear.data),
-                Layout<Shape<Int<Rows>, _128>, Stride<Int<136>, _1>>{});
+            auto matrix = padded_tile<Rows, 128>(sm.initial_linear.data);
             CUTE_UNROLL
             for (int k = 0; k < 8; ++k) {
                 auto tile = local_tile(matrix, Shape<_16, _16>{}, make_coord(warp, k));
@@ -398,6 +397,7 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                     // Ordinary K1 may leave selected transforms unwritten.
                     // Reuse the snapshot preparer's normalization primitives
                     // directly in this stage, without a separate launch.
+                    auto kq = repair_kq(z.input.kq.data());
                     for (int row = lane / 16; row < 16; row += 2) {
                         const int token = min(bos + t * 16 + row, eos - 1);
                         float qnorm, knorm;
@@ -405,11 +405,11 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                         CUTE_UNROLL
                         for (int j = 0; j < 8; ++j) {
                             const int col = (lane & 15) * 8 + j;
-                            z.input.kq.data()[row * 128 + col] = conditioned::repair_component(
+                            kq(row, col, 0) = conditioned::repair_component(
                                 float(static_cast<const BF16*>(a.repair.k)[
                                     conditioned::input_activation(a.repair.k_stride, token, head, col)]),
                                 knorm, a.repair.fla_normalization);
-                            z.input.kq.data()[(row + 16) * 128 + col] = conditioned::repair_component(
+                            kq(row, col, 1) = conditioned::repair_component(
                                 float(static_cast<const BF16*>(a.repair.q)[
                                     conditioned::input_activation(a.repair.q_stride, token, head, col)]),
                                 qnorm, a.repair.fla_normalization);
@@ -545,8 +545,7 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                 narrow_into(residual, r);
                 {
                     // R[DV,Tin] @ INV[Tout,Tin]^T -> U[DV,Tout].
-                    Tensor inverse = make_tensor(make_smem_ptr(z.raw.inverse),
-                        Layout<Shape<_16, _16>, Stride<Int<24>, _1>>{});
+                    Tensor inverse = padded_tile<16, 16>(z.raw.inverse);
                     BF inverse_b = thr.partition_fragment_B(inverse);
                     copy(AutoVectorizingCopy{}, thr.partition_B(inverse), inverse_b);
                     AC update;
@@ -561,8 +560,7 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                 if constexpr (PrefetchKR)
                     TsmOps<PreparedRows, 64, 2>::load_bt(&kr[0](0), kqbase, 0, KeyRows);
                 {
-                    Tensor m = make_tensor(make_smem_ptr(z.mqk),
-                        Layout<Shape<_16, _16>, Stride<Int<24>, _1>>{});
+                    Tensor m = padded_tile<16, 16>(z.mqk);
                     AF ma = thr.partition_fragment_A(m);
                     copy(AutoVectorizingCopy{}, thr.partition_A(m), ma);
                     cute::gemm(thr, ma, as_B(residual), o);
@@ -578,8 +576,8 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                                     *reinterpret_cast<const uint32_t *>(pair);
                             }
                         } else {
-                            *reinterpret_cast<uint32_t *>(sm.output[st]
-                                + c.m * (Rows + 8) + warp * 16 + c.n) =
+                            auto out = padded_tile<16, Rows>(sm.output[st]);
+                            *reinterpret_cast<uint32_t *>(&out(c.m, warp * 16 + c.n)) =
                                 *reinterpret_cast<const uint32_t *>(pair);
                         }
                     }
@@ -693,4 +691,4 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
 #endif
 }
 
-} // namespace pla_c16_bf16
+} // namespace flashkda::c16::consumer

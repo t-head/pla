@@ -14,6 +14,7 @@ inline int c16_parts(int tokens, int heads, int sequences) {
     if (parts > 512 / (heads * sequences)) parts = 512 / (heads * sequences);
     return parts >= 2 ? parts : 1;
 }
-int launch_ppukda_c16(const ConditionedArguments& args, hggcStream_t stream,
-                      void* workspace, int tiles, float* scratch);
+
+int launch_c16(const ConditionedArguments& args, hggcStream_t stream,
+               void* workspace, int tiles, float* scratch);
 } // namespace flashkda

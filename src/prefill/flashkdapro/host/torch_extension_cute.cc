@@ -865,6 +865,18 @@ struct Tc02Schedule {
         return *measured_defaults;
     }
 
+    // The default targets indexed FP32 serving. Compact states require
+    // explicit opt-in. Read per call so graph capture honors user overrides.
+    bool allows_c16(bool indexed_state) const {
+        const char* value = std::getenv("PLA_FLASHKDA_TC02_C16");
+        const bool enabled = value ? value[0] == '1' && !value[1] : indexed_state;
+        return enabled && uses_measured_defaults() &&
+            !std::getenv("PLA_FLASHKDA_TC02_CP_ASYNC_MERGE") &&
+            !std::getenv("PLA_FLASHKDA_TC02_REPAIR_CACHE") &&
+            !std::getenv("PLA_FLASHKDA_TC02_INVERSE_REPAIR") &&
+            !std::getenv("PLA_FLASHKDA_TC02_PREFIX_REPAIR");
+    }
+
 private:
     bool check_measured_defaults() const {
         if (requested.has_schedule_override || cp_cu_count() != 39) return false;
@@ -1964,24 +1976,16 @@ void flashkda_fwd_impl(
     // Each scan CTA owns disjoint V rows. It can update a unique indexed
     // slot in place after its own reads. Partial overlaps stay on the old path.
     // Explicit CP/recurrence controls and precision options take priority.
-    const auto c16 = std::getenv("PLA_FLASHKDA_TC02_C16");
-    // Automatic dispatch covers the indexed FP32 serving path only.
-    // Explicit 1 also enables compact states. Other values opt out.
-    const bool use_c16 = c16 ? (c16[0] == '1' && !c16[1]) : indexed_state;
-    if (use_c16 && conditioned &&
-        has_state_in && has_state_out && state_is_fp32 && !conditioned->value_guard &&
-        schedule.uses_measured_defaults() && separate_outputs(indexed_state) && lower_bound == -5.0 &&
+    if (conditioned && has_state_in && has_state_out && state_is_fp32 &&
+        !conditioned->value_guard && schedule.allows_c16(indexed_state) &&
+        separate_outputs(indexed_state) && lower_bound == -5.0 &&
         T_total >= 16 && H <= 65535 && N <= 65535 &&
         g.is_contiguous() && (conditioned->q_stride & 7) == 0 &&
         (conditioned->k_stride & 7) == 0 && (conditioned->v_stride & 7) == 0 &&
         ((reinterpret_cast<uintptr_t>(q.data_ptr()) | reinterpret_cast<uintptr_t>(k.data_ptr()) |
           reinterpret_cast<uintptr_t>(v.data_ptr()) | reinterpret_cast<uintptr_t>(g.data_ptr()) |
           reinterpret_cast<uintptr_t>(out.data_ptr()) | reinterpret_cast<uintptr_t>(init_ptr) |
-          reinterpret_cast<uintptr_t>(final_ptr)) & 15) == 0 &&
-        !std::getenv("PLA_FLASHKDA_TC02_CP_ASYNC_MERGE") &&
-        !std::getenv("PLA_FLASHKDA_TC02_REPAIR_CACHE") &&
-        !std::getenv("PLA_FLASHKDA_TC02_INVERSE_REPAIR") &&
-        !std::getenv("PLA_FLASHKDA_TC02_PREFIX_REPAIR")) {
+          reinterpret_cast<uintptr_t>(final_ptr)) & 15) == 0) {
         const int tiles = int((int64_t(T_total) + 15LL * N) / 16);
         const int parts = flashkda::c16_parts(T_total, H, N);
         torch::Tensor boundaries;
@@ -1999,8 +2003,8 @@ void flashkda_fwd_impl(
             args.defer_repair = true;
             args.nonempty = false;
         }
-        const int error = flashkda::launch_ppukda_c16(args, stream, ws.data_ptr(), tiles,
-            parts > 1 ? boundaries.data_ptr<float>() : nullptr);
+        const int error = flashkda::launch_c16(
+            args, stream, ws.data_ptr(), tiles, parts > 1 ? boundaries.data_ptr<float>() : nullptr);
         TORCH_CHECK(error == int(hggcSuccess), "FlashKDA C16 launch failed: ", error);
         c16_launches.fetch_add(1, std::memory_order_relaxed);
         return;

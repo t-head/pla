@@ -1,30 +1,54 @@
 # TC02 C16 validation
 
-The private PpuKDA recipe at commit `68c87165` generated the starting kernels
-from PLA `9ddc63d9`. The integrated translation unit uses its own device
-namespaces and the public extension's checked, call-local descriptor. Source
-and license notices are in `src/prefill/flashkdapro/tc02/c16` and
-`LICENSES/FlashKDA-C16.txt`.
+The standard `pla.prefill.flashkdapro._C` extension includes the CuTe C++
+implementation in `src/prefill/flashkdapro/tc02/c16`. It uses the public
+`flashkda_fwd` entry point and its checked, call-local descriptor. The
+original PpuKDA recipe (`68c87165`) generated the starting kernels from PLA
+`9ddc63d9`. See `LICENSES/FlashKDA-C16.txt` for license notices.
+
+## Dispatch
+
+Leave `PLA_FLASHKDA_TC02_C16` unset for automatic dispatch on 39-CU TC02
+(PPU1.5). The default applies to indexed FP32 pools, including in-place
+`state_pool` updates and separate indexed initial and final states. Each
+sequence must own a unique destination slot. Explicit `1` also admits
+eligible compact FP32 state pairs. Every other explicit value, including
+`0` and the empty string, disables C16. Recapture graphs after changing
+the setting.
+
+The host checks eligibility after layout staging. Both modes require the
+TC02 conditioned path, 128-wide BF16 activations, at least 16 physical
+tokens across the batch, a gate lower bound of -5 and FP32 input and output
+states. Q, K and V token strides must be multiples of eight elements. The
+gate must be contiguous. Q, K, V, gate, output and state pointers must be
+16-byte aligned. Head and sequence counts must each fit in 16 bits.
+
+Tracking, direct execution, unsafe overlaps, the value guard and explicit
+CP or recurrence schedule overrides retain their existing paths. Setting
+any of `PLA_FLASHKDA_TC02_CP_ASYNC_MERGE`, `PLA_FLASHKDA_TC02_REPAIR_CACHE`,
+`PLA_FLASHKDA_TC02_INVERSE_REPAIR` or `PLA_FLASHKDA_TC02_PREFIX_REPAIR`
+also bypasses C16, even when the value is `0`. Other architectures and CU
+counts retain their existing dispatch. C16 launch errors propagate.
 
 ## Execution
 
-The producer handles independent 16-token chunks. The consumer retains an
-FP32 master across chunks and scans disjoint 32- or 64-row slices of the value
-dimension. Contiguous and indexed FP32 states use the same kernels. A warp
-builds the ragged prefix on the current stream. Device offsets and state
-indices remain live across graph replay. As in the public API, each sequence
-must own its destination slot. The adapter reuses the existing workspace and
-padded-tail initialization. Requests of one to three tokens inside a batch
-consume the producer's cached repair tokens. Explicit inverse and prefix
-repair settings preserve the established implementation and its controls.
+The producer prepares independent 16-token chunks. CuTe tensor layouts and
+tiled BF16 MMA operations compute the chunk factors and apply them to the
+recurrent state. The consumer keeps an FP32 master across chunks and scans
+disjoint 16-, 32- or 64-row slices of the value dimension. The host chooses
+the slice width from the available parallelism. Only a single sequence can
+use 16-row slices. For an unsplit scan this also requires at least 256 tokens
+and enough 32-row work to cover all 39 CUs. The parallel window verifier
+always checks 32 rows at a time.
+
+The adapter reuses the existing workspace and padded-tail initialization.
+When a ragged prefix is needed, a warp builds it on the current stream.
+Device offsets and state indices remain live across graph replay. Requests
+of one to three tokens inside a batch can consume the producer's cached
+repair tokens.
 
 ## Local repair and verified windows
 
-Leave `PLA_FLASHKDA_TC02_C16` unset for automatic dispatch on eligible
-indexed FP32 pools on 39-CU TC02. Eligibility is checked after layout
-staging. Explicit `1` also admits eligible compact FP32 state pairs.
-Set `0` to restore the previous dispatch. Recapture any existing graphs.
-Explicit scheduling and repair options retain their previous paths.
 The producer marks mandatory repairs in bit 0 of the tile's condition word.
 This includes updates whose weight saturates to one. A weight at or below
 FP32 unit roundoff also triggers repair if every first-row decay factor
@@ -114,10 +138,33 @@ uses the same build's serial path as a differential check. The public tests
 also exercise fallback paths. A successful test count alone gives no measure
 of C16 coverage.
 
-## Isolated A/B measurement
+## Indexed serving measurements
 
-This compact-state microbenchmark requires the explicit switch. Use
-the indexed list sweep above to check the default serving dispatch.
+For a standalone timing sweep, run the installed PLA 1.2.0 baseline and the
+candidate on the same idle device. Set `BASE` and `CAND` to their respective
+Python installation directories. Leave all dispatch overrides unset.
+
+```bash
+unset PLA_FLASHKDA_TC02_C16
+replay="$ROOT/scripts/prefill/generalized_prefill_replay.py"
+args=(--list-dir "$ROOT/caselist/prefill" --family kda --mode perf
+      --kda-indexed-state --kda-trusted-host-offsets
+      --expected-list-files 11 --expected-records 14448)
+PYTHONPATH="$BASE" python "$replay" "${args[@]}" --output pla120-perf.jsonl
+PYTHONPATH="$CAND" python "$replay" "${args[@]}" --output c16-perf.jsonl
+```
+
+Check the extension paths, binary hashes and case identities before
+comparing calls. Separate sweeps are useful for diagnosis. For release
+measurements, interleave the two builds on the same card with identical
+inputs and reset the indexed pool before each call. Check the change in
+`_C._c16_launch_count()` on the candidate for both eager calls and graph
+capture. Graph replay reuses the captured dispatch.
+
+## Optional compact-state A/B measurement
+
+The compact-state microbenchmark below explicitly enables C16. It tests
+the opt-in path separately from the indexed serving default.
 Set `BASE` and `CAND` to two isolated Python installation directories.
 Use the same idle device and host runtime for both runs.
 

@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: BSD-3-Clause AND MIT
 // Adapted from FlashKDA.
 
+#pragma once
+
 #include "pla_sdk_builtins.h"
 #include "prefill/flashkdapro/common/launch_api.h"
 #include "prefill/flashkdapro/common/conditioned_api.h"
@@ -10,10 +12,9 @@
 #include <type_traits>
 #include "flashkda_ppu_util.cuh"
 #include "flashkda_f16acc.cuh"
-#define ACOMPUTE_VERSION 10500
-#include "prefill/flashkdapro/common/tc02/memory.cuh"
+#include "traits.cuh"
 
-namespace pla_c16_bf16_prepare {
+namespace flashkda::c16::producer {
 // Independent precision tasks share the prepare launch. Each CTA owns
 // disjoint value rows and prepares its own finite token window locally.
 inline constexpr int RepairValues = 1;
@@ -21,7 +22,6 @@ template <int Threads> inline constexpr int RepairJobs =
     (128 + RepairValues * (Threads / 32) - 1) / (RepairValues * (Threads / 32));
 
 using namespace flashkda_paired;
-using namespace flashkda;
 namespace fk = flashkda;
 
 CUTE_DEVICE uint32_t pack_pair(float x, float y) {
@@ -567,20 +567,20 @@ __global__ __launch_bounds__(Threads, 4) void prepare(BF16 const *q, BF16 const 
         }
     }
     __syncthreads();
-    auto mma = make_tiled_mma(MMA_Atom<MmaBF16>{}, Layout<Shape<_1, _1, _1>>{}, Tile<_16, _16, _16>{});
+    TiledMma mma;
     auto thr = mma.get_slice(lane);
-    using Padded = Layout<Shape<_16, _128>, Stride<Int<136>, _1>>;
-    using Small = Layout<Shape<_16, _16>, Stride<Int<24>, _1>>;
-    Tensor small = make_tensor(make_smem_ptr(sm.gram.mqk), Small{});
+    Tensor small = padded_tile<16, 16>(sm.gram.mqk);
     if (warp < 2) {
-        Tensor ta = make_tensor(make_smem_ptr(warp == 0 ? sm.factor.kd : sm.factor.qd), Padded{});
-        Tensor tb = make_tensor(make_smem_ptr(sm.factor.ki), Padded{});
-        auto acc = thr.make_fragment_C(thr.partition_C(small)); clear(acc);
+        Tensor ta = padded_tile<16, 128>(warp == 0 ? sm.factor.kd : sm.factor.qd);
+        Tensor tb = padded_tile<16, 128>(sm.factor.ki);
+        auto acc = thr.make_fragment_C(thr.partition_C(small));
+        clear(acc);
         CUTE_UNROLL
         for (int kb = 0; kb < 8; ++kb) {
             auto aa = local_tile(ta, Shape<_16, _16>{}, make_coord(0, kb));
             auto bb = local_tile(tb, Shape<_16, _16>{}, make_coord(0, kb));
-            auto ra = thr.partition_fragment_A(aa); auto rb = thr.partition_fragment_B(bb);
+            auto ra = thr.partition_fragment_A(aa);
+            auto rb = thr.partition_fragment_B(bb);
             copy(AutoVectorizingCopy{}, thr.partition_A(aa), ra);
             copy(AutoVectorizingCopy{}, thr.partition_B(bb), rb);
             cute::gemm(thr, ra, rb, acc);
@@ -810,4 +810,4 @@ CUTE_DEVICE bool classify_prepared_record(
 // Rare FP64 geometry checks retain their independent register allocation.
 // Classification can also publish the same per-request repair flags, avoiding
 // a second scan of the private workspace when the original state is read-only.
-} // namespace pla_c16_bf16_prepare
+} // namespace flashkda::c16::producer
