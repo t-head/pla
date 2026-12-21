@@ -549,10 +549,11 @@ def chunk_gated_delta_rule_fwd(
     packed_short = (
         indexed_state and H == 8 and Hg in (2, 4) and batch in (11, 22)
         and all(0 < b - a <= 256 for a, b in zip(raw_cu, raw_cu[1:])))
-    # BF16 can round each weak CP decay to one. Use the FP32 transition
-    # path for long sequences and the 24K+ single-sequence 12/4 schedule.
+    # BF16 can round weak per-segment decays to one. Keep transitions in
+    # FP32 when forcing a split of the long request in a raw-gated batch.
     precise_transitions = use_folded and (
-        (batch == 1 and (H, Hg) == (12, 4) and valid_num_tokens >= 24576)
+        (use_raw_gating and batch > 1 and folded_max_local_chunks > 0)
+        or (batch == 1 and (H, Hg) == (12, 4) and valid_num_tokens >= 24576)
         or any(
             b - a > 65536 for a, b in zip(raw_cu, raw_cu[1:])))
     # Framework adapters may pass raw q/k and fold both L2 normalizations into
@@ -657,7 +658,8 @@ def chunk_gated_delta_rule_fwd(
         tc02_live_pnd = False
         if (indexed_state and use_raw_gating and complete_layout
                 and q.dtype == torch.bfloat16 and state_dtype == torch.float32
-                and 8 <= batch <= 136 and 8 <= H <= 48 and 512 <= num_tokens <= 32768
+                and 8 <= batch <= 136 and 512 <= num_tokens <= 32768
+                and (8 <= H <= 48 or (H, Hg) == (6, 2))
                 and _cuda_device_properties(q.device.index) == (8, 9, 39)):
             lengths = tuple(end - start for start, end in zip(raw_cu, raw_cu[1:]))
             decode_rows = lengths.count(1)
@@ -667,8 +669,11 @@ def chunk_gated_delta_rule_fwd(
             # repairing. Reuse the skipped state for these packed grids.
             short_pnd = ((H, Hg) in ((8, 1), (24, 8)) and batch <= 48
                          and max(lengths) <= 384 and 1 <= prefill_rows <= 7)
+            # The precision mask leaves selected heads untouched, so repair
+            # can read their indexed states directly even for wider packs.
+            low_head_pnd = (H, Hg) in ((6, 2), (8, 1), (16, 2)) and 1 <= prefill_rows <= 12
             tc02_live_pnd = (min(lengths) > 0 and 2 * decode_rows >= batch
-                             and (long_pnd or short_pnd))
+                             and (long_pnd or short_pnd or low_head_pnd))
         # The folded writer skips heads selected for repair. Reading those
         # heads in place avoids a state-sized snapshot for packed requests.
         folded_live = (use_folded and indexed_state and complete_layout
@@ -825,11 +830,11 @@ def chunk_gated_delta_rule_fwd(
                     raw_state_input = torch.index_select(
                         initial_state, 0, initial_state_indices)
             else:
-                # The compact grid saves a prepare wave for this short single-
+                # The compact grid saves a prepare wave for this single-
                 # sequence shape on the 39-CU M890P.
                 seed_first = (
                     use_folded and batch == 1 and (H, Hg) == (24, 8)
-                    and 8192 <= valid_num_tokens <= 32768
+                    and 3072 <= valid_num_tokens <= 32768
                     and torch.cuda.get_device_properties(q.device).multi_processor_count == 39
                 )
                 seeded_h0 = None

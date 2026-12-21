@@ -82,8 +82,19 @@
   const int task_idx = int(blockIdx.y) * int(gridDim.x) + int(blockIdx.x);
   const bool safe_head_shape =
       H >= 64 || (H == 16 && Hg >= 4 && !(Hg == 8 && batch_size == 22));
-  const bool head_contiguous =
+  bool head_contiguous =
       cp_seq_map == nullptr && batch_size > 1 && safe_head_shape;
+  // Packed PnD places the prefill requests before the single-token rows.
+  // Keep the heads of each request together so the skipped tail rows do
+  // not separate successive waves of prefill work.
+  if constexpr (NGRP == 2 && ((H == 8 && Hg == 1) || (H == 16 && Hg == 2) ||
+                             (H == 6 && Hg == 2))) {
+    if (!cp_seq_map && precision_flags && batch_size >= 8) {
+      const int mid = batch_size / 2;
+      const unsigned tail = unsigned(cu_seqlens[batch_size]) - unsigned(cu_seqlens[mid]);
+      head_contiguous = tail == unsigned(batch_size - mid);
+    }
+  }
   const int seq_idx = head_contiguous ? task_idx / H : int(blockIdx.x);
   const int head_idx = head_contiguous ? task_idx % H : int(blockIdx.y);
 #else

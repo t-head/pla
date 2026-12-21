@@ -402,7 +402,6 @@
   __syncthreads();  // both input slots are visible before the chunk loop
 
 #pragma unroll 1
-#pragma clang loop licm(disable)
   for (int c = 0; c < num_chunks; ++c) {
     const int chunk_start = seq_start + c * FF_CS;
     const int actual = min(FF_CS, seq_end - chunk_start);
@@ -889,8 +888,14 @@
     if (chunk_start >= output_start) {
       Element* O_ptr = o + (int64_t)chunk_start * H * FF_DV
                        + head_idx * FF_DV;
-      ff_store_ot_register_direct<Element>(
-          o_acc, O_ptr, (int64_t)H * FF_DV, dv_base, l, actual);
+      // A constant extent removes per-element bounds checks on full chunks.
+      if (actual == FF_CS) {
+        ff_store_ot_register_direct<Element>(
+            o_acc, O_ptr, (int64_t)H * FF_DV, dv_base, l, FF_CS);
+      } else {
+        ff_store_ot_register_direct<Element>(
+            o_acc, O_ptr, (int64_t)H * FF_DV, dv_base, l, actual);
+      }
     }
 #endif
 #else

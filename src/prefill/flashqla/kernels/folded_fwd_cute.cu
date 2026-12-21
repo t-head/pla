@@ -278,7 +278,9 @@ __device__ __forceinline__ void folded_preload_chunks(
   constexpr int AElements = StateOnly ? FoldedUElements : FoldedAElements;
   constexpr int k_warp = Groups == 1 ? 1 : 4;
   constexpr int v_warp = Groups == 1 ? 2 : 1;
-  constexpr int a_warp = Groups == 1 ? 2 : 5;
+  // In the four-warp layout, issue coefficients alongside the gate,
+  // leaving the value transfer on a separate warp.
+  constexpr int a_warp = Groups == 1 ? 3 : 5;
   constexpr int g_warp = Groups == 1 ? 3 : 2;
   for (int i = 0; i < n_chunks; ++i) {
     const int s = start + i * FF_CS;
@@ -454,16 +456,19 @@ __device__ __forceinline__ void folded_update(
     const uint32_t lhs_lo[FF_CS / 16][1][4], const Element* coefficients,
     const Element* keys, int lane, State& state, Output& output) {
   auto update = fq::make_acc<FF_DVH, FF_CS, FfMmaM4T<Element>, Element>(lane);
-  ff_gemm_regA_swzlB_m4<FF_CS, FF_CS, Element>(lhs, coefficients, lane, update);
+  ff_gemm_regA_swzlB_m4<FF_CS, FF_CS, Element, /*LowerTriangular=*/true>(
+      lhs, coefficients, lane, update);
+  // The output correction is independent of the remaining state products.
+  if constexpr (!Prepare)
+    ff_gemm_regA_swzlB_m4<FF_CS, FF_CS, Element, /*LowerTriangular=*/true>(
+        lhs, coefficients + FoldedUElements, lane, output, /*clear_acc=*/false);
+
   // Retain both first-order terms of (E_hi + E_lo) (U_hi + U_lo)^T.
   // Only the state update feeds the next chunk. The output is single use.
-  ff_gemm_regA_swzlB_m4<FF_CS, FF_CS, Element>(
-        lhs, coefficients + FF_CS * FF_CS, lane, update, /*clear_acc=*/false);
-  ff_gemm_regA_swzlB_m4<FF_CS, FF_CS, Element>(
+  ff_gemm_regA_swzlB_m4<FF_CS, FF_CS, Element, /*LowerTriangular=*/true>(
+      lhs, coefficients + FF_CS * FF_CS, lane, update, /*clear_acc=*/false);
+  ff_gemm_regA_swzlB_m4<FF_CS, FF_CS, Element, /*LowerTriangular=*/true>(
       lhs_lo, coefficients, lane, update, /*clear_acc=*/false);
-  if constexpr (!Prepare)
-    ff_gemm_regA_swzlB_m4<FF_CS, FF_CS, Element>(
-        lhs, coefficients + FoldedUElements, lane, output, /*clear_acc=*/false);
 
   auto values = cute::recast<float>(update);
   uint32_t regs[FF_CS / 16][1][4], regs_lo[FF_CS / 16][1][4];
@@ -1027,11 +1032,12 @@ gdn_folded_forward_kernel(
   constexpr int prepare_task = 0;
   int folded_sequence = blockIdx.x / 2;
   int folded_head = blockIdx.y;
-  if constexpr (H_TPL == 32 && Hg_TPL == 16) {
+  constexpr bool heads_24_8 = H_TPL == 24 && Hg_TPL == 8;
+  if constexpr ((H_TPL == 32 && Hg_TPL == 16) || heads_24_8) {
     // Give the longest requests the first wave of head tiles. Each warp
     // computes the same stable ordering directly from the device offsets.
-    if (!cp_seq_map && batch_size >= 3 && batch_size <= 8 &&
-        num_tokens >= 8192 && num_tokens <= 32768) {
+    if (!cp_seq_map && batch_size >= (heads_24_8 ? 2 : 3) && batch_size <= 8 &&
+        num_tokens >= (heads_24_8 ? 1024 : 8192) && num_tokens <= 32768) {
       const int task = folded_head * batch_size + folded_sequence;
       const int lane = threadIdx.x & 31;
       const int length = lane < batch_size ? cu_seqlens[lane + 1] - cu_seqlens[lane] : -1;

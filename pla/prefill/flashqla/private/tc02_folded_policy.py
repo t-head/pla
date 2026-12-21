@@ -141,6 +141,14 @@ def folded_schedule(heads, key_heads, offsets, raw_gating, auto_cp, calibrated):
     if raw_gating:
         if not _raw_admitted(heads, key_heads, lengths, tokens):
             return None
+        # After the single-token requests finish, one long scan dominates.
+        # Balance its 32-token chunks across additional CTAs on 39-CU tc02.
+        if (auto_cp and calibrated and batch >= 5 and (heads, key_heads) in ((16, 4), (24, 8))
+                and lengths.count(1) == batch - 1):
+            longest = max(lengths)
+            if 8192 <= longest <= 32768:
+                segments = 10
+                return (longest + segments * 32 - 1) // (segments * 32)
         return 10 if (heads, key_heads, batch) == (8, 2, 1) and 1024 < tokens <= 1152 else 0
     if heads == 8 and key_heads == 2 and batch > 32:
         longest = max(lengths)

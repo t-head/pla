@@ -1461,6 +1461,14 @@ def folded_prefill_reference(q, k, v, g, beta, offsets, initial_state):
         ((605,), 640, True, True, False, 24, 8),
         ((605,), 605, True, False, False, 24, 8),
         ((121, 799), 920, True, True, True, 16, 4),
+        # Indexed PnD with a packed decode suffix, and a reversed control.
+        ((353,) * 7 + (1,) * 30, 2501, True, True, False, 8, 1),
+        ((1,) * 30 + (353,) * 7, 2501, True, True, False, 8, 1),
+        ((200,) * 10 + (1,) * 30, 2030, True, True, False, 6, 2),
+        ((512, 513, 514) + (1,) * 6, 1545, True, True, False, 16, 2),
+        ((5664,), 5664, True, True, True, 24, 8),
+        ((1, 10240, 1, 1, 1, 1), 10245, True, True, True, 16, 4),
+        ((1, 1, 1, 1, 18595), 18599, True, True, True, 24, 8),
         ((799, 121), 920, True, True, False, 16, 4),
         ((1987,), 1987, True, True, True, 8, 2),
         ((8192,), 8192, True, True, True, 24, 8),
@@ -1687,6 +1695,89 @@ def test_folded_cp_keeps_small_segment_decays(folded_precision, heads, qk_heads,
     )
     torch.testing.assert_close(pool[1], expected, rtol=5e-4, atol=2e-5)
     assert torch.all(pool[[0, 2]] == 1)
+
+
+@pytest.mark.parametrize("heads,qk_heads,lengths", [
+    (16, 4, (10240, 1, 1, 1, 1, 1)),
+    (24, 8, (1, 1, 18595, 1, 1)),
+    (24, 8, (10552, 1, 1, 1, 1)),
+    (16, 4, (1, 1, 1, 1, 1, 1, 1, 8193)),
+])
+@torch.inference_mode()
+def test_folded_mixed_prefill_decay(folded_precision, heads, qk_heads, lengths):
+    """An untouched state coordinate must decay across every CP boundary."""
+    from pla.prefill.flashqla import _C, prefill_graph_metadata
+
+    offsets = (0, *torch.tensor(lengths).cumsum(0).tolist())
+    cu = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+    slots = torch.arange(len(lengths), 0, -1, device="cuda", dtype=torch.int32)
+    qkv = torch.zeros(offsets[-1], 2 * qk_heads + heads, D, device="cuda", dtype=torch.bfloat16)
+    q, k, v = qkv.split((qk_heads, qk_heads, heads), dim=1)
+    q[:, :, 2] = 1
+    k[:, :, 0] = 1
+    k[::2, :, 1] = 0.5
+    v.fill_(0.25)
+    raw_a = qkv.new_full((offsets[-1], heads), -14.5)
+    raw_b = torch.ones_like(raw_a)
+    alog = torch.zeros(heads, device="cuda")
+    pool = alog.new_zeros((len(lengths) + 1, heads, D, D))
+    pool[:, :, :, 2] = torch.arange(pool.size(0), device="cuda")[:, None, None]
+
+    bias = torch.zeros_like(alog)
+
+    def run():
+        return gdn_prefill_packed_qkv_fwd(
+            qkv.flatten(1), raw_a, raw_b, alog, bias, cu,
+            num_qk_heads=qk_heads, num_v_heads=heads, initial_state=pool,
+            initial_state_indices=slots, raw_cu_seqlens=offsets,
+            auto_cp=True, is_inference=True, output_final_state=False,
+        )[2].reshape(offsets[-1], heads, D)
+
+    with (
+        patch.object(_C, "prepare_h", wraps=_C.prepare_h) as prepare,
+        patch.object(_C, "_precision_repair", wraps=_C._precision_repair) as repair,
+    ):
+        out = run()
+    prepare.assert_called_once()
+    assert prepare.call_args.kwargs["coefficients"] is not None
+    assert prepare.call_args.kwargs["precise"]
+    segments = 10
+    assert prepare.call_args.args[5].numel() == len(lengths) + segments
+    repair.assert_called_once()
+    flags = repair.call_args.kwargs["flags"].view(len(lengths), qk_heads)
+    for row, length in enumerate(lengths):
+        assert torch.all(flags[row] == (length == 1))
+    if len(lengths) == 8:
+        assert repair.call_args.kwargs["live_initial"] is pool
+    assert torch.count_nonzero(pool[0]) == 0
+    decay = -math.log1p(math.exp(-14.5))
+    for row, length in enumerate(lengths):
+        steps = torch.arange(1, length + 1, device="cuda", dtype=torch.float32)
+        expected = (len(lengths) - row) * torch.exp(decay * steps)
+        y = out[offsets[row]:offsets[row + 1]]
+        assert_folded_close(y, (expected * (D ** -0.5))[:, None, None].expand_as(y))
+        state = pool[len(lengths) - row, :, :, 2]
+        torch.testing.assert_close(state, expected[-1].expand_as(state), rtol=5e-4, atol=2e-5)
+
+    if len(lengths) == 8:
+        # Keep the same segment plan but reassign the live state slots on replay.
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream), prefill_graph_metadata() as warm:
+            run()
+            warm()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                captured = run()
+            slots.copy_(slots.flip(0))
+            saved = pool.clone()
+            expected_out = run()
+            expected_pool = pool.clone()
+            pool.copy_(saved)
+            graph.replay()
+            torch.testing.assert_close(captured, expected_out, rtol=0, atol=0)
+            torch.testing.assert_close(pool, expected_pool, rtol=0, atol=0)
+        torch.cuda.current_stream().wait_stream(stream)
 
 
 @torch.inference_mode()

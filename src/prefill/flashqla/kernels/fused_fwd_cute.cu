@@ -645,11 +645,12 @@ __device__ __forceinline__ void ff_gemm_state_qkB_m4(
 }
 #endif
 
-template <int N, int K, typename Element, typename TC>
+template <int N, int K, typename Element, bool LowerTriangular = false, typename TC>
 __device__ __forceinline__ void ff_gemm_regA_swzlB_m4(
     const uint32_t a_regs[K / 16][1][4], const Element* Bswz, int tidx,
     TC& tC, bool clear_acc = true) {
   static_assert(N % 16 == 0);
+  static_assert(!LowerTriangular || N == K);
 #if defined(FLASHQLA_ARCH_100)
   using Mma = FfMmaM4T<Element>;
   Mma mma;
@@ -704,6 +705,8 @@ __device__ __forceinline__ void ff_gemm_regA_swzlB_m4(
   // K is only 32 in the register chain.  Preloading its two B slices makes the
   // TSM loads independent of the immediately following MMA while adding only
   // eight uint32 registers over the one-slice schedule.
+  // B is stored as [N, K]. In a causal tile, the entire 16x16 block
+  // above the diagonal is zero, including in a zero-padded tail.
   uint32_t bfrag[K / 16][N / 16][4];
   CUTE_UNROLL
   for (int kt = 0; kt < K / 16; ++kt) {
@@ -711,6 +714,7 @@ __device__ __forceinline__ void ff_gemm_regA_swzlB_m4(
     const int col_in_cube = (kt % KT_PER_CUBE) * 16;
     CUTE_UNROLL
     for (int n = 0; n < N / 16; ++n) {
+      if (LowerTriangular && kt > n) continue;
       const int row = n * 16;
       TsmB::copy(reinterpret_cast<int*>(bfrag[kt][n]),
                  reinterpret_cast<void*>(fq::ff_swzl_read_base<Element>(Bswz)),
@@ -721,6 +725,7 @@ __device__ __forceinline__ void ff_gemm_regA_swzlB_m4(
   for (int kt = 0; kt < K / 16; ++kt) {
     CUTE_UNROLL
     for (int n = 0; n < N / 16; ++n) {
+      if (LowerTriangular && kt > n) continue;
       CUTE_UNROLL
       for (int m = 0; m < cute::size<1>(tC); ++m) {
         fq::ppu_mma_impl<Element>(
