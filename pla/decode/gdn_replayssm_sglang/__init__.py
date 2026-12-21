@@ -47,7 +47,7 @@ def _profile_range(label):
 
 
 def _verify_range(q, state, starts, window, capacity, mode):
-    if not _INSTRUMENT:
+    if not _INSTRUMENT or starts is None:
         return _NO_RANGE
     batch = starts.shape[0] - 1
     metadata = _replay_conv.get()
@@ -92,7 +92,7 @@ def gdn_replayssm_spec_decode(
     rawk_cache: torch.Tensor | None,
     beta_cache: torch.Tensor | None,
     out: torch.Tensor,
-    query_start_loc: torch.Tensor,
+    query_start_loc: torch.Tensor | None,
     ssm_state_indices: torch.Tensor,
     replay_indices: torch.Tensor,
     write_pos: torch.Tensor,

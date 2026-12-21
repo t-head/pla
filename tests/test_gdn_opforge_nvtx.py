@@ -51,7 +51,7 @@ class TestReplayRanges(unittest.TestCase):
         self.ring = torch.empty(3, 7, 4, 16, 32, dtype=torch.bfloat16)
         self.api._verify.side_effect = lambda *_: self.events.append("launch")
 
-    def verify(self, mode="verify", offsets=(0, 4, 8), rows=None):
+    def verify(self, mode="verify", offsets=(0, 4, 8), rows=None, window=4):
         q = torch.empty(offsets[-1] if rows is None else rows, 2, 64, dtype=torch.bfloat16)
         self.api.gdn_replayssm_spec_decode(
             q,
@@ -63,16 +63,24 @@ class TestReplayRanges(unittest.TestCase):
             q,
             self.state[0],
             *([q] * 7),
-            torch.tensor(offsets),
+            torch.tensor(offsets) if offsets is not None else None,
             q,
             q,
             q,
             q,
             q,
             16,
-            4,
+            window,
             launch_mode=mode,
         )
+
+    def test_single_token_without_query_starts_skips_range(self):
+        self.verify(offsets=None, rows=2, window=1)
+        with self.metadata.gdn_metadata("replayssm", "silu", 4, (0, 1, 2)):
+            self.verify(offsets=None, rows=2, window=1)
+        self.assertEqual(self.events, ["launch", "launch"])
+        for call in self.api._verify.call_args_list:
+            self.assertIsNone(call.args[15])
 
     def test_ragged_and_combined_calls_are_not_fixed_verify(self):
         with self.metadata.gdn_metadata("replayssm", "silu", 4, (0, 4, 8)):
