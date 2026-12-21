@@ -186,26 +186,25 @@ static inline std::string generate_ut_tag(
     bool force_prefill = false,
     const std::string& ssm_dtype = "",
     int64_t packed_tokens = -1,
-    const std::vector<int64_t>* kda_offsets = nullptr
+    const std::vector<int64_t>* kda_offsets = nullptr,
+    bool diagnostic = false
 ) {
     const auto& metadata = pla::instrument::gdn_metadata();
     std::vector<int64_t> offsets;
     const bool have_cu_seqlens = cu_seqlens != nullptr && cu_seqlens->defined();
-    // Only explicit parameter dumps may copy device offsets to the host.
-    const bool read_offsets = have_cu_seqlens &&
-        (!cu_seqlens->is_cuda() || pla::instrument::show_params());
-    // K-last receives either a per-row bound or a packed token count.
-    // Never serialize the latter as a fixed length for every request.
-    if (!is_kda && !force_prefill && have_cu_seqlens && packed_tokens >= 0 &&
-            !pla::instrument::show_params()) {
-        const auto& host = metadata.second;
-        if (B <= 0 || T <= 0 || packed_tokens != static_cast<int64_t>(B) * T)
+    // Only a diagnostic dump can read device offsets. HGTX always uses
+    // the same host evidence, regardless of the dump switch.
+    const bool read_offsets = have_cu_seqlens && (diagnostic ||
+        (!cu_seqlens->is_cuda() && (force_prefill || packed_tokens < 0)));
+    if (!diagnostic && !force_prefill && have_cu_seqlens && packed_tokens >= 0) {
+        // K-last T is an upper bound. Even a full allocation may contain
+        // padding. KDA has no trusted verify mirror at this entry point.
+        if (is_kda || B <= 0 || T <= 0 || packed_tokens != static_cast<int64_t>(B) * T)
             return {};
-        if (!host.empty()) {
-            if (host.size() != static_cast<size_t>(B) + 1) return {};
-            for (int i = 0; i <= B; ++i)
-                if (host[i] != static_cast<int64_t>(i) * T) return {};
-        }
+        const auto& host = metadata.second;
+        if (host.size() != static_cast<size_t>(B) + 1) return {};
+        for (int i = 0; i <= B; ++i)
+            if (host[i] != static_cast<int64_t>(i) * T) return {};
     }
     if (is_kda && force_prefill && have_cu_seqlens && kda_offsets) {
         // Trusted host mirror. Empty requests and a padded launch tail are valid.
@@ -247,8 +246,8 @@ static inline std::string generate_ut_tag(
 
     // A native post-convolution call alone cannot describe an end-to-end
     // Forge case. Keep the legacy standalone parameter dump contract.
-    if (!is_kda && !ssm_dtype.empty() && !pla::instrument::show_params() &&
-            (metadata.first.empty() || (force_prefill && offsets.empty()))) {
+    if (!diagnostic && ((force_prefill && offsets.empty()) ||
+            (!is_kda && !ssm_dtype.empty() && metadata.first.empty()))) {
         return {};
     }
     const std::string tag = is_kda ? "KDA" : "GDN";
@@ -284,6 +283,25 @@ static inline std::string generate_ut_tag(
 
 namespace pla {
 namespace instrument {
+
+// Diagnostic output retains the standalone dump format. Never open a
+// performance range from that string, even when both switches are set.
+inline std::string profile_tag(
+    bool perf, int B, int T, int K, int V, int H, int HV,
+    const std::string& dtype, bool is_kda, const at::Tensor* cu,
+    float lower_bound, bool prefill, const std::string& ssm_dtype,
+    int64_t tokens = -1, const std::vector<int64_t>* raw = nullptr
+) {
+    auto format = [&](bool diagnostic) {
+        return generate_ut_tag(B, T, K, V, H, HV, dtype, is_kda, cu, lower_bound,
+                               prefill, ssm_dtype, tokens, raw, diagnostic);
+    };
+    if (show_params()) {
+        const auto dump = format(true);
+        if (!dump.empty()) std::cout << dump << std::endl;
+    }
+    return perf ? format(false) : std::string{};
+}
 
 inline void check_cuda(hggcError_t result, const char* operation) {
     TORCH_CHECK(result == hggcSuccess, "PLA_BYPASS_EXEC: ", operation,
@@ -374,7 +392,7 @@ inline void dump_case(int B, int T, int K, int V, int H, int HV,
         // shapes-only record, explicitly marked above as incomplete.
         auto tag = generate_ut_tag(B, T, K, V, H, HV, dtype, is_kda,
             host.defined() ? &host : nullptr, lower_bound,
-            force_prefill && !unavailable);
+            force_prefill && !unavailable, "", -1, nullptr, true);
         if (force_prefill && unavailable) {
             // Keep the API's prefill classification without inventing offsets
             // from a padded token capacity or requesting a capture-time copy.

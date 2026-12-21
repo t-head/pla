@@ -50,10 +50,21 @@ def _verify_range(q, state, starts, window, capacity, mode):
     if not _INSTRUMENT:
         return _NO_RANGE
     batch = starts.shape[0] - 1
-    conv = _replay_conv.get()
+    metadata = _replay_conv.get()
     # Mode "both" includes exact folding. A ragged batch cannot be
     # represented by a single per-request length without reading offsets.
-    if mode != "verify" or conv is None or batch <= 0 or q.shape[0] != batch * window:
+    if (mode != "verify" or metadata is None or batch <= 0
+            or type(window) is not int or window <= 0 or q.shape[0] != batch * window):
+        return _NO_RANGE
+    conv, offsets = metadata
+    # Packed capacity does not prove uniform lengths. Never inspect device starts.
+    expected = range(0, batch * window + 1, window)
+    if isinstance(offsets, range):
+        uniform = offsets == expected
+    else:
+        uniform = (isinstance(offsets, (list, tuple)) and len(offsets) == batch + 1
+                   and all(type(v) is int and v == i * window for i, v in enumerate(offsets)))
+    if not uniform:
         return _NO_RANGE
     hv, v, k = state.shape[-3:]
     return _profile_range(

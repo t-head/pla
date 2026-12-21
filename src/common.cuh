@@ -75,7 +75,6 @@ public:
     void start(std::string tag) {
         tag_ = std::move(tag);
         if (tag_.empty()) return;
-        if (g_ppu_lib_show_params) std::cout << tag_ << std::endl;
         if (g_ppu_lib_perf_instrument) range_.emplace(tag_.c_str());
     }
 

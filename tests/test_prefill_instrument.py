@@ -117,6 +117,8 @@ int main(int argc, char** argv) {
     // Match the import-time snapshot in each extension binding.
     const bool perf = pla::instrument::perf_instrument();
     const bool show = pla::instrument::show_params();
+    g_ppu_lib_perf_instrument = perf;
+    g_ppu_lib_show_params = show;
     // Shared golden cases with the SGLang Triton formatter. Use a non-default
     // convolution width, BF16 inputs and both checkpoint types.
     const auto previous = pla::instrument::exchange_gdn_metadata(
@@ -132,7 +134,7 @@ int main(int argc, char** argv) {
     assert(decode == "[GDN]:[D][2]gdn_attn:seqlen_q:1,head_dim_qk:64,head_dim_v:32,"
                      "num_heads_qk:2,num_heads_v:4,hidden_act:silu,conv_kdim:3,"
                      "batch_size:2,dtype:bf16,ssm_dtype:bf16.");
-    if (!show) {
+    {
         auto packed = [&](int bound, int tokens) {
             return generate_ut_tag(2, bound, 64, 32, 2, 4, "bf16", false,
                                    &device_offsets, -5.0f, false, "bf16", tokens);
@@ -143,13 +145,42 @@ int main(int argc, char** argv) {
         pla::instrument::exchange_gdn_metadata("hidden_act:silu,conv_kdim:3", {0, 1, 2});
         assert(packed(1, 2) == decode);
     }
+    // A padded allocation must not turn [4,2,0] into three four-token rows.
+    at::Tensor ragged{{0, 4, 6, 6}}, uniform{{0, 4, 8}};
+    auto verify_tag = [&](bool kda, int b, const at::Tensor& starts, int tokens) {
+        return generate_ut_tag(b, 4, 128, 128, 12, 12, "bf16", kda,
+                               &starts, -5.0f, false, "fp32", tokens);
+    };
+    pla::instrument::exchange_gdn_metadata("hidden_act:silu,conv_kdim:4", {});
+    for (bool kda : {true, false}) {
+        assert(verify_tag(kda, 3, ragged, 6).empty());
+        assert(verify_tag(kda, 3, ragged, 12).empty());
+    }
+    pla::instrument::exchange_gdn_metadata("hidden_act:silu,conv_kdim:4", {0, 4, 8});
+    assert(verify_tag(true, 2, uniform, 8).empty());
+    assert(verify_tag(false, 2, uniform, 8).find("[GDN]:[D][2]gdn_attn:seqlen_q:4,") == 0);
+    assert(copies == 0 && queries == 0);
+    std::ostringstream diagnostic;
+    auto* original = std::cout.rdbuf(diagnostic.rdbuf());
+    {
+        DecodeRange verify_range;
+        verify_range.start(pla::instrument::profile_tag(perf, 2, 4, 128, 128, 12, 12,
+            "bf16", false, &uniform, -5.0f, false, "fp32", 8));
+        assert(depth == int(perf));
+        if (perf) assert(last_tag == verify_tag(false, 2, uniform, 8));
+    }
+    std::cout.rdbuf(original);
+    assert(diagnostic.str().empty() == !show);
+    assert(copies == int(show && capture_mode == 0));
+    assert(queries == int(show));
+    assert(pushes == int(perf) && pops == int(perf));
+    copies = queries = pushes = pops = 0;
     pla::instrument::exchange_gdn_metadata(previous.first, previous.second);
     assert(copies == 0 && queries == 0);
     if (!show) {
         assert(generate_ut_tag(2, 1, 64, 32, 2, 4, "bf16", false, nullptr,
                                -5.0f, false, "bf16").empty());
     }
-    g_ppu_lib_perf_instrument = perf;
     try {
         DecodeRange range;
         if (perf) range.start(std::string(128, 'D'));
@@ -181,6 +212,9 @@ int main(int argc, char** argv) {
             assert(depth == 0 && pushes == 0 && copies == 0 && queries == 0);
         }
     }
+    // A diagnostic may print a shapes-only GDN case during capture,
+    // but must never promote it to a performance range.
+    const bool timed = perf && (fixed || is_kda);
     const int batch = fixed ? 1 : 3;
     const int heads = is_kda ? 12 : 2;
     std::ostringstream sink;
@@ -189,25 +223,25 @@ int main(int argc, char** argv) {
         const pla::instrument::PrefillRange range(
             batch, 64, 128, 128, heads, 12, "bf16", is_kda,
             fixed ? nullptr : &cu, -3.0f, "", is_kda && !fixed ? &raw : nullptr);
-        assert(depth == int(perf));
-        if (perf) {
+        assert(depth == int(timed));
+        if (timed) {
             assert(last_tag.find(is_kda ? "[KDA]:[P][" : "[GDN]:[P][") == 0);
             assert(last_tag.find("num_heads_qk:" + std::to_string(heads)) != std::string::npos);
             assert(last_tag.find("num_heads_v:12") != std::string::npos);
             assert(last_tag.find("dtype:bf16") != std::string::npos);
             assert((last_tag.find("gate_lower_bound:-3.0") != std::string::npos) == is_kda);
             if (fixed) assert(last_tag.find("cu_seqlens_q:[0,64]") != std::string::npos);
-            else if (is_kda || (show && capture_mode == 0))
+            else
                 assert(last_tag.find("cu_seqlens_q:[0,17,17,49]") != std::string::npos);
-            else assert(last_tag.find("cu_seqlens_q:") == std::string::npos);
+
         }
-        if (show && perf) assert(sink.str() == last_tag + "\n");
+        if (show && timed) assert(sink.str() == last_tag + "\n");
         if (unwind) throw std::runtime_error("simulated launch failure");
     } catch (const std::runtime_error&) {
         assert(unwind);
     }
     std::cout.rdbuf(saved);
-    assert(depth == 0 && pushes == int(perf) && pops == int(perf));
+    assert(depth == 0 && pushes == int(timed) && pops == int(timed));
     assert(copies == int(show && !is_kda && !fixed && capture_mode == 0));
     assert(queries == int(show && !is_kda && !fixed));
     assert(sink.str().empty() == !show);

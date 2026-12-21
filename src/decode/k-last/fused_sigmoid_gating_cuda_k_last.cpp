@@ -399,7 +399,8 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last(
     if (g_ppu_lib_perf_instrument || g_ppu_lib_show_params) {
         const torch::Tensor* dump_cu_seqlens =
             cu_seqlens.has_value() ? &cu_seqlens.value() : nullptr;
-        std::string ut_tag = generate_ut_tag(
+        std::string ut_tag = pla::instrument::profile_tag(
+            g_ppu_lib_perf_instrument,
             B, T_max, K, V, H, HV, get_dtype_string(q), is_kda,
             dump_cu_seqlens, lower_bound.value_or(-5.0f), false,
             state_dtype == at::ScalarType::BFloat16 ? "bf16" : "fp32",

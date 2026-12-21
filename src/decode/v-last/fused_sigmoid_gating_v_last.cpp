@@ -179,7 +179,8 @@ at::Tensor fused_sigmoid_gating_delta_rule_forward(
     if (g_ppu_lib_perf_instrument || g_ppu_lib_show_params) {
         const at::Tensor* dump_cu_seqlens =
             is_varlen && cu_seqlens.defined() ? &cu_seqlens : nullptr;
-        std::string ut_tag = generate_ut_tag(
+        std::string ut_tag = pla::instrument::profile_tag(
+            g_ppu_lib_perf_instrument,
             B, T, K, V, H, HV, get_dtype_string(q), false,
             dump_cu_seqlens, -5.0f, is_varlen, "fp32");
         profile_range.start(std::move(ut_tag));

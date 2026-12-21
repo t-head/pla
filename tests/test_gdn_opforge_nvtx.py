@@ -51,8 +51,8 @@ class TestReplayRanges(unittest.TestCase):
         self.ring = torch.empty(3, 7, 4, 16, 32, dtype=torch.bfloat16)
         self.api._verify.side_effect = lambda *_: self.events.append("launch")
 
-    def verify(self, mode="verify", offsets=(0, 4, 8)):
-        q = torch.empty(offsets[-1], 2, 64, dtype=torch.bfloat16)
+    def verify(self, mode="verify", offsets=(0, 4, 8), rows=None):
+        q = torch.empty(offsets[-1] if rows is None else rows, 2, 64, dtype=torch.bfloat16)
         self.api.gdn_replayssm_spec_decode(
             q,
             q,
@@ -75,10 +75,21 @@ class TestReplayRanges(unittest.TestCase):
         )
 
     def test_ragged_and_combined_calls_are_not_fixed_verify(self):
-        with self.metadata.gdn_metadata("replayssm", "silu", 4):
+        with self.metadata.gdn_metadata("replayssm", "silu", 4, (0, 4, 8)):
             self.verify(offsets=(0, 4, 4, 6))
             self.verify("both")
         self.assertEqual(self.events, ["launch", "launch"])
+
+    def test_padded_verify_requires_exact_host_offsets(self):
+        ragged = (0, 4, 4, 6)
+        for host in (None, ragged, [0, 4, 8, 10], torch.tensor(ragged)):
+            with self.metadata.gdn_metadata("replayssm", "silu", 4, host):
+                self.verify(offsets=ragged, rows=12)
+        self.assertEqual(self.events, ["launch"] * 4)
+        with self.metadata.gdn_metadata("replayssm", "silu", 4, range(0, 13, 4)):
+            self.verify(offsets=(0, 4, 8, 12), rows=12)
+        self.assertIn("[GDN]:[D][3]gdn_attn:seqlen_q:4,", self.events[-3])
+        self.assertEqual(self.events[-2:], ["launch", "pop"])
 
     def test_v_last_metadata_is_scoped_to_the_selected_extension(self):
         for other in (None, Mock()):
@@ -115,7 +126,7 @@ class TestReplayRanges(unittest.TestCase):
             native._exchange_gdn_metadata.assert_called_with("outer", [0, 1])
 
     def test_verify(self):
-        with self.metadata.gdn_metadata("replayssm", "silu", 4):
+        with self.metadata.gdn_metadata("replayssm", "silu", 4, (0, 4, 8)):
             self.verify()
         self.assertIsNone(self.metadata._replay_conv.get())
         self.assertEqual(
@@ -132,7 +143,7 @@ class TestReplayRanges(unittest.TestCase):
 
     def test_failed_launch_closes_range(self):
         self.api._verify.side_effect = RuntimeError("launch failed")
-        with self.metadata.gdn_metadata("replayssm", "silu", 4):
+        with self.metadata.gdn_metadata("replayssm", "silu", 4, (0, 4, 8)):
             with self.assertRaisesRegex(RuntimeError, "launch failed"):
                 self.verify()
         self.assertEqual(len(self.events), 2)
@@ -144,7 +155,7 @@ class TestReplayRanges(unittest.TestCase):
         self.assertEqual(self.events, ["launch"])
 
     def test_flush_is_not_a_verify_case(self):
-        with self.metadata.gdn_metadata("replayssm", "silu", 4):
+        with self.metadata.gdn_metadata("replayssm", "silu", 4, (0, 4, 8)):
             self.verify("flush")
         self.assertEqual(self.events, ["launch"])
 

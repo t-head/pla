@@ -13,7 +13,7 @@ def gdn_metadata(impl, activation, width, offsets=None, *, layout="k_last"):
     """Scope already available convolution parameters to a synchronous launch."""
     conv = f"hidden_act:{activation},conv_kdim:{width}"
     if impl == "replayssm":
-        token = _replay_conv.set(conv)
+        token = _replay_conv.set((conv, offsets))
         try:
             yield
         finally:
