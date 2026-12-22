@@ -77,6 +77,8 @@
  */
 
 #include <cstdint>
+#include <type_traits>
+#include "k_last_mega_abi.h"
 #include <hggc_bf16.h>
 #include <hggc_fp16.h>
 #include <hggc_runtime.h>
@@ -924,6 +926,118 @@ __global__ void fused_kda_decode_ppu_kernel(
   }
 
   cp_async_wait<0>();
+}
+
+// Each CTA owns a complete head. Each half warp owns one V row at a time,
+// so no synchronization is needed between recurrent state reads and writes.
+template <typename T>
+__global__ void decode_64(pla::k_last::Mega64Args a) {
+  constexpr int K = 64, V = 128, warps = 8;
+  const int b = blockIdx.x, h = blockIdx.y;
+  const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+  const int slot = a.indices[b];
+  const int64_t hv = (int64_t(b) * a.heads + h) * V;
+  T* output = static_cast<T*>(a.out) + hv;
+  if (slot < 0 || slot >= a.slots) {
+    if (tid < V) output[tid] = T(0.f);
+    return;
+  }
+
+  __shared__ __align__(16) float q[K], k[K], decay[K];
+  __shared__ float values[V];
+  __shared__ float partial[4], beta, results[V], squares[warps];
+  const int col = (lane % 16) * 4;
+  const int first = tid / 16;
+  float* s = a.state + slot * a.state_slot + h * V * K;
+  float4 row = *reinterpret_cast<const float4*>(s + first * K + col);
+
+  // Two Q warps, two K warps and four V warps. The physical projection
+  // stores all Q heads, then all K heads, then all V heads.
+  const int width = a.heads * (2 * K + V);
+  const int ch = tid < 2 * K ? (tid / K * a.heads + h) * K + tid % K
+                             : 2 * a.heads * K + h * V + (tid - 2 * K);
+  T* history = static_cast<T*>(a.conv) + slot * a.conv_slot + ch;
+  const T t0 = history[0], t1 = history[width], t2 = history[2 * width];
+  const T x = static_cast<const T*>(a.x)[b * a.x_row + ch];
+  float acc = a.bias ? a.bias[ch] : 0.f;
+  acc += float(t0) * a.weight[ch];
+  acc += float(t1) * a.weight[width + ch];
+  acc += float(t2) * a.weight[2 * width + ch];
+  acc += float(x) * a.weight[3 * width + ch];
+  history[0] = t1;
+  history[width] = t2;
+  history[2 * width] = x;
+  // vLLM publishes the entire convolved projection in BF16 before L2Norm.
+  // Preserve this rounding even though the fused path keeps Q/K on chip.
+  constexpr bool bf16 = std::is_same_v<T, __ppu_bfloat16>;
+  const float y = bf16 ? float(T(acc / (1.f + __expf(-acc)))) : ppu_silu(acc);
+  if (tid < 2 * K) {
+    (tid < K ? q : k)[tid % K] = y;
+    float sum = y * y;
+    #pragma unroll
+    for (int d = 16; d; d /= 2) sum += __shfl_down_sync(0xffffffff, sum, d);
+    if (!lane) partial[warp] = sum;
+  } else {
+    values[tid - 2 * K] = y;
+  }
+  if (tid < K) {
+    const int i = h * K + tid;
+    const float z = float(static_cast<const T*>(a.g)[b * a.g_row + i]) + a.dt_bias[i];
+    const float alpha = __expf(a.a_log[h]);
+    decay[tid] = __expf(a.bounded ? a.lower_bound * ppu_sigmoid(alpha * z)
+                                  : -alpha * ppu_softplus(z));
+  }
+  if (!tid) beta = ppu_sigmoid(float(static_cast<const T*>(a.beta)[b * a.beta_row + h]));
+  __syncthreads();
+
+  const float qs = 0.125f * rsqrtf(partial[0] + partial[1] + 1.e-6f);
+  const float ks = rsqrtf(partial[2] + partial[3] + 1.e-6f);
+  const float4 qv = *reinterpret_cast<const float4*>(q + col);
+  const float4 kv = *reinterpret_cast<const float4*>(k + col);
+  const float4 dv = *reinterpret_cast<const float4*>(decay + col);
+  const float4 key = {kv.x * ks, kv.y * ks, kv.z * ks, kv.w * ks};
+  float ss = 0.f;
+  constexpr int step = warps * 2;
+  #pragma unroll
+  for (int i = 0; i < V; i += step) {
+    const int v = first + i;
+    float4 st = {row.x * dv.x, row.y * dv.y, row.z * dv.z, row.w * dv.w};
+    if (i + step < V)
+      row = *reinterpret_cast<const float4*>(s + (v + step) * K + col);
+    float pred = st.x * key.x + st.y * key.y + st.z * key.z + st.w * key.w;
+    #pragma unroll
+    for (int d = 8; d; d /= 2) pred += __shfl_xor_sync(0xffffffff, pred, d);
+    const float r = (values[v] - pred) * beta;
+    st.x += key.x * r;
+    st.y += key.y * r;
+    st.z += key.z * r;
+    st.w += key.w * r;
+    *reinterpret_cast<float4*>(s + v * K + col) = st;
+    float result = st.x * (qv.x * qs) + st.y * (qv.y * qs) +
+                   st.z * (qv.z * qs) + st.w * (qv.w * qs);
+    #pragma unroll
+    for (int d = 8; d; d /= 2) result += __shfl_xor_sync(0xffffffff, result, d);
+    // The separate gated RMSNorm reads BF16 core outputs. Use that same
+    // value for both the sum of squares and the numerator.
+    if constexpr (bf16) result = float(T(result));
+    if (lane % 16 == 0) {
+      if (a.output_gate) results[v] = result;
+      else output[v] = T(result);
+    }
+    ss += result * result;
+  }
+  if (!a.output_gate) return;
+  ss += __shfl_xor_sync(0xffffffff, ss, 16);
+  if (!lane) squares[warp] = ss;
+  __syncthreads();
+  if (tid < V) {
+    float total = 0.f;
+    #pragma unroll
+    for (int w = 0; w < warps; ++w) total += squares[w];
+    const T gate = static_cast<const T*>(a.output_gate)[b * a.gate_row + h * V + tid];
+    output[tid] = T(results[tid] * rsqrtf(total / V + a.norm_eps) *
+                    a.norm_weight[tid] * ppu_sigmoid(float(gate)));
+  }
 }
 
 }  // namespace fused_kda_decode_ppu

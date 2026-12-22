@@ -33,6 +33,9 @@
 Path under test: ``pla.decode.kda.fused_kda_decode_mega_forward``
 (conv1d_update + packed KDA recurrence + gated RMSNorm fused into a single launch).
 
+The TC02-only DK64 cases also check rectangular state, both convolution
+pool bounds and zero output on invalid indices against a CPU reference.
+
 ## Relation to scripts/decode/kda_fusion/compare_kda_decode_fusion.py
 
 The reference implementation, tolerances and input construction are **all reused** from that script, not rewritten here:
@@ -191,6 +194,72 @@ def run_one(H, B, lower_bound, fuse_output_norm, use_fp16):
     return ok, lines, detail
 
 
+@torch.inference_mode()
+def check_dk64(h, bounded, dtype):
+    """Check both pool limits, valid slot zero and the DK64 rounding boundaries."""
+    width = 256 * h
+    gen = torch.Generator().manual_seed(963 + h)
+
+    def rand(*shape, dt=dtype):
+        return torch.randn(*shape, generator=gen).to(dt)
+
+    # One pool has a backing row for index 2, the other does not.
+    ns, nc = (2, 3) if bounded else (3, 2)
+    state = rand(ns, h, 128, 64, dt=torch.float32) * .01
+    history = rand(nc, width, 3) * .1
+    x, g, beta = rand(4, width), rand(4, h, 64), rand(4, h)
+    w = rand(4, width, dt=torch.float32) * .1
+    bias = rand(width, dt=torch.float32) * .01
+    alog = rand(h, dt=torch.float32) * .5
+    dt_bias = rand(h, 64, dt=torch.float32) * .1
+    gate, norm = rand(4, h, 128), rand(128, dt=torch.float32)
+    pool = state.cuda()
+    conv = history.transpose(1, 2).contiguous().cuda().transpose(1, 2)
+    out = torch.full((1, 4, h, 128), float("nan"), dtype=dtype, device="cuda")
+    # Value validation rejects positive out-of-range indices before dispatch.
+    last = -1 if os.environ.get("PLA_SANITY_CHECK") == "1" else 2
+    indices = torch.tensor([1, 0, -1, last], dtype=torch.int32, device="cuda")
+    ref.fused_kda_decode_ppu_forward(
+        x=x.cuda(), weight=w.cuda(), bias=bias.cuda(), conv_state=conv,
+        raw_g=g.cuda(), raw_beta=beta.cuda(), a_log=alog.cuda(), dt_bias=dt_bias.cuda(),
+        state_indices=indices, state=pool, out=out, lower_bound=-5. if bounded else None,
+        output_gate=gate.cuda() if bounded else None, norm_weight=norm.cuda() if bounded else None,
+        norm_eps=ref.NORM_EPS)
+
+    slots = [1, 0]
+    taps = torch.cat((history[slots], x[:2, :, None]), -1)
+    history[slots] = taps[..., 1:]
+    mixed = torch.nn.functional.silu((taps.float() * w.T).sum(-1) + bias)
+    if dtype == torch.bfloat16:
+        mixed = mixed.bfloat16().float()
+    q, k, v = (a.reshape(2, h, -1) for a in mixed.split([64*h, 64*h, 128*h], -1))
+    q, k = (a * torch.rsqrt(a.square().sum(-1, keepdim=True) + 1e-6) for a in (q, k))
+    z = g[:2].float() + dt_bias
+    gain = alog.exp()[:, None]
+    log_decay = -5 * (gain * z).sigmoid() if bounded else -gain * torch.nn.functional.softplus(z)
+    s = state[slots] * log_decay.exp().unsqueeze(-2)
+    delta = (v - (s * k.unsqueeze(-2)).sum(-1)) * beta[:2].float().sigmoid().unsqueeze(-1)
+    s += delta.unsqueeze(-1) * k.unsqueeze(-2)
+    state[slots] = s
+    y = (s * q.unsqueeze(-2)).sum(-1) / 8
+    if dtype == torch.bfloat16:
+        y = y.bfloat16().float()
+    if bounded:
+        y = y * torch.rsqrt(y.square().mean(-1, keepdim=True) + ref.NORM_EPS)
+        y = y * norm * gate[:2].float().sigmoid()
+    fp16 = dtype == torch.float16
+    torch.testing.assert_close(out[0, :2].cpu(), y.to(dtype),
+                               atol=ref.FP16_ATOL if fp16 else ref.VLLM_OUT_ATOL,
+                               rtol=ref.FP16_RTOL if fp16 else ref.VLLM_OUT_RTOL)
+    torch.testing.assert_close(pool.cpu(), state,
+                               atol=ref.FP16_ATOL if fp16 else ref.VLLM_STATE_ATOL,
+                               rtol=ref.FP16_RTOL if fp16 else ref.VLLM_STATE_RTOL)
+    torch.testing.assert_close(out[0, 2:], torch.zeros_like(out[0, 2:]), atol=0, rtol=0)
+    torch.testing.assert_close(conv.cpu(), history, atol=0, rtol=0)
+    if ns > 2:
+        torch.testing.assert_close(pool[2].cpu(), state[2], atol=0, rtol=0)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--caselist", default=DEFAULT_CASELIST,
@@ -240,7 +309,11 @@ def main():
               file=sys.stderr)
         return 2
 
-    rep = CaseReporter("kda_decode_mega", caselist_path, total=len(combos))
+    rectangular = []
+    if torch.cuda.get_device_capability() == (8, 9):
+        rect_heads = (4, 8, 16, 32) if tuple(heads) == SUPPORTED_HEADS else heads
+        rectangular = [(h, bounded) for h in rect_heads for bounded in (False, True)]
+    rep = CaseReporter("kda_decode_mega", caselist_path, total=len(combos) + len(rectangular))
     rep.header()
     ref_desc = ("torch-naive f32 golden (fp16 cast)" if use_fp16 else
                 "inline vllm triton chain (conv1d_update -> packed KDA recurrence)")
@@ -265,6 +338,15 @@ def main():
             for line in lines:
                 rep.info(line)
             rep.ok() if ok else rep.fail(detail)
+
+    for h, bounded in rectangular:
+        rep.start(f"DK64_H{h}_B4_{'lb5_norm' if bounded else 'softplus'}")
+        if rep.aborted:
+            rep.fail("skipped after a fatal device error")
+            continue
+        with rep.guard():
+            check_dk64(h, bounded, torch.float16 if use_fp16 else torch.bfloat16)
+            rep.ok()
 
     return rep.summary()
 

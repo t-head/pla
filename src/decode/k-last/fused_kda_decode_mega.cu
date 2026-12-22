@@ -55,6 +55,15 @@
 #include "k_last_mega_abi.h"
 #include "fused_kda_decode_mega_kernel.cuh"
 
+void pla::k_last::launch_kda_decode_64(MegaDType dtype, int batch, Mega64Args args,
+                                       hggcStream_t stream) {
+  dim3 grid(batch, args.heads);
+  if (dtype == MegaDType::kBFloat16)
+    fused_kda_decode_ppu::decode_64<__ppu_bfloat16><<<grid, 256, 0, stream>>>(args);
+  else
+    fused_kda_decode_ppu::decode_64<__half><<<grid, 256, 0, stream>>>(args);
+}
+
 namespace {
 
 using fused_kda_decode_ppu::fused_kda_decode_ppu_kernel;

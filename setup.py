@@ -194,6 +194,7 @@ if "pla.decode" in NAMESPACES:
             ] + [
                 os.path.join(here, 'src', 'decode', 'k-last', name)
                 for name in ('generated/tuned_dispatch.h',
+                             'k_last_mega_abi.h', 'fused_kda_decode_mega_kernel.cuh',
                              'fused_sigmoid_gating_k_last_kernel.cuh',
                              'fused_sigmoid_gating_k_last_packed_kernel.cuh',
                              'k_last_launch.h',
