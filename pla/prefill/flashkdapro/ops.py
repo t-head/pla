@@ -43,8 +43,10 @@ FLA only uses the monolithic AOT extension inside the wheel and never compiles a
 ``flash_kda.fwd``: the caller owns the buffers, picks the state dtype, and gets
 a final state only if it asks for one.
 
-Tensors follow the upstream FlashKDA/FLA packed-token contract — q/k/v/g are
-3-D ``[total_tokens, H, 128]``. ``cu_seqlens`` is consumed as int32, matching
+Tensors use packed tokens. In addition to DK=DV=128, the 39-CU TC02 supports
+DK=64 and DV=128 with FP32 state, H in {4, 8, 16, 32} and one or two sequences.
+This path uses lower_bound=-5, leaves output gating to the caller and
+does not export track_state. ``cu_seqlens`` is consumed as int32, matching
 the SGLang/vLLM serving metadata. Legacy int64 offsets remain accepted and are
 converted after an explicit range check.
 
@@ -94,9 +96,10 @@ def flashkda_fwd(
     """FlashKDA prefill forward. Writes ``out`` (and ``final_state`` if given).
 
     Args:
-        q, k, v, g: ``[total_tokens, H, 128]`` bf16, any strides. ``g`` is the
-            raw (pre-gate) input; the gate is applied inside Kernel 1. q/k/v
-            with strides ``(s, 128, 1)`` (``s`` a multiple of 8 elements,
+        q, k, g: ``[total_tokens, H, DK]`` bf16, DK=128 or 64. ``g`` is the
+            raw decay input. Its activation is applied inside Kernel 1.
+        v: ``[total_tokens, H, DV]`` bf16, DV=128. q/k/v with strides
+            ``(s, last_dim, 1)`` (``s`` a multiple of 8 elements,
             16B-aligned base) are read in place; other strides, and any
             non-dense ``g``, are materialized.
         beta: raw pre-sigmoid ``[total_tokens, H]`` bf16. Each consumer kernel
@@ -104,7 +107,7 @@ def flashkda_fwd(
             implementation, so all stages observe bit-identical activations. A
             unit head stride with a token stride (fused-projection column
             slices) is read in place; other strides are materialized.
-        A_log: ``[H]`` fp32. ``dt_bias``: ``[H, 128]`` fp32. Any strides.
+        A_log: ``[H]`` fp32. ``dt_bias``: ``[H, DK]`` fp32. Any strides.
         out: ``[total_tokens, H, DV]`` bf16, contiguous. Written in full; the
             caller allocates it. If ``cu_seqlens[-1] < total_tokens``, the real
             prefix is computed and the physical padded suffix is set to zero.
@@ -180,8 +183,11 @@ def flashkda_fwd(
         raise ValueError("track_state and track_chunk_idx must be supplied together")
     if not q.is_cuda:
         raise ValueError("q must be a CUDA tensor")
-    backend = select_backend(torch.cuda.get_device_capability(q.device))
-    if track_state is not None and torch.cuda.get_device_capability(q.device) != (8, 9):
+    capability = torch.cuda.get_device_capability(q.device)
+    backend = select_backend(capability)
+    if q.ndim == 3 and q.size(2) == 64 and capability != (8, 9):
+        raise ValueError("FlashKDA with DK=64 requires TC02")
+    if track_state is not None and capability != (8, 9):
         raise ValueError("state tracking requires TC02")
     if backend == 'fla':
         # An explicit IMPL takes precedence over the frozen rules; rule diversion runs only without an explicit override,
