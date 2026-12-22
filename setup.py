@@ -356,6 +356,7 @@ if any(ns in NAMESPACES for ns in (
     sglang = decode_dir / "gdn_replayssm_sglang" / "common"
     hlm = decode_dir / "gdn_replayssm_hlm"
     hlm_common = hlm / "common"
+    sglang_step_fold_ppu15 = sglang.parent / "tc02" / "gdn_replayssm_sglang_step_fold_verify.cu"
     cached_ppu10 = hlm / "tc01" / "gdn_replayssm_cached_ppu10.cu"
     cached_ppu15 = hlm / "tc02" / "gdn_replayssm_cached_ppu15.cu"
     extension = Extension(
@@ -365,6 +366,7 @@ if any(ns in NAMESPACES for ns in (
             common / "gdn_replayssm.cu",
             sglang / "gdn_replayssm_sglang_host.cpp",
             sglang / "gdn_replayssm_sglang.cu",
+            sglang_step_fold_ppu15,
             hlm_common / "gdn_replayssm_hlm_host.cpp",
             hlm_common / "gdn_replayssm_cached.cu",
             cached_ppu10,
@@ -398,7 +400,7 @@ if any(ns in NAMESPACES for ns in (
         extra_link_args=[],
     )
     extension.ppu10_sources = [str(cached_ppu10)]
-    extension.ppu15_sources = [str(cached_ppu15)]
+    extension.ppu15_sources = [str(cached_ppu15), str(sglang_step_fold_ppu15)]
     extension.ppu_cuda_compat_headers = True
     ext_modules.append(extension)
 

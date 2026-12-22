@@ -34,6 +34,7 @@ COMMON_CALLS = (
 SG_CALLS = (
     "gdn_replayssm_spec_decode", "commit_gdn_replayssm_spec",
     "commit_gdn_replayssm_circular", "commit_gdn_replayssm_after_verify",
+    "try_step_fold_verify", "supports_step_fold_state", "prepare_step_fold_decays",
 )
 HLM_CALLS = (
     "fused_recurrent_gated_delta_rule_cached_replay_update",
@@ -51,7 +52,9 @@ def isolated_packages():
     torch.version = SimpleNamespace(hip=None)
     torch.cuda = SimpleNamespace(is_available=lambda: False)
     native = ModuleType(COMMON + "._C")
-    for name in ("verify", "cached_verify", "materialize", "commit", "commit_after_verify", "cursors"):
+    native.step_fold_state_dtypes = ("bfloat16", "float16", "float32")
+    for name in ("verify", "cached_verify", "materialize", "commit", "commit_after_verify",
+                 "cursors", "try_step_fold_verify", "prepare_step_fold_decays"):
         setattr(native, name, Mock(name=name))
     # Restore both the module cache and search path even when an import fails.
     # Fresh real parents prevent stale child attributes from hiding dependencies.
@@ -148,9 +151,11 @@ class NamespaceTests(unittest.TestCase):
         shared_source_dirs = {decode_dir / package.rsplit(".", 1)[-1] / "common"
                               for package in (COMMON, SGLANG, HLM)}
         hlm = decode_dir / HLM.rsplit(".", 1)[-1]
+        sglang = decode_dir / SGLANG.rsplit(".", 1)[-1]
         specialized = {
-            "ppu10": hlm / "tc01" / "gdn_replayssm_cached_ppu10.cu",
-            "ppu15": hlm / "tc02" / "gdn_replayssm_cached_ppu15.cu",
+            "ppu10": {hlm / "tc01" / "gdn_replayssm_cached_ppu10.cu"},
+            "ppu15": {hlm / "tc02" / "gdn_replayssm_cached_ppu15.cu",
+                      sglang / "tc02" / "gdn_replayssm_sglang_step_fold_verify.cu"},
         }
         for names in (COMMON, SGLANG, HLM, ",".join((SGLANG, HLM, COMMON)), ""):
             with self.subTest(selector=names), patch.dict(os.environ, {"PLA_BUILD_NAMESPACE": names}), patch.object(sys, "argv", ["setup.py"]):
@@ -163,13 +168,15 @@ class NamespaceTests(unittest.TestCase):
                 extension, = build["ext_modules"]
                 self.assertEqual(extension.name, COMMON + "._C")
                 sources = set(map(Path, extension.sources))
-                self.assertEqual({source.parent for source in sources - set(specialized.values())},
-                                 shared_source_dirs)
-                for target, source in specialized.items():
-                    self.assertEqual(getattr(extension, f"{target}_sources"), [str(source)])
-                    self.assertIn(source, sources)
-                    self.assertTrue({str(header) for header in source.parent.glob("*.cuh")}
-                                    <= set(extension.depends))
+                shared = sources - set().union(*specialized.values())
+                self.assertEqual({source.parent for source in shared}, shared_source_dirs)
+                for target, expected in specialized.items():
+                    self.assertCountEqual(map(Path, getattr(extension, f"{target}_sources")), expected)
+                    self.assertTrue(expected <= sources)
+                    for source in expected:
+                        self.assertTrue({str(h) for h in source.parent.glob("*.cuh")}
+                                        <= set(extension.depends))
+                self.assertIn(str(sglang / "common" / "gdn_replayssm_sglang_step_fold_verify.h"), extension.depends)
                 # CUDA-compatible toolchains spell the same two targets as a
                 # -gencode pair, so the gate must accept both flag forms.
                 self.assertEqual({flag for flag in extension.extra_compile_args["hgcc"]
@@ -177,6 +184,76 @@ class NamespaceTests(unittest.TestCase):
                                  {"-arch=ppu_10", "-arch=ppu_15"})
                 for source in extension.sources + extension.depends:
                     self.assertTrue(Path(source).is_file(), source)
+
+    def test_step_fold_is_sglang_only_without_framework_dependency(self):
+        args = [object() for _ in range(20)]
+        with isolated_packages() as native, patch.dict(sys.modules, {"sglang": None}):
+            sg = importlib.import_module(SGLANG)
+            self.assert_common_boundary(importlib.import_module(COMMON))
+            self.assertIs(sg.prepare_step_fold_decays, native.prepare_step_fold_decays)
+            native.try_step_fold_verify.return_value = True
+            for dtype, precision, reduced in (
+                (sg.torch.bfloat16, "ieee", False),
+                (sg.torch.float16, "bf16", True),
+                (sg.torch.float32, "tf32", True),
+            ):
+                args[8] = SimpleNamespace(dtype=dtype)
+                self.assertTrue(sg.try_step_fold_verify(*args, spec_len=3, projection_precision=precision))
+                native.try_step_fold_verify.assert_called_once_with(*args, 3, reduced)
+                native.try_step_fold_verify.reset_mock()
+            self.assertNotIn(HLM, sys.modules)
+
+    def test_step_fold_is_explicit_and_never_retries_with_stale_state(self):
+        with isolated_packages() as native:
+            sg = importlib.import_module(SGLANG)
+            args = [object() for _ in range(21)]
+            args[7] = SimpleNamespace(dtype=sg.torch.bfloat16)
+            args[11:14] = [None] * 3
+            kw = dict(max_cache_len=16, max_spec_len=4, null_block_id=-1, launch_mode="verify")
+            self.assertIs(sg.gdn_replayssm_spec_decode(*args, **kw), args[14])
+            native.verify.assert_called_once()
+            native.try_step_fold_verify.assert_not_called()
+            native.verify.reset_mock()
+
+            # BF16 projection is opt-in only for FP16 checkpoints in Step Fold.
+            for dtype, decays in ((sg.torch.float16, None), (sg.torch.bfloat16, object()),
+                                  (sg.torch.float32, object())):
+                args[7] = SimpleNamespace(dtype=dtype)
+                with self.assertRaises(ValueError):
+                    sg.gdn_replayssm_spec_decode(*args, **kw, dot_precision="bf16", fold_decays=decays)
+            native.verify.assert_not_called()
+            native.try_step_fold_verify.assert_not_called()
+
+            kw["fold_decays"] = object()
+            native.try_step_fold_verify.return_value = True
+            for dtype, precision, reduced in (
+                (sg.torch.float16, "ieee", False),
+                (sg.torch.float16, "tf32", False),
+                (sg.torch.float16, "bf16", True),
+                (sg.torch.float32, "ieee", False),
+                (sg.torch.float32, "tf32", True),
+                (sg.torch.bfloat16, "tf32", False),
+            ):
+                args[7] = SimpleNamespace(dtype=dtype)
+                self.assertIs(sg.gdn_replayssm_spec_decode(*args, **kw, dot_precision=precision), args[14])
+                native.try_step_fold_verify.assert_called_once_with(
+                    *args[:7], args[14], *args[7:11], *args[15:21], kw["fold_decays"],
+                    128 ** -0.5, 4, reduced)
+                native.try_step_fold_verify.reset_mock()
+            for change in (dict(launch_mode="both"), dict(null_block_id=0),
+                           dict(max_cache_len=8), dict(use_qk_l2norm_in_kernel=False)):
+                with self.assertRaises(ValueError):
+                    sg.gdn_replayssm_spec_decode(*args, **{**kw, **change})
+            with self.assertRaises(NotImplementedError):
+                sg.gdn_replayssm_spec_decode(*args, **{**kw, "max_spec_len": 5})
+            native.try_step_fold_verify.assert_not_called()
+            native.try_step_fold_verify.return_value = False
+            with self.assertRaises(NotImplementedError):
+                sg.gdn_replayssm_spec_decode(*args, **kw)
+            native.try_step_fold_verify.side_effect = RuntimeError("device error")
+            with self.assertRaisesRegex(RuntimeError, "device error"):
+                sg.gdn_replayssm_spec_decode(*args, **kw)
+            native.verify.assert_not_called()
 
     def test_cursor_state_mapping_and_optional_spec_len(self):
         with isolated_packages() as native:
