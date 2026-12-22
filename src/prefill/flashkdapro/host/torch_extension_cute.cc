@@ -74,6 +74,8 @@
 
 #include "prefill/flashkdapro/common/launch_api.h"
 #include "prefill/flashkdapro/common/conditioned_api.h"
+#include "prefill/flashkdapro/tc02/c16/launch.h"
+#include <atomic>
 #include "prefill/flashkdapro/common/bt64_workspace_abi.h"
 #include "prefill/flashkdapro/common/runtime_arch.h"
 #include "prefill/flashkdapro/common/strided_inputs.h"
@@ -86,6 +88,8 @@
 #include "sanity_checks.h"
 
 namespace {
+// Counts successful host launches (including graph capture, not replay).
+std::atomic<uint64_t> c16_launches{0};
 
 namespace sp = pla::sanity::prefill;
 
@@ -859,6 +863,18 @@ struct Tc02Schedule {
     bool uses_measured_defaults() const {
         if (!measured_defaults.has_value()) measured_defaults = check_measured_defaults();
         return *measured_defaults;
+    }
+
+    // The default targets indexed FP32 serving. Compact states require
+    // explicit opt-in. Read per call so graph capture honors user overrides.
+    bool allows_c16(bool indexed_state) const {
+        const char* value = std::getenv("PLA_FLASHKDA_TC02_C16");
+        const bool enabled = value ? value[0] == '1' && !value[1] : indexed_state;
+        return enabled && uses_measured_defaults() &&
+            !std::getenv("PLA_FLASHKDA_TC02_CP_ASYNC_MERGE") &&
+            !std::getenv("PLA_FLASHKDA_TC02_REPAIR_CACHE") &&
+            !std::getenv("PLA_FLASHKDA_TC02_INVERSE_REPAIR") &&
+            !std::getenv("PLA_FLASHKDA_TC02_PREFIX_REPAIR");
     }
 
 private:
@@ -1957,6 +1973,43 @@ void flashkda_fwd_impl(
     // builds and uploads both descriptor tables before K1; subsequent hits
     // only establish stream ordering/lifetime on a newly seen stream.
     const Tc02Schedule schedule;
+    // Each scan CTA owns disjoint V rows. It can update a unique indexed
+    // slot in place after its own reads. Partial overlaps stay on the old path.
+    // Explicit CP/recurrence controls and precision options take priority.
+    if (conditioned && has_state_in && has_state_out && state_is_fp32 &&
+        !conditioned->value_guard && schedule.allows_c16(indexed_state) &&
+        separate_outputs(indexed_state) && lower_bound == -5.0 &&
+        T_total >= 16 && H <= 65535 && N <= 65535 &&
+        g.is_contiguous() && (conditioned->q_stride & 7) == 0 &&
+        (conditioned->k_stride & 7) == 0 && (conditioned->v_stride & 7) == 0 &&
+        ((reinterpret_cast<uintptr_t>(q.data_ptr()) | reinterpret_cast<uintptr_t>(k.data_ptr()) |
+          reinterpret_cast<uintptr_t>(v.data_ptr()) | reinterpret_cast<uintptr_t>(g.data_ptr()) |
+          reinterpret_cast<uintptr_t>(out.data_ptr()) | reinterpret_cast<uintptr_t>(init_ptr) |
+          reinterpret_cast<uintptr_t>(final_ptr)) & 15) == 0) {
+        const int tiles = int((int64_t(T_total) + 15LL * N) / 16);
+        const int parts = flashkda::c16_parts(T_total, H, N);
+        torch::Tensor boundaries;
+        if (parts > 1)
+            boundaries = torch::empty({int64_t(N) * parts * 2, H, 128, 128}, q.options().dtype(torch::kFloat));
+        auto args = *conditioned;
+        torch::Tensor counts;
+        // On wide multi-request grids retain PLA's FP64 repair of sparse
+        // hazards. The classification and the routing stay on the stream.
+        const int64_t jobs = int64_t(N) * H;
+        if (N > 1 && args.cu && 2 * jobs > 39 && jobs <= INT32_MAX / 32 &&
+            flashkda::conditioned_mma_enabled(args, 2)) {
+            counts = torch::empty({N, H}, q.options().dtype(torch::kInt));
+            args.repair_counts = counts.data_ptr<int32_t>();
+            args.defer_repair = true;
+            args.nonempty = false;
+        }
+        const int error = flashkda::launch_c16(
+            args, stream, ws.data_ptr(), tiles, parts > 1 ? boundaries.data_ptr<float>() : nullptr);
+        TORCH_CHECK(error == int(hggcSuccess), "FlashKDA C16 launch failed: ", error);
+        c16_launches.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
     const bool small_stateful_grid =
         ((H == 4 && N == 1) || (N == 2 && (H == 4 || H == 6)))
         && T_total >= 896 && T_total <= 4096 && conditioned && !conditioned->value_guard
@@ -2875,6 +2928,7 @@ py::dict flashkda_cp_plan(int64_t T_total, int64_t H,
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("_c16_launch_count", [] { return c16_launches.load(std::memory_order_relaxed); });
     m.def("_cp_graph_owner_stats", &cp_graph_owner_stats);
     m.def("_cp_graph_owner_wait", [](uint64_t count, unsigned timeout_ms) {
         py::gil_scoped_release release;
