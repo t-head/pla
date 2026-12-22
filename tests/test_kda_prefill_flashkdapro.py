@@ -61,6 +61,10 @@ master uses an independent FP64 closed form with per-head
     empty sequences; use the absolute-error fallback for a zero reference.
   * ``tc01-reference``: validate PLA and the vendored Triton reference against
     a CPU FP64 natural-log recurrence, including fused and separate intra paths.
+  * ``flash64`` checks synthetic TC02 inputs with DK=64, DV=128, FP32 states,
+    indexed pools, strided projections, packed tails and empty requests.
+  * ``flash64-grid`` checks 24 synthetic long-sequence cases. The lengths
+    4096, 8192 and 16384 apply to each sequence independently.
 
 ## Output
 
@@ -462,6 +466,81 @@ def case_master_short_random(rep, tokens, state_dtype):
         os.environ.update(saved)
 
 
+def case_flash64(rep, heads, lengths, grid=False):
+    """Check the public DK=64 API with an independent token-by-token recurrence."""
+    from pla.prefill.flashkdapro import flashkda_fwd
+
+    dk, dv = 64, 128
+    n = len(lengths)
+    offsets = [0]
+    for length in lengths:
+        offsets.append(offsets[-1] + length)
+    tokens = offsets[-1] + (3 if n == 2 and not grid else 0)
+    rng = torch.Generator(device="cuda").manual_seed(3127 + heads + n)
+
+    def draw(*shape):
+        return torch.randn(*shape, generator=rng, device="cuda", dtype=torch.float32) * .25
+
+    # Token-strided views from one projection. G must be staged for the launch.
+    q, k, v, g = draw(tokens, heads * (3 * dk + dv)).bfloat16().split(
+        [heads * d for d in (dk, dk, dv, dk)], dim=-1)
+    q, k, v, g = [x.view(tokens, heads, -1) for x in (q, k, v, g)]
+    beta = draw(tokens, heads).bfloat16()
+    a_log, bias = draw(heads), draw(heads, dk) - 3.
+    inputs = (q, k, v, g, beta, a_log, bias)
+    out = torch.full((tokens, heads, dv), 9, device="cuda", dtype=q.dtype)
+    if n == 1:
+        initial = draw(n, heads, dv, dk)
+        final = torch.empty_like(initial)
+        before = initial.cpu()
+        flashkda_fwd(*inputs, out, initial_state=initial, final_state=final)
+        assert torch.equal(initial.cpu(), before)
+        stateless = torch.empty_like(out)
+        zero_state = torch.empty_like(out)
+        flashkda_fwd(*inputs, stateless)
+        flashkda_fwd(*inputs, zero_state, initial_state=torch.zeros_like(initial))
+        assert torch.equal(stateless, zero_state)
+    else:
+        pool = draw(3, heads, dv, dk * 2)[..., ::2]
+        indices = torch.tensor([2, 0], device="cuda", dtype=torch.int32)
+        cu = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+        before = pool.cpu()
+        flashkda_fwd(*inputs, out, cu_seqlens=cu, state_pool=pool, state_indices=indices)
+        assert torch.equal(pool[1].cpu(), before[1])
+        before = before[[2, 0]]
+        final = pool.index_select(0, indices.long())
+        assert torch.count_nonzero(out[offsets[-1]:]).item() == 0
+
+    # The long grid uses a separate FP32 torch recurrence on the device.
+    # Small cases use CPU FP64, including strided views and empty requests.
+    reference = dict(device="cuda", dtype=torch.float32) if grid else dict(
+        device="cpu", dtype=torch.float64)
+    q, k, v, g, beta, a_log, bias = [x.to(**reference) for x in inputs]
+    q, k = [x * torch.rsqrt(x.square().sum(-1, keepdim=True) + 1e-6) for x in (q, k)]
+    decay = (-5 * torch.sigmoid(a_log.exp()[:, None] * (g + bias))).exp()
+    expected = torch.zeros_like(v)
+    state = before.to(**reference)
+    weight = beta.sigmoid()
+    failures = []
+    for i, (start, stop) in enumerate(zip(offsets, offsets[1:])):
+        carry = state[i]
+        for t in range(start, stop):
+            carry *= decay[t, :, None, :]
+            delta = (v[t] - (carry * k[t, :, None, :]).sum(-1)) * weight[t, :, None]
+            carry += delta[:, :, None] * k[t, :, None, :]
+            expected[t] = (carry * q[t, :, None, :]).sum(-1) * dk ** -.5
+        outputs = out[start:stop].cpu()
+        targets = expected[start:stop].cpu()
+        for h in range(heads):
+            for name, got, want in (("output", outputs[:, h], targets[:, h]),
+                                    ("state", final[i, h], state[i, h])):
+                rel, absolute, ok = _master_metrics(got, want)
+                if not ok:
+                    failures.append(f"{name} seq={i} head={h} rel={rel:g} max_abs={absolute:g}")
+    rep.info(f"DK={dk} DV={dv} H={heads} lengths={lengths} failures={len(failures)}")
+    return failures
+
+
 def case_prepare_diagonal(rep, layout, threads, chunks_per_cta):
     """Check every chunk diagonal before affine composition, including tails."""
     from pla.prefill.flashkdapro import _C
@@ -640,7 +719,7 @@ def case_tc01_chunk_indices(rep):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--phase", choices=["all", "dispatch", "caselist", "master",
+    ap.add_argument("--phase", choices=["all", "dispatch", "caselist", "flash64", "flash64-grid", "master",
                                        "master-short", "master-cp", "prepare-diagonal", "tc01-reference"], default="all")
     ap.add_argument("--list-dir", default=DEFAULT_LIST_DIR,
                     help="prefill caselist directory (relative to the repo root)")
@@ -683,6 +762,20 @@ def main():
                   file=sys.stderr)
             return 2
         plan += cl_plan
+
+    if args.phase in ("all", "flash64", "flash64-grid"):
+        if (torch.cuda.get_device_capability() == (8, 9) and
+                torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count == 39):
+            for heads in (4, 8, 16, 32):
+                grid = args.phase == "flash64-grid"
+                shapes = ([(t,) * n for n in (1, 2) for t in (4096, 8192, 16384)]
+                          if grid else [(33,), (17, 31), (0, 19)])
+                for lengths in shapes:
+                    plan.append((f"flash64_h{heads}_lens{lengths}", case_flash64,
+                                 (heads, lengths, grid)))
+        elif args.phase in ("flash64", "flash64-grid"):
+            print("ERROR: DK=64 requires a 39-CU TC02", file=sys.stderr)
+            return 2
 
     if args.phase in ("all", "master"):
         _check_master_metric_contract()
@@ -782,10 +875,14 @@ def main():
     case_file = sources[0] if sources else "tests/test_kda_prefill_flashkdapro.py"
     rep = CaseReporter("kda_prefill_flashkdapro", case_file, total=len(plan))
     rep.header()
-    if args.phase not in ("master", "master-short", "master-cp", "prepare-diagonal", "tc01-reference"):
+    if args.phase not in ("flash64", "flash64-grid", "master", "master-short", "master-cp", "prepare-diagonal", "tc01-reference"):
         print(f"oracle: fp32 torch ref_fwd (private/test_fwd_e2e.py), "
               f"judge err_ratio < {acc.TOL:g}")
     print(f"phase: {args.phase}")
+    if args.phase == "flash64-grid":
+        print("DK=64 device FP32 recurrence, per-head RMS <= 0.05 OR max_abs <= 1e-6")
+    if args.phase in ("all", "flash64"):
+        print("DK=64 oracle: CPU FP64 recurrence; per-head RMS <= 0.05 OR max_abs <= 1e-6")
     if args.phase in ("all", "tc01-reference"):
         print("tc01 oracle: CPU FP64 natural-log recurrence; per-head RMS <= 0.05 OR max_abs <= 1e-6")
     if args.phase in ("all", "prepare-diagonal"):
