@@ -114,6 +114,59 @@ __device__ __forceinline__ float register_normalize(const Params& p, BF* qk, int
   return 0.f;
 }
 
+// The dynamic route has one warp per token, with an unused fourth warp for
+// T=3. Retain the generic path's lane-strided norm and T=1 QK reduction.
+template <int T>
+__device__ __forceinline__ void register_fixed_time_qk(const CachedVerify& p, BF* qk,
+    float* qk_dot, int row, int head, int warp, int lane) {
+  if (warp >= T) {
+    if constexpr (T == 3) {
+      // Both M16 operand loaders read all eight physical QK rows.
+      for (int i = lane; i < 2 * 128; i += 32) qk[2 * T * 128 + i] = BF(0.f);
+    }
+    return;
+  }
+  const int64_t token = int64_t(row) * T + warp;
+  float q[4], k[4], sq = 0.f, sk = 0.f;
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int col = head * 128 + lane + 32 * i;
+    q[i] = read<BF>(p.q, token * p.q.stride[0] + col);
+    k[i] = read<BF>(p.k, token * p.k.stride[0] + col);
+    sq += q[i] * q[i];
+    sk += k[i] * k[i];
+  }
+  const float qs = p.scale / norm_denominator(sum_warp(sq), p.norm_policy, p.epsilon);
+  const float ks = 1.f / norm_denominator(sum_warp(sk), p.norm_policy, p.epsilon);
+  float dot = 0.f;
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int col = 2 * warp * 128 + lane + 32 * i;
+    const BF a = BF(q[i] * qs), b = BF(k[i] * ks);
+    qk[col] = b;
+    qk[col + 128] = a;
+    if constexpr (T == 1) dot += float(a) * float(b);
+  }
+  if constexpr (T == 1) {
+    dot = sum_warp(dot);
+    if (lane == 0) *qk_dot = dot;
+  }
+}
+
+template <class P>
+struct RegisterTraits {
+  using Index = int32_t;
+  static constexpr bool raw_gates = P::raw_gates;
+  __device__ static int group(const P&) { return P::head_group; }
+};
+
+template <>
+struct RegisterTraits<CachedVerify> {
+  using Index = int64_t;
+  static constexpr bool raw_gates = false;
+  __device__ static int group(const CachedVerify& p) { return p.value_heads / p.heads; }
+};
+
 template <class S, int T, int TileV, int Heads, bool Single, bool FuseKeys, int FloatLayout, int TinyOptions, int Unroll, class Params>
 __global__ __launch_bounds__(2*TileV) void cached_register_tensor(Params p) {
   constexpr int K=128,V=128,L=16,WarpV=16,Warps=TileV/WarpV;
@@ -123,24 +176,42 @@ __global__ __launch_bounds__(2*TileV) void cached_register_tensor(Params p) {
   constexpr int Subgroup=4, TimeBlocks=T==8 ? 2 : 1;
   constexpr bool ThreeKeys=(TinyOptions&1)!=0, ReadyInput=(TinyOptions&2)!=0, SharedQk=(TinyOptions&4)!=0;
   constexpr bool GateFactors=(TinyOptions&8)!=0;
-  static_assert(T==1 || T==4 || T==8);
+  using Traits = RegisterTraits<Params>;
+  using Index = typename Traits::Index;
+  constexpr bool Dynamic = std::is_same_v<Params, CachedVerify>;
+  static_assert(T==1 || T==4 || T==8 || (Dynamic && T==3));
+  static_assert(!Dynamic || (Split && TileV==64 && (T==1 || T==3 || T==4) &&
+                             !Single && !FuseKeys && TinyOptions==0));
   static_assert(TileV==16 || TileV==32 || TileV==64);
   const int tid=threadIdx.x,lane=tid&31,warp=tid>>5;
-  const int row=Single ? 0 : blockIdx.y,hv=blockIdx.z,head=hv/Params::head_group;
+  const int group=Traits::group(p);
+  const int row=Single ? 0 : blockIdx.y,hv=blockIdx.z,head=hv/group;
   const int vbase=blockIdx.x*TileV,local_v=warp*WarpV;
-  const int64_t slot=static_cast<const int32_t*>(p.slots.data)[row];
+  const int64_t slot=static_cast<const Index*>(p.slots.data)[row];
   if (slot<=p.null_slot) return;
   assert(slot>=0 && slot<p.state_slots && slot<p.replay_slots);
+  if constexpr (Dynamic) {
+    if (slot<0 || slot>=p.state_slots || slot>=p.replay_slots) return;
+  }
   S* const state=static_cast<S*>(p.state.data)+slot*p.state.stride[0]+int64_t(hv*V+vbase)*K;
 
   __shared__ __align__(128) BF old_k[L*K],old_u[L*TileV],low_u[L*TileV];
   __shared__ __align__(128) BF state_hi[Split && !StagedSplit ? 1 : TileV*K];
   __shared__ __align__(128) float state_raw[RawStage ? TileV*K : 1];
   __shared__ __align__(128) BF state_lo[StagedSplit ? TileV*K : 1];
-  __shared__ __align__(32) BF qk[2*T*K];
+  __shared__ __align__(32) BF qk[2*(T==3 ? 4 : T)*K];
   __shared__ float history_g[L],total[T],prefix[T],beta[T],origin,qk_dot;
   __shared__ float weights[GateFactors ? T*T : 1];
 
+  int count, bank;
+  if constexpr (Dynamic) {
+    const int64_t n=static_cast<const int64_t*>(p.lengths.data)[slot];
+    const int64_t bidx=static_cast<const int64_t*>(p.buffers.data)[slot];
+    assert(0<=n && n<=L && 0<=bidx && bidx<2);
+    if (n<0 || n>L || bidx<0 || bidx>=2) return;
+    count=int(n);
+    bank=int(bidx);
+  }
   const bool copies_state=(!Split || RawStage) && warp==0;
   if constexpr (!Split)
     if (copies_state) cached_bulk_bf16(state_hi,state,K,TileV,K,TileV,0,K);
@@ -148,9 +219,11 @@ __global__ __launch_bounds__(2*TileV) void cached_register_tensor(Params p) {
     if (copies_state)
       cached_bulk_bf16(reinterpret_cast<BF*>(state_raw),reinterpret_cast<const BF*>(state),
                        2*K,TileV,2*K,TileV,0,2*K);
-  const int count=static_cast<const int32_t*>(p.lengths.data)[slot];
-  const int bank=static_cast<const int32_t*>(p.buffers.data)[slot];
-  assert(0<=count && count<=L && 0<=bank && bank<2);
+  if constexpr (!Dynamic) {
+    count=static_cast<const int32_t*>(p.lengths.data)[slot];
+    bank=static_cast<const int32_t*>(p.buffers.data)[slot];
+    assert(0<=count && count<=L && 0<=bank && bank<2);
+  }
   const bool has_history=count!=0,overflow=count+T>L;
   const int64_t kb=slot*p.keys.stride[0]+bank*p.keys.stride[1]+head*K;
   const int64_t ub=slot*p.values.stride[0]+bank*p.values.stride[1]+hv*V;
@@ -180,7 +253,7 @@ __global__ __launch_bounds__(2*TileV) void cached_register_tensor(Params p) {
     const int64_t token=int64_t(row)*T+lane;
     float g = 0.f, b = 0.f;
     if (lane < T) {
-      if constexpr (Params::raw_gates) {
+      if constexpr (Traits::raw_gates) {
         const float x = read<BF>(p.a, token*p.a.stride[0]+hv) + read<float>(p.dt_bias, hv);
         const float softplus = x <= 20.f ?
             0.6931471805599453f * __log2f(__fadd_rn(1.f, __expf(x))) : x;
@@ -210,7 +283,9 @@ __global__ __launch_bounds__(2*TileV) void cached_register_tensor(Params p) {
       if (lane<16) weights[lane]=expf(target-source);
     }
   }
-  if constexpr (T==1) {
+  if constexpr (Dynamic) {
+    register_fixed_time_qk<T>(p,qk,&qk_dot,row,head,warp,lane);
+  } else if constexpr (T==1) {
     if (warp==0) {
       const float dot=register_normalize<T,Warps>(p,qk,row,head,warp,lane);
       if (lane==0) qk_dot=dot;
@@ -223,7 +298,10 @@ __global__ __launch_bounds__(2*TileV) void cached_register_tensor(Params p) {
     register_normalize<T,Warps>(p,qk,row,head,warp,lane);
   }
 
-  const int t=T==1 ? 0 : lane%Subgroup,v=vbase+local_v+lane/Subgroup;
+  // Keep the entire subgroup participating in the fixed-mask shuffles.
+  // Lane three is never a source of a previous update for T=3.
+  const bool pad_time=T==3 && lane%Subgroup==3;
+  const int t=T==1 || pad_time ? 0 : lane%Subgroup,v=vbase+local_v+lane/Subgroup;
   BF input0,input1;
   if constexpr (ReadyInput) {
     const int64_t token=int64_t(row)*T+t;
@@ -282,7 +360,7 @@ __global__ __launch_bounds__(2*TileV) void cached_register_tensor(Params p) {
     ColA u;
     ColB coefficient;
     uint32_t words[4]{};
-    if (T!=1 || lane<8) {
+    if (T>=4 || lane<8*T) {
       #pragma unroll
       for (int th=0; th<TimeBlocks; ++th) {
         const float gt=total[lane/8+4*th];
@@ -365,6 +443,7 @@ __global__ __launch_bounds__(2*TileV) void cached_register_tensor(Params p) {
     #pragma unroll
     for (int th=0; th<TimeBlocks; ++th) {
       const int64_t token=int64_t(row)*T+t+4*th;
+      if (pad_time) continue;
       const int64_t output=token*p.out.stride[0]+hv*V+v;
       const int64_t value=slot*p.values.stride[0]+dest*p.values.stride[1]+
           (position+t+4*th)*p.values.stride[2]+hv*V+v;
@@ -375,7 +454,7 @@ __global__ __launch_bounds__(2*TileV) void cached_register_tensor(Params p) {
     }
   }
   if (blockIdx.x==0) {
-    if (hv % Params::head_group == 0)
+    if (hv % group == 0)
       for (int i=tid; i<T*K; i+=2*TileV)
         static_cast<BF*>(p.keys.data)[slot*p.keys.stride[0]+dest*p.keys.stride[1]+
             (position+i/K)*p.keys.stride[2]+head*K+i%K]=qk[2*(i/K)*K+i%K];

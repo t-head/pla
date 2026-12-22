@@ -280,6 +280,39 @@ bool try_small_t1(const CachedVerify& p, hggcStream_t stream) {
   return false;
 }
 
+// Fixed-length FP32 state with shared int64 state and history indices.
+// Preserve the original dispatch for packed/strided inputs and nonzero offsets.
+bool try_register_i64(const CachedVerify& p, hggcStream_t stream) {
+  const int64_t work = int64_t(p.batch) * p.value_heads;
+  const bool decode = p.max_steps == 1 && work >= 128;
+  const bool verify = (p.max_steps == 3 || p.max_steps == 4) && work >= 128;
+  if ((!decode && !verify) || p.state.dtype != F32 || !processed_fp32_gates(p) ||
+      p.offsets.data || p.slots.data != p.replay.data || p.slots.dtype != I64 ||
+      p.replay.dtype != I64 || p.lengths.dtype != I64 || p.buffers.dtype != I64 ||
+      p.slots.stride[0] != 1 || p.replay.stride[0] != 1 || p.lengths.stride[0] != 1 ||
+      p.buffers.stride[0] != 1 || !dense_bulk_aligned(p) ||
+      !aligned(p.q, 16) || !aligned(p.k, 16) || !aligned(p.v, 16) || !aligned(p.out, 16))
+    return false;
+  const int64_t q = int64_t(p.heads) * kDim, v = int64_t(p.value_heads) * kDim;
+  if (p.state.stride[0] != v * kDim || p.q.stride[0] != q || p.k.stride[0] != q ||
+      p.v.stride[0] != v || p.out.stride[0] != v ||
+      p.a.stride[0] != p.value_heads || p.b.stride[0] != p.value_heads ||
+      p.keys.stride[0] != 32*q || p.keys.stride[1] != 16*q || p.keys.stride[2] != q ||
+      p.values.stride[0] != 32*v || p.values.stride[1] != 16*v || p.values.stride[2] != v ||
+      p.gates.stride[0] != 32*p.value_heads || p.gates.stride[1] != 16*p.value_heads)
+    return false;
+  const dim3 grid(2, p.batch, p.value_heads);
+  // Keep an FP32 copy for projection and a possible inline checkpoint
+  // update. Each CTA owns a disjoint group of 64 value rows.
+  if (decode)
+    cached_register_tensor<float,1,64,0,false,false,2,0,2><<<grid,128,0,stream>>>(p);
+  else if (p.max_steps == 3)
+    cached_register_tensor<float,3,64,0,false,false,2,0,2><<<grid,128,0,stream>>>(p);
+  else
+    cached_register_tensor<float,4,64,0,false,false,2,0,2><<<grid,128,0,stream>>>(p);
+  return true;
+}
+
 bool try_mid_t1(const CachedVerify& p, hggcStream_t stream) {
   const int64_t work = int64_t(p.batch) * p.value_heads;
   if (p.state.dtype != BF16 || p.max_steps != 1 || work < 128 || work >= 512)
@@ -313,6 +346,7 @@ bool launch_cached_ppu15(const CachedVerify& p, hggcStream_t stream) {
     if (try_small_t1(p, stream)) return true;
   }
   if (try_mid_t1(p, stream)) return true;
+  if (try_register_i64(p, stream)) return true;
   return launch_cached_tensor(p, stream);
 }
 

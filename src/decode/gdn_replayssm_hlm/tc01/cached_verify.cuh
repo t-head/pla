@@ -75,10 +75,18 @@ __global__ __launch_bounds__(128) void tc01_verify_kernel(Params p) {
   static_assert(!PackedT4 || CAP * BV * sizeof(BF) >= (K / 16) * 32 * sizeof(uint2));
   __shared__ __align__(32) BF coeff[R * CAP], old_u[CAP * BV];
   // Dense BF16 T=4 shares storage between eight projection rows and packed Fold keys.
+  // T3 uses one plane for the projection and one for history. Fold
+  // reuses these same two planes after the Verify barrier.
+  constexpr bool RegisterFold = SPLIT && (T == 4 || (T == 3 && BV == 128));
   constexpr int ProjectionElements = (FusedGramEpilogue && !PackedT4)
-      ? 2 * T * BV : (SPLIT ? 3 : 2) * R * BV;
+      ? 2 * T * BV : (RegisterFold ? 1 : (SPLIT ? 3 : 2)) * R * BV;
   __shared__ __align__(32) float projections[ProjectionElements];
   float* proj = projections;
+  // Preserve the generic T=3 subtraction order when value and projection
+  // cancel. The overflow path reuses this storage after a CTA barrier.
+  constexpr bool SeparateHistory = T == 3 && SPLIT;
+  constexpr int HistoryRow = 8;
+  static_assert(!SeparateHistory || ProjectionElements >= 2 * HistoryRow * BV);
   __shared__ __align__(32) float corr[R * 32];
   __shared__ float g[T], total[T], beta[T], gh[CAP], origin, decay[T], fold_decay[CAP];
   __shared__ float prefix[T];
@@ -295,6 +303,7 @@ __global__ __launch_bounds__(128) void tc01_verify_kernel(Params p) {
     }
   }
   constexpr int M = T <= 4 ? 8 : 16;
+  static_assert(!SeparateHistory || M == HistoryRow);
   constexpr int N = 256 / M;
   using AF = awmma::fragment<awmma::matrix_a,M,N,16,BF,awmma::row_major>;
   using BFg = awmma::fragment<awmma::matrix_b,M,N,16,BF,awmma::col_major>;
@@ -303,6 +312,9 @@ __global__ __launch_bounds__(128) void tc01_verify_kernel(Params p) {
   const int worker = ParallelGram ? warp - 2 : warp;
   constexpr int PER_WARP = (BV + PROJECT_WARPS * N - 1) / (PROJECT_WARPS * N);
   constexpr int LOAD = sizeof(S) == 2 ? 8 : 4;
+  constexpr bool FoldInProjection = RegisterFold && BV == 128;
+  static_assert(!FoldInProjection || (N == 32 && PER_WARP == 1 && !ParallelGram));
+  const bool fuse_fold = FoldInProjection && p.materialize_overflow && overflow;
   CF high[PER_WARP], low[PER_WARP];
   #pragma unroll
   for (int s = 0; s < PER_WARP; ++s) {
@@ -395,6 +407,92 @@ __global__ __launch_bounds__(128) void tc01_verify_kernel(Params p) {
         }
       }
     }
+  } else if (fuse_fold) {
+    if constexpr (FoldInProjection) {
+      // Each warp owns the same 32 output rows from projection through Fold.
+      // Later projection stores cannot overwrite these scaled history tiles
+      // until all warps have finished reading them.
+      static_assert(sizeof(projections) >= 2 * CAP * BV * sizeof(BF));
+      BF* const scaled_hi = reinterpret_cast<BF*>(projections);
+      BF* const scaled_lo = scaled_hi + CAP * BV;
+      __syncthreads();
+      #pragma unroll
+      for (int i = tid; i < CAP * BV; i += 128) {
+        const int j = i / BV;
+        const float scaled = j < count ? float(old_u[i]) * fold_decay[j] : 0.f;
+        const BF top = BF(scaled);
+        scaled_hi[i] = top;
+        scaled_lo[i] = BF(scaled - float(top));
+      }
+      __syncthreads();
+      using FoldA = awmma::fragment<awmma::matrix_a, 16, 16, 16, BF, awmma::col_major>;
+      using FoldB = awmma::fragment<awmma::matrix_b, 16, 16, 16, BF, awmma::row_major>;
+      using FoldC = awmma::fragment<awmma::accumulator, 16, 16, 16, float>;
+      static_assert(FoldC::num_elements == 8 && sizeof(BFg{}.x) == 16 * sizeof(BF));
+      FoldA u_hi[2], u_lo[2];
+      #pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        awmma::load_matrix_sync(u_hi[i], scaled_hi + warp * N + i * 16, BV);
+        awmma::load_matrix_sync(u_lo[i], scaled_lo + warp * N + i * 16, BV);
+      }
+      const int col = (lane & 1) * 8 + (lane & 2) * 2;
+      float* const rows = static_cast<float*>(p.state.data) + slot * p.state.stride[0] +
+          (int64_t(hv) * 128 + vbase + warp * N + lane / 4) * K + col;
+      const float scale = expf(origin);
+      #pragma unroll 2
+      for (int kk = 0; kk < K; kk += 16) {
+        float4 saved[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+          saved[j] = *reinterpret_cast<const float4*>(rows + 8 * j * K + kk);
+        AF a;
+        FoldB key;
+        awmma::load_matrix_sync(a, x + kk, K);
+        awmma::load_matrix_sync(key, old_k + kk, K);
+        BFg hi, lo;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float4 data = saved[j];
+          // The TC01 B fragment consumes two pairs eight columns apart.
+          const bool odd = (lane & 1) != 0;
+          const float x0 = __shfl_xor_sync(0xffffffffu, odd ? data.x : data.z, 1, 4);
+          const float x1 = __shfl_xor_sync(0xffffffffu, odd ? data.y : data.w, 1, 4);
+          const float values[4] = {odd ? x0 : data.x, odd ? x1 : data.y,
+                                   odd ? data.z : x0, odd ? data.w : x1};
+          #pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const BF top = BF(values[i]);
+            hi.x[4 * j + i] = top;
+            lo.x[4 * j + i] = BF(values[i] - float(top));
+          }
+        }
+        awmma::mma_sync(high[0], a, hi, high[0]);
+        awmma::mma_sync(low[0], a, lo, low[0]);
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          FoldC upper, lower;
+          awmma::fill_fragment(upper, 0.f);
+          awmma::fill_fragment(lower, 0.f);
+          awmma::mma_sync(upper, u_hi[i], key, upper);
+          awmma::mma_sync(lower, u_lo[i], key, lower);
+          #pragma unroll
+          for (int half = 0; half < 2; ++half) {
+            float add[4];
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+              const int pos = half * 4 + 2 * (e & 1) + e / 2;
+              add[e] = upper.x[pos] + lower.x[pos];
+            }
+            tc01_fold_transpose(add, lane);
+            const int j = 2 * i + half;
+            const float4 old = saved[j];
+            *reinterpret_cast<float4*>(rows + 8 * j * K + kk) = make_float4(
+                old.x * scale + add[0], old.y * scale + add[1],
+                old.z * scale + add[2], old.w * scale + add[3]);
+          }
+        }
+      }
+    }
   } else if (worker >= 0 && worker < BV / N) {
     #pragma unroll
     for (int kk = 0; kk < K; kk += 16) {
@@ -464,12 +562,15 @@ __global__ __launch_bounds__(128) void tc01_verify_kernel(Params p) {
         awmma::load_matrix_sync(b, old_u + vt * N, BV);
         awmma::mma_sync(h, a, b, h);
       }
+      if constexpr (SeparateHistory)
+        awmma::store_matrix_sync(proj + HistoryRow * BV + vt * N, h, BV, awmma::mem_row_major);
       #pragma unroll
       for (int e = 0; e < CF::num_elements; ++e) {
         // tc01 accumulator layout for the exact M16N16 and M8N32 shapes.
         const int row = lane / 4 + (M == 16 && e >= 4 ? 8 : 0);
         const float projection = high[s].x[e] + (SPLIT ? low[s].x[e] : 0.f);
-        h.x[e] += decay[row % T] * projection;
+        if constexpr (SeparateHistory) h.x[e] = decay[row % T] * projection;
+        else h.x[e] += decay[row % T] * projection;
       }
       awmma::store_matrix_sync(proj + vt * N, h, BV, awmma::mem_row_major);
     }
@@ -490,11 +591,14 @@ __global__ __launch_bounds__(128) void tc01_verify_kernel(Params p) {
     #pragma unroll
     for (int t = 0; t < T; ++t) {
       const float input = (PackedT4 || ReuseFold) ? float(input_v[t]) : read<BF>(p.v, (input_row + t) * p.v.stride[0] + column);
-      float update = beta[t] * (input - proj[t * BV + local_v]);
+      float residual = input - proj[t * BV + local_v];
+      if constexpr (SeparateHistory) residual -= proj[(HistoryRow + t) * BV + local_v];
+      float update = beta[t] * residual;
       #pragma unroll
       for (int j = 0; j < t; ++j) update -= corr[t * 32 + j] * u[j];
       u[t] = update;
       float output = proj[(T + t) * BV + local_v];
+      if constexpr (SeparateHistory) output += proj[(HistoryRow + T + t) * BV + local_v];
       #pragma unroll
       for (int j = 0; j <= t; ++j) output += corr[(T+t) * 32 + j] * u[j];
       write<BF>(p.out, (input_row + t) * p.out.stride[0] + column, output);
@@ -524,7 +628,7 @@ __global__ __launch_bounds__(128) void tc01_verify_kernel(Params p) {
       }
     }
   }
-  if (p.materialize_overflow && overflow) {
+  if (!fuse_fold && p.materialize_overflow && overflow) {
     // The old bank is read-only in this CTA. The new candidates are in the
     // opposite bank, so Fold reads exactly the prefix that caused overflow.
     __syncthreads();
@@ -605,6 +709,37 @@ __global__ __launch_bounds__(128) void tc01_verify_kernel(Params p) {
             for (int e = 0; e < 4; ++e) checkpoint[e] = checkpoint[e] * state_decay + delta[e];
             *reinterpret_cast<uint2*>(dst) = uint2{cached_bf16_pair(checkpoint[0], checkpoint[1]),
                                                    cached_bf16_pair(checkpoint[2], checkpoint[3])};
+          }
+        }
+      } else if constexpr (RegisterFold) {
+        // Each four-lane group stores a contiguous row of the FP32 tile.
+        // Keep the high and low products independent until the FP32 sum.
+        constexpr int Width = 4;
+        const int64_t base = slot * p.state.stride[0] +
+            (int64_t(hv) * 128 + vbase + vt * 16 + lane / 4) * K + (lane % 4) * Width;
+        #pragma unroll 2
+        for (int kt = 0; kt < K; kt += 16) {
+          float state[2][Width];
+          #pragma unroll
+          for (int half = 0; half < 2; ++half)
+            read_vector<S, Width>(p.state, base + half * 8 * K + kt, Width, state[half]);
+          FoldBF b;
+          FoldCF hi, lo;
+          awmma::fill_fragment(hi, 0.f);
+          awmma::fill_fragment(lo, 0.f);
+          awmma::load_matrix_sync(b, old_k + kt, K);
+          awmma::mma_sync(hi, a_hi, b, hi);
+          awmma::mma_sync(lo, a_lo, b, lo);
+          #pragma unroll
+          for (int half = 0; half < 2; ++half) {
+            float delta[Width];
+            #pragma unroll
+            for (int e = 0; e < Width; ++e) delta[e] = hi.x[4 * half + e] + lo.x[4 * half + e];
+            tc01_fold_transpose(delta, lane);
+            #pragma unroll
+            for (int e = 0; e < Width; ++e)
+              state[half][e] = state[half][e] * state_decay + delta[e];
+            cached_fold_store_vector<S, Width>(p.state, base + half * 8 * K + kt, state[half]);
           }
         }
       } else {

@@ -62,7 +62,7 @@ void launch_tc01_verify(const Params& p, hggcStream_t stream) {
       return;
     }
   }
-  if (rows >= (Dense ? 128 : 512)) {
+  if (rows >= (Dense ? 128 : ((Steps == 3 && !StageBF16) ? 192 : 512))) {
     tc01_verify_kernel<State, Steps, 128, false, StageBF16>
         <<<dim3(1, p.batch, p.value_heads), 128, 0, stream>>>(p);
   } else if (rows < 128) {
@@ -134,9 +134,15 @@ void dispatch_tc01(const CachedVerify& p, hggcStream_t stream) {
 bool launch_cached_ppu10(const CachedVerify& p, hggcStream_t stream) {
   if (p.q.dtype != BF16 || p.key_dim != 128 || p.value_dim != 128 || p.capacity != 16 ||
       p.starts.data || !p.tf32 || p.norm_policy != 2 ||
-      (p.max_steps != 1 && p.max_steps != 4 && p.max_steps != 8) ||
       (reinterpret_cast<uintptr_t>(p.state.data) & 15u) != 0 || (p.state.stride[0] & 7))
     return false;
+  // The eight-row projection tile fits three keys and three queries.
+  // Use the strided view so the live history count and bank stay on device.
+  if (p.max_steps == 3 && p.state.dtype == F32) {
+    launch_tc01_verify<float, 3>(p, stream);
+    return true;
+  }
+  if (p.max_steps != 1 && p.max_steps != 4 && p.max_steps != 8) return false;
   if (p.state.dtype == BF16) dispatch_tc01<BF>(p, stream);
   else if (p.state.dtype == F32) dispatch_tc01<float>(p, stream);
   else return false;

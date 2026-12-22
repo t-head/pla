@@ -1019,6 +1019,47 @@ class DeviceContracts(unittest.TestCase):
             counts.append(count)
         self.assertEqual(len(set(counts)), 1)
 
+    def test_tf32_projection_truncates_state_before_bf16_split(self):
+        # At T=1, 96 heads select the workspace projection. K=e0 exposes the
+        # discarded 0.875 directly in D = V - state @ K if the low plane leaks.
+        for precision, expected in (("tf32", 0.), ("ieee", -0.875)):
+            with self.subTest(precision=precision):
+                d = self.case(B=16, H=2, HV=6, K=128, V=128, T=1, history=0,
+                              dtype="bfloat16", state_dtype="float32", strided=False)
+                d["q"].zero_()
+                d["k"].zero_()[..., 0].fill_(1)
+                d["v"].fill_(1024)
+                d["checkpoint_state"].zero_()[..., 0].fill_(1024.875)
+                d["a"].zero_()
+                d["b"].fill_(1)
+                d["cache_base"].zero_()
+                d["d_cache"].fill_(17)
+                policy = self.api.NumericPolicy(qk_norm="none", gate_mode="processed",
+                                                dot_precision=precision)
+                b = self.verify_bundle(d, policy=policy)
+                b["inputs"] = replace(b["inputs"], A_log=None, dt_bias=None)
+                count = self.api.gdn_replay_workspace_elements(
+                    b["inputs"], b["state"], b["history"], b["mapping"], 1)
+                self.assertEqual(count, 96 * 4 * 128)
+                b["workspace"] = self.t.empty(count, dtype=self.t.float32, device=self.device)
+                self.launch_verify(b)
+                rows = d["replay_indices"].cpu().long()
+                actual = b["history"].values[:, :, 0].cpu().index_select(0, rows)
+                self.t.testing.assert_close(actual, self.t.full_like(actual, expected), rtol=0, atol=0)
+
+    def test_bfloat16_checkpoint_preallocated_workspace(self):
+        d = self.case(B=32, H=2, HV=6, K=128, V=128, T=4, dtype="bfloat16",
+                      state_dtype="bfloat16", strided=False)
+        b = self.verify_bundle(d)
+        count = self.api.gdn_replay_workspace_elements(
+            b["inputs"], b["state"], b["history"], b["mapping"], 4)
+        self.assertEqual(count, 393216)
+        b["workspace"] = self.t.empty(count, dtype=self.t.float32, device=self.device)
+        self.check_verify_graph(b)
+        invalid = dict(b, workspace=b["workspace"][:-1])
+        self.assert_rejected_without_writes(lambda: self.launch_verify(invalid),
+                                            b["state"], b["history"], b["step"], b["out"])
+
     def test_workspace_dispatch_threshold_tracks_draft_width(self):
         for steps, below, at in ((6, 63, 64), (4, 191, 192), (2, 95, 96), (1, 95, 96)):
             for batch, expected in ((below, 0), (at, at * 4 * steps * 128)):

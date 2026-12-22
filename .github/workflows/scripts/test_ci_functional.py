@@ -30,11 +30,11 @@ class FunctionalCITests(unittest.TestCase):
 
     def test_inventory_matches_checkin_counts_and_assets(self):
         selected = cases()
-        self.assertEqual(Counter(case.phase for case in selected), {"decode": 36, "prefill": 30})
-        self.assertEqual(len({case.name for case in selected}), 66)
+        self.assertEqual(Counter(case.phase for case in selected), {"decode": 38, "prefill": 30})
+        self.assertEqual(len({case.name for case in selected}), 68)
         for board, prefill_count in (("OAM-810E", 25), ("ZW-M890P", 28)):
             self.assertEqual(Counter(case.phase for case in cases(board)),
-                             {"decode": 36, "prefill": prefill_count})
+                             {"decode": 38, "prefill": prefill_count})
         runner.validate_inventory(selected)
         self.assertEqual(sum("--kernel=cuda" in case.argv for case in selected), 1)
         self.assertFalse(any("--max-cases" in arg for case in selected for arg in case.argv))
@@ -59,10 +59,15 @@ class FunctionalCITests(unittest.TestCase):
             "gdn-replayssm-common": "tests/test_gdn_replay_contracts.py",
             "gdn-replayssm-sglang": "tests/test_gdn_replay.py",
             "gdn-replayssm-hlm": "tests/test_gdn_replay_cached.py",
+            "gdn-replayssm-hlm-precision": "tests/test_gdn_replay_cached_precision.py",
         })
         for case in replay_cases.values():
             self.assertEqual((case.phase, case.report), ("decode", "exit"))
             self.assertIn("--device=cuda:0", case.argv)
+            self.assertEqual(case.boards, runner.BOARDS)
+        static = next(case for case in cases() if case.name == "gdn-replay-cached-precision-static")
+        self.assertEqual(static.argv, ("tests/test_gdn_replay_cached_precision.py", "--static"))
+        self.assertEqual(static.boards, runner.BOARDS)
 
     def test_replay_phase_inventory_preserves_strict_assessment(self):
         # Execute only case registration, without importing torch or calling a

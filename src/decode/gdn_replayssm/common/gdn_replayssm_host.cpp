@@ -2,6 +2,8 @@
 #include "gdn_replayssm_host.h"
 #include "../../gdn_replayssm_sglang/common/gdn_replayssm_sglang_abi.h"
 
+#include <torch/csrc/autograd/python_variable.h>
+
 namespace pla::gdn_replayssm::host {
 namespace {
 
@@ -113,10 +115,13 @@ void verify(T q, T k, T v, T a, T b, OptionalTensor A_log, OptionalTensor dt_bia
   }
   const int64_t head_work = int64_t(p.batch) * p.value_heads;
   const int threshold = p.max_steps == 4 ? 192 : p.max_steps >= 5 ? 64 : 96;
-  const bool fast = mode == 1 && head_work >= threshold &&
+  const bool fast = (mode == 0 || mode == 1 || mode == 2) && head_work >= threshold &&
       p.key_dim == 128 &&
       p.value_dim == 128 && (p.max_steps <= 4 || p.max_steps == 6 || p.max_steps == 8) && p.capacity <= 32 &&
-      q.scalar_type() == at::kBFloat16 && state.scalar_type() == at::kFloat &&
+      q.scalar_type() == at::kBFloat16 &&
+      (state.scalar_type() == at::kFloat || state.scalar_type() == at::kBFloat16) &&
+      (reinterpret_cast<uintptr_t>(state.data_ptr()) & 15) == 0 &&
+      state.stride(0) % (state.scalar_type() == at::kFloat ? 4 : 8) == 0 &&
       d.scalar_type() == at::kBFloat16;
   const int64_t workspace_elements = fast
       ? multiply(multiply(multiply(p.batch, p.value_heads), 4 * p.max_steps), 128) : 0;
@@ -286,6 +291,171 @@ void materialize(T state, T values, T keys, T gates,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+bool fast_materialize_cached(const T& state, const T& values, const T& keys, const T& gates,
+                             const T& items, const T& n_items, replay::Materialize& p, int& dev_idx) {
+  if (!state.defined() || !state.is_cuda() || state.layout() != at::kStrided || state.dim() != 5 ||
+      state.is_conj() || state.is_neg() || !state.is_contiguous()) {
+    return false;
+  }
+  dev_idx = static_cast<int>(state.get_device());
+  const int64_t layers = state.size(0);
+  const int64_t state_slots = state.size(1);
+  const int64_t hv = state.size(2);
+  const int64_t v = state.size(3);
+  const int64_t k = state.size(4);
+  if (layers < 1 || layers > std::numeric_limits<int>::max() ||
+      state_slots <= 0 || state_slots > std::numeric_limits<int>::max() ||
+      hv < 1 || hv > std::numeric_limits<int>::max() ||
+      v < 1 || v > std::numeric_limits<int>::max() ||
+      k < 1 || k > 256) {
+    return false;
+  }
+  if (!values.defined() || !values.is_cuda() || values.get_device() != dev_idx ||
+      !keys.defined() || !keys.is_cuda() || keys.get_device() != dev_idx ||
+      !gates.defined() || !gates.is_cuda() || gates.get_device() != dev_idx ||
+      !items.defined() || !items.is_cuda() || items.get_device() != dev_idx ||
+      !n_items.defined() || !n_items.is_cuda() || n_items.get_device() != dev_idx) {
+    return false;
+  }
+  if (values.dim() != 6 || keys.dim() != 6 || gates.dim() != 5 || items.dim() != 2 ||
+      n_items.dim() > 1 || n_items.numel() != 1) {
+    return false;
+  }
+  const int64_t replay_slots = values.size(1);
+  const int64_t cap = values.size(3);
+  const int64_t h = keys.size(4);
+  const int64_t batch = items.size(0);
+  if (replay_slots <= 0 || replay_slots > std::numeric_limits<int>::max() ||
+      cap < 1 || cap > 64 || h < 1 || h > std::numeric_limits<int>::max() ||
+      (hv % h) != 0 || batch <= 0 || batch > 65535 || layers * hv > 65535) {
+    return false;
+  }
+  const int64_t shared_elements = cap * (k + 17) + 1;
+  if (static_cast<uint64_t>(shared_elements) * sizeof(float) > 48 * 1024) return false;
+  if (values.size(0) != layers || values.size(2) != 2 || values.size(4) != hv || values.size(5) != v ||
+      keys.size(0) != layers || keys.size(1) != replay_slots || keys.size(2) != 2 ||
+      keys.size(3) != cap || keys.size(5) != k || keys.scalar_type() != values.scalar_type() ||
+      gates.size(0) != layers || gates.size(1) != replay_slots || gates.size(2) != 2 ||
+      gates.size(3) != hv || gates.size(4) != cap || gates.scalar_type() != at::kFloat ||
+      items.size(1) != 4) {
+    return false;
+  }
+  auto check_contig = [&](const T& t, int kind, replay::Tensor& dst,
+                          uintptr_t& lo, uintptr_t& hi) -> bool {
+    if (t.layout() != at::kStrided || t.is_conj() || t.is_neg() || !t.is_contiguous()) {
+      return false;
+    }
+    const auto st = t.scalar_type();
+    size_t elem = 0;
+    if (kind == 0) {
+      if (st == at::kFloat) { dst.dtype = replay::F32; elem = 4; }
+      else if (st == at::kHalf) { dst.dtype = replay::F16; elem = 2; }
+      else if (st == at::kBFloat16) { dst.dtype = replay::BF16; elem = 2; }
+      else return false;
+    } else if (kind == 1) {
+      if (st != at::kFloat) return false;
+      dst.dtype = replay::F32;
+      elem = 4;
+    } else {
+      // The public HLM adapter only accepts int32 work items and counters.
+      if (st != at::kInt) return false;
+      dst.dtype = replay::I32;
+      elem = 4;
+    }
+    const int64_t numel = t.numel();
+    const int64_t off = t.storage_offset();
+    if (numel <= 0 || off < 0 ||
+        static_cast<uint64_t>(numel) > std::numeric_limits<uint64_t>::max() / elem ||
+        static_cast<uint64_t>(off) > std::numeric_limits<uint64_t>::max() / elem) {
+      return false;
+    }
+    const uint64_t bytes = static_cast<uint64_t>(numel) * elem;
+    const uint64_t off_bytes = static_cast<uint64_t>(off) * elem;
+    if (off_bytes > t.storage().nbytes() || bytes > t.storage().nbytes() - off_bytes) return false;
+    void* ptr = t.data_ptr();
+    if (!ptr) return false;
+    dst.data = ptr;
+    for (int i = 0; i < t.dim(); ++i) dst.stride[i] = t.stride(i);
+    lo = reinterpret_cast<uintptr_t>(ptr);
+    hi = lo + static_cast<uintptr_t>(bytes);
+    return true;
+  };
+  uintptr_t lo[6]{}, hi[6]{};
+  if (!check_contig(state, 0, p.state, lo[0], hi[0]) ||
+      !check_contig(values, 0, p.values, lo[1], hi[1]) ||
+      !check_contig(keys, 0, p.keys, lo[2], hi[2]) ||
+      !check_contig(gates, 1, p.gates, lo[3], hi[3]) ||
+      !check_contig(items, 2, p.items, lo[4], hi[4]) ||
+      !check_contig(n_items, 2, p.n_items, lo[5], hi[5])) {
+    return false;
+  }
+  for (int j = 1; j < 6; ++j) {
+    if (lo[0] < hi[j] && lo[j] < hi[0]) return false;
+  }
+  p.format = replay::CachedUKG;
+  p.norm_policy = 0;
+  p.epsilon = 1e-6f;
+  p.null_slot = -1;
+  p.residual = false;
+  p.layers = static_cast<int>(layers);
+  p.state_slots = static_cast<int>(state_slots);
+  p.replay_slots = static_cast<int>(replay_slots);
+  p.batch = static_cast<int>(batch);
+  p.heads = static_cast<int>(h);
+  p.value_heads = static_cast<int>(hv);
+  p.value_dim = static_cast<int>(v);
+  p.key_dim = static_cast<int>(k);
+  p.capacity = static_cast<int>(cap);
+  return true;
+}
+
+PyObject* py_commit_cached_fast(PyObject* /*self*/, PyObject* const* args,
+                                Py_ssize_t nargs, PyObject* kwnames) {
+  if (kwnames != nullptr || nargs != 7 ||
+      !THPVariable_Check(args[0]) || !THPVariable_Check(args[1]) ||
+      !THPVariable_Check(args[2]) || !THPVariable_Check(args[3]) ||
+      !THPVariable_Check(args[4]) || !THPVariable_Check(args[5]) ||
+      !PyLong_CheckExact(args[6])) {
+    Py_RETURN_FALSE;
+  }
+  const int64_t history_size = PyLong_AsLongLong(args[6]);
+  if (PyErr_Occurred()) {
+    PyErr_Clear();
+    Py_RETURN_FALSE;
+  }
+  if (history_size < 1 || history_size > 16) {
+    Py_RETURN_FALSE;
+  }
+  try {
+    replay::Materialize p{};
+    int dev_idx = -1;
+    if (!fast_materialize_cached(THPVariable_Unpack(args[0]), THPVariable_Unpack(args[1]),
+                                 THPVariable_Unpack(args[2]), THPVariable_Unpack(args[3]),
+                                 THPVariable_Unpack(args[4]), THPVariable_Unpack(args[5]),
+                                 p, dev_idx) ||
+        p.capacity != history_size || (p.key_dim & (p.key_dim - 1)) != 0) {
+      Py_RETURN_FALSE;
+    }
+    c10::cuda::OptionalCUDAGuard guard;
+    if (dev_idx != c10::cuda::current_device()) guard.reset_device(c10::Device(c10::kCUDA, dev_idx));
+    if (p.batch != 0) replay::launch_materialize(p, pla::current_stream(dev_idx));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    Py_RETURN_TRUE;
+  } catch (const c10::IndexError& e) {
+    PyErr_SetString(PyExc_IndexError, e.what());
+    return nullptr;
+  } catch (const c10::ValueError& e) {
+    PyErr_SetString(PyExc_ValueError, e.what());
+    return nullptr;
+  } catch (const std::invalid_argument& e) {
+    PyErr_SetString(PyExc_ValueError, e.what());
+    return nullptr;
+  } catch (const std::exception& e) {
+    PyErr_SetString(PyExc_RuntimeError, e.what());
+    return nullptr;
+  }
+}
+
 }  // namespace
 
 }  // namespace pla::gdn_replayssm::host
@@ -294,6 +464,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   using namespace pla::gdn_replayssm::host;
   m.def("verify", &verify);
   m.def("materialize", &materialize);
+  static PyMethodDef fast_methods[] = {
+      {"commit_cached_fast", reinterpret_cast<PyCFunction>(py_commit_cached_fast), METH_FASTCALL | METH_KEYWORDS, nullptr},
+      {nullptr, nullptr, 0, nullptr},
+  };
+  if (PyModule_AddFunctions(m.ptr(), fast_methods) != 0) {
+    throw pybind11::error_already_set();
+  }
   bind_hlm(m);
   bind_sglang(m);
 }

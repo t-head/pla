@@ -103,9 +103,18 @@ inline c10::Device checked_device(const T& t) {
 }
 
 class Checks {
-  struct Entry { T tensor; const char* name; bool writes; };
+  struct Entry {
+    const T* tensor;
+    const char* name;
+    uintptr_t start;
+    uintptr_t end;
+    bool writes;
+    bool fast;
+    bool empty;
+  };
   c10::Device device_;
-  std::vector<Entry> entries_;
+  Entry entries_[24];
+  size_t n_entries_ = 0;
 
  public:
   explicit Checks(const T& reference) : device_(checked_device(reference)) {}
@@ -114,7 +123,7 @@ class Checks {
                         Kind kind, bool writes = false) {
     TORCH_CHECK(t.defined() && t.is_cuda() && t.device() == device_,
                 name, " must be on the same CUDA device");
-    TORCH_CHECK(t.layout() == at::kStrided && t.dim() == rank &&
+    TORCH_CHECK(t.layout() == at::kStrided && t.dim() == rank && rank <= 6 &&
                     !t.is_conj() && !t.is_neg(), name, " has an unsupported layout");
     const auto type = t.scalar_type();
     const bool floating = type == at::kFloat || type == at::kHalf || type == at::kBFloat16;
@@ -125,54 +134,108 @@ class Checks {
                     (kind == Kind::Int64 && type == at::kLong) ||
                     (kind == Kind::Flush && (index || type == at::kChar)),
                 name, " has an unsupported dtype");
-    int64_t expected = 1;
-    int64_t span = t.numel() == 0 ? 0 : 1;
-    std::vector<std::pair<int64_t, int64_t>> axes;
-    for (int i = rank - 1; i >= 0; --i) {
-      TORCH_CHECK(t.stride(i) >= 0, name, " has a negative stride");
-      if (i >= rank - inner) {
-        TORCH_CHECK(t.size(i) <= 1 || t.stride(i) == expected,
-                    name, " must have contiguous inner dimensions");
-        expected = multiply(expected, t.size(i));
+    replay::DType dt{};
+    switch (type) {
+      case at::kFloat: dt = replay::F32; break;
+      case at::kHalf: dt = replay::F16; break;
+      case at::kBFloat16: dt = replay::BF16; break;
+      case at::kInt: dt = replay::I32; break;
+      case at::kLong: dt = replay::I64; break;
+      case at::kChar: dt = replay::I8; break;
+      default: TORCH_CHECK(false, "unsupported tensor dtype");
+    }
+    replay::Tensor result{};
+    void* const ptr = t.data_ptr();
+    result.data = ptr;
+    result.dtype = dt;
+    uintptr_t start = 0, end_ptr = 0;
+    bool contig, empty;
+    if (rank == 1) {
+      const int64_t sz = t.size(0);
+      const int64_t st = t.stride(0);
+      result.stride[0] = st;
+      empty = sz == 0;
+      contig = sz <= 1 || st == 1;
+      TORCH_CHECK(st >= 0, name, " has a negative stride");
+      if (inner == 1) {
+        TORCH_CHECK(contig, name, " must have contiguous inner dimensions");
       }
-      if (span != 0) span = add(span, multiply(t.size(i) - 1, t.stride(i)));
-      if (t.size(i) > 1) axes.emplace_back(t.stride(i), t.size(i));
-    }
-    if (span != 0) {
-      const int64_t end = multiply(add(t.storage_offset(), span), t.element_size());
-      TORCH_CHECK(static_cast<uint64_t>(end) <= t.storage().nbytes(),
-                  name, " exceeds its backing storage");
-    }
-    if (writes && span != 0) {
-      std::sort(axes.begin(), axes.end());
-      int64_t occupied = 1;
-      for (const auto& axis : axes) {
-        TORCH_CHECK(axis.first >= occupied, name, " has overlapping writable elements");
-        occupied = add(occupied, multiply(axis.first, axis.second - 1));
+      if (!empty) {
+        const int64_t span = contig ? sz : add(1, multiply(sz - 1, st));
+        const int64_t bytes = multiply(span, t.element_size());
+        const int64_t end = add(multiply(t.storage_offset(), t.element_size()), bytes);
+        TORCH_CHECK(static_cast<uint64_t>(end) <= t.storage().nbytes(),
+                    name, " exceeds its backing storage");
+        if (writes && sz > 1) {
+          TORCH_CHECK(st >= 1, name, " has overlapping writable elements");
+        }
+        start = reinterpret_cast<uintptr_t>(ptr);
+        end_ptr = start + static_cast<uintptr_t>(bytes);
+      }
+    } else {
+      const int64_t numel = t.numel();
+      empty = numel == 0;
+      contig = t.is_contiguous();
+      for (int i = 0; i < rank; ++i) result.stride[i] = t.stride(i);
+      if (contig) {
+        if (!empty) {
+          const int64_t bytes = multiply(numel, t.element_size());
+          const int64_t end = add(multiply(t.storage_offset(), t.element_size()), bytes);
+          TORCH_CHECK(static_cast<uint64_t>(end) <= t.storage().nbytes(),
+                      name, " exceeds its backing storage");
+          start = reinterpret_cast<uintptr_t>(ptr);
+          end_ptr = start + static_cast<uintptr_t>(bytes);
+        }
+      } else {
+        int64_t expected = 1;
+        int64_t span = empty ? 0 : 1;
+        std::pair<int64_t, int64_t> axes[6];
+        size_t n_axes = 0;
+        for (int i = rank - 1; i >= 0; --i) {
+          const int64_t st_i = result.stride[i];
+          const int64_t sz_i = t.size(i);
+          TORCH_CHECK(st_i >= 0, name, " has a negative stride");
+          if (i >= rank - inner) {
+            TORCH_CHECK(sz_i <= 1 || st_i == expected,
+                        name, " must have contiguous inner dimensions");
+            expected = multiply(expected, sz_i);
+          }
+          if (span != 0) span = add(span, multiply(sz_i - 1, st_i));
+          if (sz_i > 1) axes[n_axes++] = {st_i, sz_i};
+        }
+        if (span != 0) {
+          const int64_t bytes = multiply(span, t.element_size());
+          const int64_t end = add(multiply(t.storage_offset(), t.element_size()), bytes);
+          TORCH_CHECK(static_cast<uint64_t>(end) <= t.storage().nbytes(),
+                      name, " exceeds its backing storage");
+          start = reinterpret_cast<uintptr_t>(ptr);
+          end_ptr = start + static_cast<uintptr_t>(bytes);
+        }
+        if (writes && span != 0) {
+          std::sort(axes, axes + n_axes);
+          int64_t occupied = 1;
+          for (size_t k = 0; k < n_axes; ++k) {
+            TORCH_CHECK(axes[k].first >= occupied, name, " has overlapping writable elements");
+            occupied = add(occupied, multiply(axes[k].first, axes[k].second - 1));
+          }
+        }
       }
     }
-    entries_.push_back({t, name, writes});
-    return pack(t);
+    TORCH_CHECK(n_entries_ < 24, "too many GDN replay tensors");
+    entries_[n_entries_++] = {&t, name, start, end_ptr, writes, contig, empty};
+    return result;
   }
 
   void aliases() const {
-    for (size_t i = 0; i < entries_.size(); ++i) {
-      for (size_t j = i + 1; j < entries_.size(); ++j) {
+    for (size_t i = 0; i < n_entries_; ++i) {
+      for (size_t j = i + 1; j < n_entries_; ++j) {
         const auto& a = entries_[i];
         const auto& b = entries_[j];
-        if (!(a.writes || b.writes) || !a.tensor.numel() || !b.tensor.numel()) continue;
-        const auto overlap = at::get_overlap_status(a.tensor, b.tensor);
-        bool disjoint = overlap == at::MemOverlapStatus::No;
-        if (overlap == at::MemOverlapStatus::TooHard) {
-          auto interval = [](const T& t) {
-            int64_t span = 1;
-            for (int dim = 0; dim < t.dim(); ++dim)
-              span = add(span, multiply(t.size(dim) - 1, t.stride(dim)));
-            const auto start = reinterpret_cast<uintptr_t>(t.data_ptr());
-            return std::pair<uintptr_t, uintptr_t>{start, start + multiply(span, t.element_size())};
-          };
-          const auto ai = interval(a.tensor), bi = interval(b.tensor);
-          disjoint = ai.second <= bi.first || bi.second <= ai.first;
+        if (!(a.writes || b.writes) || a.empty || b.empty) continue;
+        bool disjoint = a.end <= b.start || b.end <= a.start;
+        if (!disjoint && !(a.fast && b.fast)) {
+          const auto overlap = at::get_overlap_status(*a.tensor, *b.tensor);
+          disjoint = overlap == at::MemOverlapStatus::No;
         }
         TORCH_CHECK(disjoint, a.name, " and ", b.name,
                     " overlap or cannot be proven disjoint across a writable tensor");

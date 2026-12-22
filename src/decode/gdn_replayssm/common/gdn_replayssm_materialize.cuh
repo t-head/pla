@@ -21,24 +21,24 @@ __device__ __forceinline__ int materialize_rows(const Materialize& p) {
 
 __device__ __forceinline__ MaterializeRange materialize_range(const Materialize& p, int row) {
   MaterializeRange w{};
+  // Null rows need no valid replay or metadata index.
+  w.source = p.items.data ? work_item(p.items, row, 1) : index(p.state_indices, row);
+  if (w.source <= p.null_slot) return w;
+  w.target = p.targets.data ? index(p.targets, row) : w.source;
+  if (w.target <= p.null_slot) return w;
   if (p.items.data) {
-    w.source = w.replay = work_item(p.items, row, 1);
+    w.replay = w.source;
     w.count = work_item(p.items, row, 2);
     w.buffer = work_item(p.items, row, 3);
   } else {
-    w.source = index(p.state_indices, row);
-    if (w.source <= p.null_slot) return w;
-    w.replay = index(p.replay_indices, row);
     const int64_t metadata = p.metadata_indices.data ? index(p.metadata_indices, row) : row;
     assert(metadata >= 0 && metadata < p.metadata_slots);
     if (p.enabled.data && !index(p.enabled, metadata)) return w;
+    w.replay = index(p.replay_indices, row);
     w.count = index(p.lengths, metadata);
     w.start = p.starts.data ? index(p.starts, metadata) : 0;
     w.buffer = p.buffers.data ? index(p.buffers, metadata) : 0;
   }
-  if (w.source <= p.null_slot) return w;
-  w.target = p.targets.data ? index(p.targets, row) : w.source;
-  if (w.target <= p.null_slot) return w;
   assert(w.source >= 0 && w.source < p.state_slots && w.target >= 0 && w.target < p.state_slots);
   assert(w.replay >= 0 && w.replay < p.replay_slots);
   assert(w.start >= 0 && w.start < p.capacity && w.count >= 0 && w.count <= p.capacity);
@@ -85,7 +85,13 @@ __device__ __forceinline__ S* materialize_state(const Materialize& p, int layer,
 
 // Each CTA loads a head's keys once and reuses them across its V tiles. The active
 // prefix stays on device and may change between replays of the same graph.
-template <class S, int V>
+// General also handles indexed subranges and out-of-place checkpoints. Keep
+// the fixed-width in-place work list specialized for the layered HLM API.
+// A short launch encodes the V partition in grid.x. The persistent launch
+// (ShortSplits == 0) picks its partition from the device-resident count.
+template <class S, int V, bool General, bool Packed = false, unsigned ShortSplits = 0,
+          bool TwoPass = true, bool GateCache = false, bool PairRows = false,
+          bool StreamState = false>
 __global__ __launch_bounds__(128) void materialize_cached_kernel(Materialize p) {
   constexpr int K = 128, T = 16, E = sizeof(uint4) / sizeof(S);
   constexpr int U = T * V / 128;  // One group of adjacent values per thread.
@@ -93,37 +99,161 @@ __global__ __launch_bounds__(128) void materialize_cached_kernel(Materialize p) 
   const int t = tid * U / V, v = tid * U % V;
   // The host limits both factors to 65535. The product and final grid stride fit in uint32.
   const unsigned heads = p.layers * p.value_heads;
-  const unsigned work = materialize_rows(p) * heads;
-  // Pad each operand row by one vector to separate shared-memory banks.
-  constexpr int KP = K + 8, VP = V + 8;
-  __shared__ __align__(32) BF keys[T * KP], hi[T * VP], lo[T * VP];
-  __shared__ __align__(32) float delta[V * K];
+  static_assert(!Packed || (!General && V == 32 && std::is_same_v<S, float>));
+  constexpr bool Short = ShortSplits != 0;
+  static_assert(!Short || (Packed && TwoPass && (ShortSplits == 1 || ShortSplits == 2)));
+  static_assert(!PairRows || (!Short && Packed && TwoPass));
+  static_assert(!StreamState || (Packed && TwoPass && GateCache && !Short && !PairRows));
+  // The single-batch launch uses y and z directly for the value head
+  // and layer. Read the split from the grid to share the loop schedule.
+  constexpr bool Single = ShortSplits == 2 && !GateCache;
+  constexpr bool StageInput = PairRows;
+  unsigned work;
+  if constexpr (Packed) {
+    const int n = *static_cast<const int32_t*>(p.n_items.data);
+    assert(n >= 0 && n <= p.batch);
+    if constexpr (Short) {
+      if (n < 0 || n > p.batch || (!Single && blockIdx.y >= n)) return;
+    }
+    // A paired grid already encodes layer and head in z and y.
+    work = (n >= 0 && n <= p.batch ? n : 0) * (PairRows ? 1u : heads);
+  } else {
+    work = materialize_rows(p) * heads;
+  }
+  if (work == 0) return;
+  // Pad operand rows to separate shared-memory banks.
+  constexpr int KP = K + 8, VP = V + 8, DP = K + 4;
+  constexpr bool use_stripe = Packed && TwoPass;
+  __shared__ __align__(32) float stripe_storage[use_stripe ? 16 * DP : 1];
+  __shared__ __align__(32) BF key_storage[Packed ? 1 : T * KP], hi[T * VP], lo[T * VP];
+  __shared__ __align__(32) float delta[use_stripe ? 1 : V * K];
+  static_assert(!use_stripe || sizeof(stripe_storage) >= T * KP * sizeof(BF));
+  static_assert(!Packed || use_stripe || sizeof(delta) >= T * KP * sizeof(BF));
+  BF* const keys = use_stripe ? reinterpret_cast<BF*>(stripe_storage)
+                              : (Packed ? reinterpret_cast<BF*>(delta) : key_storage);
 
   // Use the active count, not the captured batch size. Sparse replays split
   // each head across V tiles. With enough heads, one block handles all tiles.
-  constexpr unsigned tiles = K / V;
-  const bool reuse = work >= gridDim.x;
-  const unsigned first = reuse ? blockIdx.x : blockIdx.x / tiles;
-  const unsigned stride = reuse ? gridDim.x : gridDim.x / tiles;
-  const int start = reuse ? 0 : blockIdx.x % tiles * V;
-  const int step_v = reuse ? V : K;
+  const int width = General ? p.value_dim : K;
+  const unsigned tiles = width / V;
+  // The narrow in-place launch uses one CTA per (head, tile) at capacity.
+  // Reducing n_writes can only remove work from this grid.
+  constexpr bool single_tile = Short || (!General && V == 16);
+  constexpr unsigned reuse_limit = TwoPass ? 128u : 384u;
+  const unsigned threshold = !Packed ? gridDim.x :
+      (gridDim.x / 2u < reuse_limit ? gridDim.x / 2u : reuse_limit);
+  // StreamState has more than half a grid of heads even for a single
+  // active request. Its CTAs always own all four V tiles of a head.
+  const bool reuse = StreamState || PairRows || (!single_tile && work >= threshold);
+  // A power-of-two split avoids dividing CTA indices by a runtime count.
+  const unsigned split_shift = PairRows ? unsigned(work == 1) : Short ? (ShortSplits == 2 ? 1u : 0u) :
+      (StreamState || !Packed || !reuse) ? 0u :
+      (TwoPass && work <= gridDim.x / 4u ? 2u : (work <= gridDim.x / 2u ? 1u : 0u));
+  const unsigned first = Short ? 0u : (reuse ? blockIdx.x >> split_shift : blockIdx.x / tiles);
+  const unsigned stride = PairRows ? 2u : (reuse ? gridDim.x >> split_shift : gridDim.x / tiles);
+  const int v_count = Single ? int(tiles / gridDim.x) :
+      ((Short || reuse) ? int(tiles >> split_shift) : 1);
+  const unsigned split_mask = (1u << split_shift) - 1u;
+  const int base_tile = (Short || reuse) ? int(blockIdx.x & split_mask) * v_count
+                                         : int(blockIdx.x % tiles);
+  const int start = base_tile * V;
+  const int end_v = start + v_count * V;
 
-  for (unsigned i = first; i < work; i += stride) {
-    const int row = i / heads, head = i % heads;
-    const MaterializeRange w = materialize_range(p, row);
-    if (!w.active) continue;
-    const int layer = head / p.value_heads, hv = head % p.value_heads;
+  for (unsigned i = first; i < work; i = single_tile ? work : i + stride) {
+    const int row = Single ? 0 : (PairRows ? i : (Short ? blockIdx.y : i / heads));
+    const int head = Short ? blockIdx.z : i % heads;
+    MaterializeRange w{};
+    if constexpr (Packed) {
+      const auto* item = static_cast<const int32_t*>(p.items.data) + 4 * row;
+      const int slot = item[1];
+      if (slot <= p.null_slot) continue;
+      const int n = item[2], bank = item[3];
+      assert(slot >= 0 && slot < p.state_slots && slot < p.replay_slots);
+      assert(n >= 0 && n <= T && bank >= 0 && bank < 2);
+      if (n == 0) continue;
+      w.source = slot;
+      w.replay = slot;
+      w.count = n;
+      w.buffer = bank;
+    } else {
+      w = materialize_range(p, row);
+      if (!w.active) continue;
+    }
+    const int layer = (PairRows || Single) ? blockIdx.z : head / p.value_heads;
+    const int hv = (PairRows || Single) ? blockIdx.y : head % p.value_heads;
     const int h = hv / (p.value_heads / p.heads);
-    const int64_t gate = history_gate_offset(p, p.gates, layer, w, hv, 0);
-    const float last = read<float>(p.gates, gate + w.count - 1);
+    // HV <= 65535 and width <= 256 keep one head offset inside int32.
+    const int offset = hv * width * K;
+    S* state;
+    if constexpr (Packed)
+      state = static_cast<S*>(p.state.data) + layer * p.state.stride[0] + w.source * p.state.stride[1] + offset;
+    else
+      state = materialize_state<S>(p, layer, w.source) + offset;
+    S* target = state;
+    if constexpr (General) {
+      if (w.target != w.source)
+        target = materialize_state<S>(p, layer, w.target) + offset;
+      // An empty out-of-place range copies state without reading history.
+      if (w.count == 0) {
+        for (int vbase = start; vbase < end_v; vbase += V)
+          for (int x = tid; x < V * K; x += 128)
+            target[vbase * K + x] = state[vbase * K + x];
+        continue;
+      }
+    }
+    const int begin = General ? int(w.start) : 0;
+    const int64_t history = (int64_t(layer) * p.replay_slots + w.source) * 2 + w.buffer;
+    const int64_t gate = Packed ? (history * p.value_heads + hv) * T
+                                : history_gate_offset(p, p.gates, layer, w, hv, begin);
     const BF* kptr = static_cast<const BF*>(p.keys.data) +
-                     history_vector_offset(p, p.keys, layer, w, h, 0, 0);
+                     (Packed ? (history * T * p.heads + h) * K :
+                               history_vector_offset(p, p.keys, layer, w, h, begin, 0));
     const BF* uptr = static_cast<const BF*>(p.values.data) +
-                     history_vector_offset(p, p.values, layer, w, hv, 0, 0);
-    S* state = materialize_state<S>(p, layer, w.source) + hv * p.value_dim * K;
-    const bool aligned = (reinterpret_cast<uintptr_t>(state) & 15) == 0;
-    const float weight = t < w.count ? expf(last - read<float>(p.gates, gate + t)) : 0.f;
-    const float decay = expf(last);
+                     (Packed ? (history * T * p.value_heads + hv) * K :
+                               history_vector_offset(p, p.values, layer, w, hv, begin, 0));
+    __shared__ float gate_w[GateCache ? 17 : 1];
+    const float last = (!GateCache || tid <= 16) ? read<float>(p.gates, gate + w.count - 1) : 0.f;
+    if constexpr (GateCache) {
+      if (tid <= 16) {
+        gate_w[tid] = tid == 16 ? expf(last)
+                                : (tid < w.count ? expf(last - read<float>(p.gates, gate + tid)) : 0.f);
+      }
+    }
+    const bool aligned = Packed || (reinterpret_cast<uintptr_t>(state) & 15) == 0;
+    uint4 pre_old[(!Short && !TwoPass && Packed && !General) ? (V / E) : 1];
+    if constexpr (!Short && !TwoPass && Packed && !General) {
+      if (!reuse) {
+        S* tile_state = state + start * K;
+        #pragma unroll
+        for (int j = 0; j < V / E; ++j)
+          pre_old[j] = reinterpret_cast<const uint4*>(tile_state)[j * K + tid];
+      }
+    }
+
+    const int tiles_per_cta = v_count;
+    const int swizzle = (Packed && TwoPass && (Short || reuse)) ? ((layer + hv) & (tiles_per_cta - 1)) : 0;
+    // Stagger the first four state rows across the 2 KiB quarters of an
+    // 8 KiB stripe. Skip the head bits already used to select the V tile.
+    // Prefetch, shared delta and output all use the same row permutation.
+    const int quarter = StreamState ? ((layer + (hv >> 2)) & 3) :
+                        Single ? ((layer + (hv >> 1)) & 3) : 0;
+    const int row_local_s = (tid >> 5), col_local_s = (tid & 31) * 4;
+    uint2 first_values{};
+    if constexpr (StageInput) {
+      // Start the first value load before the keys cross the block barrier.
+      if (t < w.count) {
+        const BF* src = uptr + t * p.value_heads * K + (base_tile + swizzle) * V + v;
+        first_values = *reinterpret_cast<const uint2*>(src);
+      }
+    }
+    constexpr bool PrefetchState = Packed && TwoPass && (Short || PairRows || StreamState);
+    uint4 old_pre[PrefetchState ? 4 : 1];
+    if constexpr (PrefetchState) {
+      const S* const s0 = state + ((base_tile + swizzle) * V) * K;
+      #pragma unroll
+      for (int j = 0; j < 4; ++j)
+        old_pre[j] = *reinterpret_cast<const uint4*>(s0 + ((j ^ quarter) * 4 + row_local_s) * K + col_local_s);
+    }
 
     // Mask both operands before the matrix product. Unused history may contain NaNs.
     #pragma unroll
@@ -131,73 +261,251 @@ __global__ __launch_bounds__(128) void materialize_cached_kernel(Materialize p) 
       const int step = x / (K / 8), k = x % (K / 8) * 8;
       uint4 key = make_uint4(0, 0, 0, 0);
       if (step < w.count) {
-        const BF* src = kptr + step * p.keys.stride[3] + k;
-        if ((reinterpret_cast<uintptr_t>(src) & 15) == 0) key = *reinterpret_cast<const uint4*>(src);
+        const BF* src = kptr + step * (Packed ? p.heads * K : p.keys.stride[3]) + k;
+        if (Packed || (reinterpret_cast<uintptr_t>(src) & 15) == 0) key = *reinterpret_cast<const uint4*>(src);
         else __builtin_memcpy(&key, src, sizeof(uint4));
       }
       reinterpret_cast<uint4*>(keys + step * KP)[k / 8] = key;
     }
 
-    for (int vbase = start; vbase < K; vbase += step_v) {
-      S* tile_state = state + vbase * K;
-      uint4 old[V / E];
-      #pragma unroll
-      for (int j = 0; j < V / E; ++j) {
-        const int x = j * K + tid;
-        if (aligned) old[j] = reinterpret_cast<const uint4*>(tile_state)[x];
-        else __builtin_memcpy(&old[j], tile_state + x * E, sizeof(uint4));
-      }
-
-      BF values[U]{};
-      if (t < w.count)
-        __builtin_memcpy(values, uptr + t * p.values.stride[3] + vbase + v, sizeof(values));
-      #pragma unroll
-      for (int e = 0; e < U; ++e) {
-        const int off = t * VP + v + e;
-        const float scaled = float(values[e]) * weight;
-        hi[off] = BF(scaled);
-        lo[off] = BF(scaled - float(hi[off]));
-      }
+    using KeyTile = awmma::fragment<awmma::matrix_b, 16, 16, 16, BF, awmma::row_major>;
+    KeyTile cached_keys[2];
+    if constexpr (Packed) {
+      // Each warp uses two K tiles across all four V tiles. The barrier
+      // below the U conversion protects these reads from the first delta.
       __syncthreads();
-
-      // Accumulate both BF16 parts of the weighted update in FP32.
       #pragma unroll
-      for (int tile = warp; tile < (V / 16) * (K / 16); tile += 4) {
-        const int vt = tile / (K / 16) * 16, kt = tile % (K / 16) * 16;
-        awmma::fragment<awmma::matrix_a, 16, 16, 16, BF, awmma::col_major> a;
-        awmma::fragment<awmma::matrix_b, 16, 16, 16, BF, awmma::row_major> b;
-        awmma::fragment<awmma::accumulator, 16, 16, 16, float> acc;
-        awmma::fill_fragment(acc, 0.f);
-        awmma::load_matrix_sync(b, keys + kt, KP);
-        awmma::load_matrix_sync(a, hi + vt, VP);
-        awmma::mma_sync(acc, a, b, acc);
-        awmma::load_matrix_sync(a, lo + vt, VP);
-        awmma::mma_sync(acc, a, b, acc);
-        awmma::store_matrix_sync(delta + vt * K + kt, acc, K, awmma::mem_row_major);
-      }
-      __syncthreads();
-
-      #pragma unroll
-      for (int j = 0; j < V / E; ++j) {
-        const int x = j * K + tid;
-        S* elements = reinterpret_cast<S*>(&old[j]);
+      for (int i = 0; i < 2; ++i)
+        awmma::load_matrix_sync(cached_keys[i], keys + (warp + i * 4) * 16, KP);
+    }
+    const float weight = GateCache ? gate_w[t] : (t < w.count ? expf(last - read<float>(p.gates, gate + t)) : 0.f);
+    const float decay = GateCache ? gate_w[16] : (begin ? expf(last - read<float>(p.gates, gate - 1)) : expf(last));
+    if constexpr (Packed && TwoPass) {
+      #pragma unroll 1
+      for (int step = 0; step < tiles_per_cta; ++step) {
+        const int vbase = (base_tile + ((step + swizzle) & (tiles_per_cta - 1))) * V;
+        S* tile_state = state + vbase * K;
+        BF values[U]{};
+        if (StageInput && step == 0) {
+          __builtin_memcpy(values, &first_values, sizeof(values));
+        } else if (t < w.count) {
+          const BF* src = uptr + t * p.value_heads * K + vbase + v;
+          const uint2 value = *reinterpret_cast<const uint2*>(src);
+          __builtin_memcpy(values, &value, sizeof(values));
+        }
         #pragma unroll
-        for (int e = 0; e < E; ++e)
-          elements[e] = S(float(elements[e]) * decay + delta[x * E + e]);
-        if (aligned) __stcs(reinterpret_cast<uint4*>(tile_state) + x, old[j]);
-        else __builtin_memcpy(tile_state + x * E, &old[j], sizeof(uint4));
+        for (int e = 0; e < U; ++e) {
+          const int off = t * VP + v + e;
+          const float scaled = float(values[e]) * weight;
+          hi[off] = BF(scaled);
+          lo[off] = BF(scaled - float(hi[off]));
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int s = 0; s < 2; ++s) {
+          const int vt = s * 16;
+          uint4 old_s[PrefetchState ? 1 : 4];
+          if constexpr (!PrefetchState) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+              old_s[j] = *reinterpret_cast<const uint4*>(tile_state + (vt + j * 4 + row_local_s) * K + col_local_s);
+          }
+          awmma::fragment<awmma::matrix_a, 16, 16, 16, BF, awmma::col_major> a_hi, a_lo;
+          awmma::load_matrix_sync(a_hi, hi + vt, VP);
+          awmma::load_matrix_sync(a_lo, lo + vt, VP);
+          #pragma unroll
+          for (int kh = 0; kh < 2; ++kh) {
+            awmma::fragment<awmma::accumulator, 16, 16, 16, float> acc;
+            awmma::fill_fragment(acc, 0.f);
+            awmma::mma_sync(acc, a_hi, cached_keys[kh], acc);
+            awmma::mma_sync(acc, a_lo, cached_keys[kh], acc);
+            awmma::store_matrix_sync(stripe_storage + (kh * 4 + warp) * 16, acc, DP, awmma::mem_row_major);
+          }
+          __syncthreads();
+          #pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const int row_local = (j ^ quarter) * 4 + row_local_s;
+            const uint4 dv = *reinterpret_cast<const uint4*>(stripe_storage + row_local * DP + col_local_s);
+            uint4 cur = PrefetchState ? old_pre[j] : old_s[j];
+            float* e = reinterpret_cast<float*>(&cur);
+            const float* d = reinterpret_cast<const float*>(&dv);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) e[k] = e[k] * decay + d[k];
+            __stcs(reinterpret_cast<uint4*>(target + (vbase + vt + row_local) * K + col_local_s), cur);
+          }
+          if constexpr (PrefetchState) {
+            if (s == 0) {
+              #pragma unroll
+              for (int j = 0; j < 4; ++j) {
+                const int rl = (j ^ quarter) * 4 + row_local_s;
+                old_pre[j] = *reinterpret_cast<const uint4*>(tile_state + (16 + rl) * K + col_local_s);
+              }
+            } else if (step + 1 < tiles_per_cta) {
+              const S* const s_next = state + ((base_tile + ((step + 1 + swizzle) & (tiles_per_cta - 1))) * V) * K;
+              #pragma unroll
+              for (int j = 0; j < 4; ++j) {
+                const int rl = (j ^ quarter) * 4 + row_local_s;
+                old_pre[j] = *reinterpret_cast<const uint4*>(s_next + rl * K + col_local_s);
+              }
+            }
+          }
+          // The two halves share one stripe. At a V tile boundary the
+          // next U barrier already separates stripe reads from writes.
+          if (s == 0) __syncthreads();
+        }
       }
-      __syncthreads();
+      // A new head overwrites the stripe with keys before that U barrier.
+      if (!Short && i + stride < work) __syncthreads();
+    } else {
+      #pragma unroll 1
+      for (int vbase = start; vbase < end_v; vbase += V) {
+        S* tile_state = state + vbase * K;
+        uint4 old[use_stripe ? 1 : V / E];
+        #pragma unroll
+        for (int j = 0; j < V / E; ++j) {
+          if constexpr (!Short && !TwoPass && Packed && !General) {
+            if (!reuse) { old[j] = pre_old[j]; continue; }
+          }
+          const int x = j * K + tid;
+          if (aligned) old[j] = reinterpret_cast<const uint4*>(tile_state)[x];
+          else __builtin_memcpy(&old[j], tile_state + x * E, sizeof(uint4));
+        }
+
+        BF values[U]{};
+        if (t < w.count) {
+          const BF* src = uptr + t * (Packed ? p.value_heads * K : p.values.stride[3]) + vbase + v;
+          if constexpr (Packed) {
+            const uint2 value = *reinterpret_cast<const uint2*>(src);
+            __builtin_memcpy(values, &value, sizeof(values));
+          } else {
+            __builtin_memcpy(values, src, sizeof(values));
+          }
+        }
+        #pragma unroll
+        for (int e = 0; e < U; ++e) {
+          const int off = t * VP + v + e;
+          const float scaled = float(values[e]) * weight;
+          hi[off] = BF(scaled);
+          lo[off] = BF(scaled - float(hi[off]));
+        }
+        __syncthreads();
+
+        // Accumulate both BF16 parts of the weighted update in FP32.
+        #pragma unroll
+        for (int group = 0; group < (V / 16) * (K / 16) / 4; ++group) {
+          const int tile = group * 4 + warp;
+          const int vt = tile / (K / 16) * 16, kt = tile % (K / 16) * 16;
+          awmma::fragment<awmma::matrix_a, 16, 16, 16, BF, awmma::col_major> a;
+          awmma::fragment<awmma::matrix_b, 16, 16, 16, BF, awmma::row_major> b;
+          awmma::fragment<awmma::accumulator, 16, 16, 16, float> acc;
+          awmma::fill_fragment(acc, 0.f);
+          if constexpr (Packed) b = cached_keys[group % 2];
+          else awmma::load_matrix_sync(b, keys + kt, KP);
+          awmma::load_matrix_sync(a, hi + vt, VP);
+          awmma::mma_sync(acc, a, b, acc);
+          awmma::load_matrix_sync(a, lo + vt, VP);
+          awmma::mma_sync(acc, a, b, acc);
+          awmma::store_matrix_sync(delta + vt * K + kt, acc, K, awmma::mem_row_major);
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int j = 0; j < V / E; ++j) {
+          const int x = j * K + tid;
+          S* elements = reinterpret_cast<S*>(&old[j]);
+          #pragma unroll
+          for (int e = 0; e < E; ++e)
+            elements[e] = S(float(elements[e]) * decay + delta[x * E + e]);
+          S* out = target + vbase * K;
+          if (Packed || (reinterpret_cast<uintptr_t>(out) & 15) == 0)
+            __stcs(reinterpret_cast<uint4*>(out) + x, old[j]);
+          else __builtin_memcpy(out + x * E, &old[j], sizeof(uint4));
+        }
+        if constexpr (Short || !single_tile) {
+          if (vbase + V < end_v || (!Short && i + stride < work)) __syncthreads();
+        }
+      }
     }
   }
 }
 
-template <class S, int V>
-void launch_cached_tiles(const Materialize& p, unsigned heads, hggcStream_t stream) {
+inline bool packed_materialize_layout(const Materialize& p) {
+  if (p.capacity != 16 || (reinterpret_cast<uintptr_t>(p.values.data) & 7u)) return false;
+  if (!p.items.data || !p.n_items.data || p.targets.data || p.descriptors.data || p.overflow_steps ||
+      p.items.dtype != I32 || p.n_items.dtype != I32 || p.items.stride[0] != 4 || p.items.stride[1] != 1 ||
+      p.state.stride[4] != 1 || p.state.stride[3] != 128 || p.state.stride[2] != int64_t(p.value_dim) * 128 ||
+      p.state.stride[0] % 4 || p.state.stride[1] % 4 ||
+      (reinterpret_cast<uintptr_t>(p.state.data) & 15u) || (reinterpret_cast<uintptr_t>(p.keys.data) & 15u)) return false;
+  const auto dense_vectors = [&](const Tensor& t, int heads, int dim) {
+    return t.stride[5] == 1 && t.stride[4] == dim && t.stride[3] == int64_t(heads) * dim &&
+        t.stride[2] == int64_t(p.capacity) * heads * dim && t.stride[1] == int64_t(2) * p.capacity * heads * dim &&
+        t.stride[0] == int64_t(p.replay_slots) * t.stride[1];
+  };
+  if (!dense_vectors(p.values, p.value_heads, p.value_dim) || !dense_vectors(p.keys, p.heads, 128) ||
+      p.gates.stride[4] != 1 || p.gates.stride[3] != p.capacity || p.gates.stride[2] != int64_t(p.value_heads) * p.capacity ||
+      p.gates.stride[1] != int64_t(2) * p.value_heads * p.capacity || p.gates.stride[0] != int64_t(p.replay_slots) * p.gates.stride[1]) return false;
+  return true;
+}
+
+template <class S, int V, bool General = false>
+void launch_cached_tiles(const Materialize& p, unsigned heads, hggcStream_t stream, bool is_890p = false) {
   // Bound launch overhead on empty steps while keeping dense updates parallel.
   constexpr unsigned max_head_blocks = 512;
+  if constexpr (!General && V == 16) assert(heads <= max_head_blocks);
   const unsigned grid = (p.value_dim / V) * (heads < max_head_blocks ? heads : max_head_blocks);
-  materialize_cached_kernel<S, V><<<grid, 128, 0, stream>>>(p);
+  if constexpr (!General && V == 32 && std::is_same_v<S, float>) {
+    if (packed_materialize_layout(p)) {
+      if (is_890p) {
+        materialize_cached_kernel<S, V, General, true, 0, false><<<grid, 128, 0, stream>>>(p);
+        return;
+      }
+      const unsigned row_heads = p.layers * p.value_heads;
+      constexpr unsigned persistent_blocks = 768;
+      // At capacity, 2^18 heads read and write 32 GiB of FP32 state.
+      // Keep the shorter loops on the original schedule.
+      constexpr unsigned stream_threshold = 1u << 18;
+      if (heads < 128) {
+        const unsigned packed_grid = (p.value_dim / V) * heads;
+        materialize_cached_kernel<S, V, General, true, 0, true, false><<<packed_grid, 128, 0, stream>>>(p);
+      } else if (heads <= 256 && p.batch < 16) {
+        const dim3 tiles(1u, p.batch, row_heads);
+        materialize_cached_kernel<S, V, General, true, 1><<<tiles, 128, 0, stream>>>(p);
+      } else if (heads > 256 && heads <= 512 && p.batch <= 16) {
+        if (p.batch > 2) {
+          const dim3 tiles(2u, p.batch, row_heads);
+          materialize_cached_kernel<S, V, General, true, 2, true, true><<<tiles, 128, 0, stream>>>(p);
+        } else if (p.batch == 1 && heads <= 384) {
+          const dim3 tiles(2u, p.value_heads, p.layers);
+          materialize_cached_kernel<S, V, General, true, 2><<<tiles, 128, 0, stream>>>(p);
+        } else {
+          const dim3 tiles(1u, p.batch, row_heads);
+          materialize_cached_kernel<S, V, General, true, 1><<<tiles, 128, 0, stream>>>(p);
+        }
+      } else if (heads <= 512) {
+        if (p.batch <= 64 && heads <= 256)
+          materialize_cached_kernel<S, V, General, true, 0, true, false><<<256u, 128, 0, stream>>>(p);
+        else
+          materialize_cached_kernel<S, V, General, true, 0, false, false><<<256u, 128, 0, stream>>>(p);
+      } else if (heads <= 2560 && p.batch < 32) {
+        const dim3 tiles(1u, p.batch, row_heads);
+        materialize_cached_kernel<S, V, General, true, 1><<<tiles, 128, 0, stream>>>(p);
+      } else if (row_heads >= 128 && row_heads <= 256 && p.batch <= 64) {
+        // One active row uses two CTAs per head. Dense replays reuse each
+        // head's keys for all V tiles and process two rows per grid stride.
+        const dim3 pairs(2u, p.value_heads, p.layers);
+        materialize_cached_kernel<S, V, General, true, 0, true, false, true><<<pairs, 128, 0, stream>>>(p);
+      } else if (heads >= stream_threshold && row_heads > persistent_blocks / 2) {
+        materialize_cached_kernel<S, V, General, true, 0, true, true, false, true>
+            <<<persistent_blocks, 128, 0, stream>>>(p);
+      } else {
+        materialize_cached_kernel<S, V, General, true, 0, true, true>
+            <<<persistent_blocks, 128, 0, stream>>>(p);
+      }
+      return;
+    }
+  }
+  materialize_cached_kernel<S, V, General><<<grid, 128, 0, stream>>>(p);
 }
 
 template <class S, class C>
