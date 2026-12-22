@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: BSD-3-Clause AND MIT
+#pragma once
+
+#include "prefill/flashkdapro/common/conditioned_api.h"
+#include <cstddef>
+
+namespace flashkda {
+inline constexpr int Dim64TileBytes = 7168;
+
+// Each scan retains its entire sequence. No auxiliary boundary states.
+inline int dim64_parts(int, int, int) { return 1; }
+inline size_t dim64_scratch_bytes(int, int, int) { return 0; }
+
+inline size_t dim64_workspace_bytes(int tokens, int heads, int sequences) {
+    return size_t((tokens + 15 * sequences) / 16) * heads * Dim64TileBytes;
+}
+
+int launch_dim64(const ConditionedArguments& args, hggcStream_t stream,
+                   void* workspace, int tiles, float* scratch);
+} // namespace flashkda

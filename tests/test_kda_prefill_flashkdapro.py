@@ -61,9 +61,9 @@ master uses an independent FP64 closed form with per-head
     empty sequences; use the absolute-error fallback for a zero reference.
   * ``tc01-reference``: validate PLA and the vendored Triton reference against
     a CPU FP64 natural-log recurrence, including fused and separate intra paths.
-  * ``flash64`` checks synthetic TC02 inputs with DK=64, DV=128, FP32 states,
+  * ``dim64`` checks synthetic TC02 inputs with DK=64, DV=128, FP32 states,
     indexed pools, strided projections, packed tails and empty requests.
-  * ``flash64-grid`` checks 24 synthetic long-sequence cases. The lengths
+  * ``dim64-grid`` checks 24 synthetic long-sequence cases. The lengths
     4096, 8192 and 16384 apply to each sequence independently.
 
 ## Output
@@ -466,7 +466,7 @@ def case_master_short_random(rep, tokens, state_dtype):
         os.environ.update(saved)
 
 
-def case_flash64(rep, heads, lengths, grid=False):
+def case_dim64(rep, heads, lengths, grid=False):
     """Check the public DK=64 API with an independent token-by-token recurrence."""
     from pla.prefill.flashkdapro import flashkda_fwd
 
@@ -719,7 +719,7 @@ def case_tc01_chunk_indices(rep):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--phase", choices=["all", "dispatch", "caselist", "flash64", "flash64-grid", "master",
+    ap.add_argument("--phase", choices=["all", "dispatch", "caselist", "dim64", "dim64-grid", "master",
                                        "master-short", "master-cp", "prepare-diagonal", "tc01-reference"], default="all")
     ap.add_argument("--list-dir", default=DEFAULT_LIST_DIR,
                     help="prefill caselist directory (relative to the repo root)")
@@ -763,17 +763,17 @@ def main():
             return 2
         plan += cl_plan
 
-    if args.phase in ("all", "flash64", "flash64-grid"):
+    if args.phase in ("all", "dim64", "dim64-grid"):
         if (torch.cuda.get_device_capability() == (8, 9) and
                 torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count == 39):
             for heads in (4, 8, 16, 32):
-                grid = args.phase == "flash64-grid"
+                grid = args.phase == "dim64-grid"
                 shapes = ([(t,) * n for n in (1, 2) for t in (4096, 8192, 16384)]
                           if grid else [(33,), (17, 31), (0, 19)])
                 for lengths in shapes:
-                    plan.append((f"flash64_h{heads}_lens{lengths}", case_flash64,
+                    plan.append((f"dim64_h{heads}_lens{lengths}", case_dim64,
                                  (heads, lengths, grid)))
-        elif args.phase in ("flash64", "flash64-grid"):
+        elif args.phase in ("dim64", "dim64-grid"):
             print("ERROR: DK=64 requires a 39-CU TC02", file=sys.stderr)
             return 2
 
@@ -875,13 +875,13 @@ def main():
     case_file = sources[0] if sources else "tests/test_kda_prefill_flashkdapro.py"
     rep = CaseReporter("kda_prefill_flashkdapro", case_file, total=len(plan))
     rep.header()
-    if args.phase not in ("flash64", "flash64-grid", "master", "master-short", "master-cp", "prepare-diagonal", "tc01-reference"):
+    if args.phase not in ("dim64", "dim64-grid", "master", "master-short", "master-cp", "prepare-diagonal", "tc01-reference"):
         print(f"oracle: fp32 torch ref_fwd (private/test_fwd_e2e.py), "
               f"judge err_ratio < {acc.TOL:g}")
     print(f"phase: {args.phase}")
-    if args.phase == "flash64-grid":
+    if args.phase == "dim64-grid":
         print("DK=64 device FP32 recurrence, per-head RMS <= 0.05 OR max_abs <= 1e-6")
-    if args.phase in ("all", "flash64"):
+    if args.phase in ("all", "dim64"):
         print("DK=64 oracle: CPU FP64 recurrence; per-head RMS <= 0.05 OR max_abs <= 1e-6")
     if args.phase in ("all", "tc01-reference"):
         print("tc01 oracle: CPU FP64 natural-log recurrence; per-head RMS <= 0.05 OR max_abs <= 1e-6")

@@ -663,7 +663,7 @@ if "pla.prefill.flashkdapro" in NAMESPACES:
         os.path.join("kernels", "kernel2_recurrence_ws.cu"),
         os.path.join("kernels", "kernel3_cp.cu"),
         os.path.join("tc02", "c16", "chunk.cu"),
-        os.path.join("tc02", "flash64", "chunk.cu"),
+        os.path.join("tc02", "dim64", "chunk.cu"),
         os.path.join("tc01", "kernel_bt64_prefill_tc01.cu"),
     )
     flashkda_sources = [

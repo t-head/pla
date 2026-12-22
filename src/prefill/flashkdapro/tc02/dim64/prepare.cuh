@@ -11,7 +11,7 @@
 #include "flashkda_ppu_util.cuh"
 #include "traits.cuh"
 
-namespace flashkda::flash64 {
+namespace flashkda::dim64 {
 struct PrepareStorage {
     alignas(128) BF16 q[16 * 72], k[16 * 72], g[16 * 72];
     alignas(128) BF16 kd[16 * 72], qd[16 * 72];
@@ -321,4 +321,4 @@ void prepare(ConditionedArguments a, Slot* slots, int tiles) {
     }
 #endif
 }
-} // namespace flashkda::flash64
+} // namespace flashkda::dim64

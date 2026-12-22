@@ -4,7 +4,7 @@
 #include "prepare.cuh"
 #include "scan.cuh"
 
-namespace flashkda::flash64 {
+namespace flashkda::dim64 {
 constexpr int Stages = 4;
 template <int Rows> constexpr int Threads = 32 * (Rows / 16 + 2);
 
@@ -31,11 +31,11 @@ __global__ __launch_bounds__(Threads<Rows>, 4) void scan(Arguments args) {
     else recurrence<Rows, Stages, false>(args, storage, seq, slice);
 }
 
-} // namespace flashkda::flash64
+} // namespace flashkda::dim64
 
-int flashkda::launch_flash64(const ConditionedArguments& a, hggcStream_t stream,
+int flashkda::launch_dim64(const ConditionedArguments& a, hggcStream_t stream,
                              void* workspace, int tiles, float*) {
-    using namespace flash64;
+    using namespace dim64;
     if (!workspace || tiles <= 0 || a.sequences < 1 || a.sequences > 2 ||
             !a.state_fp32 || a.lower_bound != -5.) return -1;
     auto* slots = static_cast<Slot*>(workspace);

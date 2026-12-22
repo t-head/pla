@@ -9,7 +9,7 @@
 #define ACOMPUTE_VERSION 10500
 #include "prefill/flashkdapro/common/tc02/memory.cuh"
 
-namespace flashkda::flash64 {
+namespace flashkda::dim64 {
 
 // One BF16 MMA warp owns a 16x16 tile. Both the Gram products and the
 // recurrence accumulate into FP32 fragments with the same lane mapping.
@@ -39,11 +39,11 @@ struct alignas(256) Slot {
 };
 // The producer requests the next 32 repair flags in one coalesced
 // transaction. The metadata plane occupies the original slot padding.
-static_assert(sizeof(Slot) + sizeof(int) <= Flash64TileBytes);
+static_assert(sizeof(Slot) + sizeof(int) <= Dim64TileBytes);
 template <class T>
 CUTE_DEVICE auto repair_flags(T* slots, int tiles, int heads) {
     using Flag = std::conditional_t<std::is_const_v<T>, const int, int>;
     return reinterpret_cast<Flag*>(slots + int64_t(tiles) * heads);
 }
 static_assert(offsetof(Slot, mqk) == 48 * 64 * sizeof(BF16));
-} // namespace flashkda::flash64
+} // namespace flashkda::dim64

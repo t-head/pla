@@ -75,7 +75,7 @@
 #include "prefill/flashkdapro/common/launch_api.h"
 #include "prefill/flashkdapro/common/conditioned_api.h"
 #include "prefill/flashkdapro/tc02/c16/launch.h"
-#include "prefill/flashkdapro/tc02/flash64/launch.h"
+#include "prefill/flashkdapro/tc02/dim64/launch.h"
 #include <atomic>
 #include "prefill/flashkdapro/common/bt64_workspace_abi.h"
 #include "prefill/flashkdapro/common/runtime_arch.h"
@@ -1849,10 +1849,10 @@ void flashkda_fwd_impl(
         const int tiles = (T_total + 15 * N) / 16;
         const auto bytes = q.options().dtype(torch::kByte);
         auto workspace = torch::empty(
-            {int64_t(flashkda::flash64_workspace_bytes(T_total, H, N))}, bytes);
+            {int64_t(flashkda::dim64_workspace_bytes(T_total, H, N))}, bytes);
         const auto stream = pla::current_stream(q.get_device());
         zero_padded_output(stream);
-        const int error = flashkda::launch_flash64(
+        const int error = flashkda::launch_dim64(
             *conditioned, stream, workspace.data_ptr(), tiles, nullptr);
         TORCH_CHECK(error == int(hggcSuccess), "FlashKDA DK=64 launch failed: ", error);
         return;
@@ -2597,8 +2597,8 @@ void flashkda_fwd(
     torch::Tensor final = final_state_opt.value_or(torch::Tensor());
     torch::Tensor indices = state_indices_opt.value_or(torch::Tensor());
     const torch::Tensor cu = cu_seqlens_opt.value_or(torch::Tensor());
-    const bool flash64 = q.dim() == 3 && q.size(2) == 64;
-    if (flash64) {
+    const bool dim64 = q.dim() == 3 && q.size(2) == 64;
+    if (dim64) {
         TORCH_CHECK(!track_state_opt, "DK=64 does not support state tracking");
         for (const auto* state : {&initial, &final})
             TORCH_CHECK(!state->defined() || state->scalar_type() == torch::kFloat,
@@ -2706,7 +2706,7 @@ void flashkda_fwd(
         conditioned = conditioned_arguments(q, k, v, g, beta, A_log, dt_bias, out,
             scale, lower_bound, initial_state_opt, final_state_opt, cu_seqlens_opt,
             state_indices_opt, /*fla_normalization=*/false);
-        if (!flash64 && !original_repair && !flashkda::conditioned_mma_enabled(*conditioned, 2))
+        if (!dim64 && !original_repair && !flashkda::conditioned_mma_enabled(*conditioned, 2))
             conditioned.reset();
     }
     flashkda_fwd_impl(

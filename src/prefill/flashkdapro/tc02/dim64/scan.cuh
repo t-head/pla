@@ -12,7 +12,7 @@
 #include "flashkda_ppu_util.cuh"
 #include "traits.cuh"
 
-namespace flashkda::flash64 {
+namespace flashkda::dim64 {
 struct Arguments {
     ConditionedArguments desc;
     Slot const *ws;
@@ -351,4 +351,4 @@ CUTE_DEVICE void recurrence(const Arguments& args, Storage<Rows, Stages>& sm, in
     __syncthreads();
 #endif
 }
-} // namespace flashkda::flash64
+} // namespace flashkda::dim64
