@@ -396,8 +396,10 @@ inline void sanity_packed_inputs(
     const int H = check_packed_heads(mixed_qkv, a, b, A_log, dt_bias, out, HV, 128, 128, is_kda);
     c.check(mixed_qkv.scalar_type() == at::kHalf || mixed_qkv.scalar_type() == at::kBFloat16,
             "mixed_qkv dtype must be float16 or bfloat16");
-    for (const auto* t : {&a, &b, &dt_bias, &out})
-        c.check(t->scalar_type() == mixed_qkv.scalar_type(), "QKV/a/b/dt_bias/out dtypes must match");
+    for (const auto* t : {&a, &b, &out})
+        c.check(t->scalar_type() == mixed_qkv.scalar_type(), "QKV/a/b/out dtypes must match");
+    c.check(dt_bias.scalar_type() == mixed_qkv.scalar_type() || dt_bias.scalar_type() == at::kFloat,
+            "dt_bias dtype must match mixed_qkv or be float32");
     c.check(A_log.scalar_type() == at::kFloat || A_log.scalar_type() == at::kHalf ||
             A_log.scalar_type() == at::kBFloat16, "A_log dtype is unsupported");
     c.check(A_log.is_contiguous() && dt_bias.is_contiguous(), "A_log/dt_bias must be contiguous");

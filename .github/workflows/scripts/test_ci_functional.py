@@ -30,9 +30,9 @@ class FunctionalCITests(unittest.TestCase):
 
     def test_inventory_matches_checkin_counts_and_assets(self):
         selected = cases()
-        self.assertEqual(Counter(case.phase for case in selected), {"decode": 38, "prefill": 29})
-        self.assertEqual(len({case.name for case in selected}), 67)
-        for board, prefill_count in (("OAM-810E", 24), ("ZW-M890P", 28)):
+        self.assertEqual(Counter(case.phase for case in selected), {"decode": 38, "prefill": 30})
+        self.assertEqual(len({case.name for case in selected}), 68)
+        for board, prefill_count in (("OAM-810E", 25), ("ZW-M890P", 28)):
             self.assertEqual(Counter(case.phase for case in cases(board)),
                              {"decode": 38, "prefill": prefill_count})
         runner.validate_inventory(selected)
@@ -223,6 +223,10 @@ class FunctionalCITests(unittest.TestCase):
             self.assertNotIn(f"flashkda-{phase}", tc01)
         self.assertIn("flashkda-tc01-auto-cp", tc01)
         self.assertNotIn("flashkda-tc01-auto-cp", tc02)
+        bv32 = next(case for case in cases("OAM-810E") if case.name == "flashkda-tc01-bv32")
+        self.assertNotIn(bv32.name, tc02)
+        self.assertEqual(bv32.argv, ("tests/test_kda_prefill_flashkdapro.py", "--phase=tc01-bv32"))
+        self.assertEqual(bv32.report, "markers")
         for suffix in ("reference", "monolithic-cp", "device-targets"):
             self.assertNotIn(f"flashkda-tc01-{suffix}", tc01 | tc02)
         for name in ("flashkda-default-dispatch", "kda-model-tp-serving-device",

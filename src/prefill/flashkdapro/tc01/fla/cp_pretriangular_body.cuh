@@ -40,15 +40,6 @@ namespace fla_recurrence {
 static_assert(FLA_RECURRENCE_PIPELINE5_AIU && (kBv==16 || kBv==32));
 static_assert(FLA_RECURRENCE_OUTPUT_NATIVE_HISTORY && !FLA_RECURRENCE_PRECOMPUTE_DECAY);
 
-CUTE_DEVICE float load_cp_public_state(
-    void const* initial_state,int state_is_fp32,int slot,int head,int value,int key) {
-  if(!initial_state) return 0.0f;
-  int64_t offset=state_offset(slot,head,value,key);
-  if(state_is_fp32)
-    return load_bf16(round_bf16(static_cast<float const*>(initial_state)[offset]));
-  return load_bf16(static_cast<uint16_t const*>(initial_state)[offset]);
-}
-
 CUTE_DEVICE void store_cp_public_state(
     void* final_state,int state_is_fp32,int slot,int head,int value,int key,float carried) {
   if(!final_state) return;
@@ -58,7 +49,7 @@ CUTE_DEVICE void store_cp_public_state(
   else static_cast<uint16_t*>(final_state)[offset]=rounded;
 }
 
-template<int NtBucket,CpPass Pass,bool SaveEnd=true>
+template<int NtBucket,CpPass Pass,bool SaveEnd=true,class Initial=void>
 CUTE_DEVICE void fused_pretriangular_output_body_pipeline5(
     uint16_t const* qg,uint16_t const* a,uint16_t* output,
     uint16_t const* k,uint16_t const* v,uint16_t const* w,uint16_t* v_new,
@@ -79,38 +70,52 @@ CUTE_DEVICE void fused_pretriangular_output_body_pipeline5(
   int64_t history_base=chunk_offsets[0];
   int slot=segment;
   int public_slot=state_indices ? state_indices[0] : 0;
+  constexpr bool typed=!std::is_void_v<Initial>;
+  const bool fp32=typed ? std::is_same_v<Initial,float> : state_is_fp32!=0;
   float carried[2][kStateOrdinals];
-  CUTE_UNROLL
-  for(int panel=0;panel<2;++panel)
+  // The lane and ordinal contributions to (value,key) are additive.
+  // Keep one base per lane and expose the unrolled offsets as constants.
+  auto public_tile=[&](auto visit) {
+    int64_t base=state_offset(public_slot,head,value_base+recurrence_state_v(tid,0),
+                              recurrence_state_k(tid,0));
     CUTE_UNROLL
-    for(int ordinal=0;ordinal<kStateOrdinals;++ordinal) {
-      int value=recurrence_state_v(tid,ordinal);
-      int key=recurrence_state_k(tid,ordinal);
-      if constexpr(Pass==CpPass::Transition) {
-        carried[panel][ordinal]=(value_base+value==64*panel+key) ? 1.0f : 0.0f;
-      } else if constexpr(Pass==CpPass::Correction) {
-        const int64_t plane=int64_t(segment_count)*FLA_HEADS*128*128;
-        carried[panel][ordinal]=checkpoints[plane+state_offset(
-            segment,head,value_base+value,64*panel+key)];
-      } else if constexpr(Pass==CpPass::LegacyRepair) {
-        carried[panel][ordinal]=ends[state_offset(
-            segment-1,head,value_base+value,64*panel+key)];
-      } else if constexpr(Pass==CpPass::LegacyZero) {
-        carried[panel][ordinal]=segment==0
-            ? __fadd_rn(load_cp_public_state(initial_state,state_is_fp32,public_slot,
-                          head,value_base+value,64*panel+key),0.0f)
-            : 0.0f;
-      } else {
-        // Segment zero directly computes its true output and C[1] from the
-        // public initial state, exactly as the established single-segment path.
-        // Other segments still produce independent zero-seeded outputs/B[i].
-        // Thus ends[0] is C[1], while ends[i>0] retains its B[i] meaning.
-        carried[panel][ordinal]=segment==0
-            ? __fadd_rn(load_cp_public_state(initial_state,state_is_fp32,public_slot,
-                          head,value_base+value,64*panel+key),0.0f)
-            : 0.0f;
+    for(int panel=0;panel<2;++panel)
+      CUTE_UNROLL
+      for(int ordinal=0;ordinal<kStateOrdinals;++ordinal) {
+        int delta=recurrence_state_v(0,ordinal)*kDim+64*panel+recurrence_state_k(0,ordinal);
+        visit(carried[panel][ordinal],base+delta);
       }
+  };
+  if constexpr(Pass==CpPass::Zero || Pass==CpPass::LegacyZero) {
+    // Segment zero consumes the public state. Other segments compute B[i].
+    if(segment!=0 || (!typed && !initial_state)) {
+      public_tile([](float& x,int64_t) { x=0.0f; });
+    } else if(fp32) {
+      public_tile([&](float& x,int64_t offset) {
+        x=__fadd_rn(load_bf16(round_bf16(static_cast<float const*>(initial_state)[offset])),0.0f);
+      });
+    } else {
+      public_tile([&](float& x,int64_t offset) {
+        x=__fadd_rn(load_bf16(static_cast<uint16_t const*>(initial_state)[offset]),0.0f);
+      });
     }
+  } else {
+    CUTE_UNROLL
+    for(int panel=0;panel<2;++panel)
+      CUTE_UNROLL
+      for(int ordinal=0;ordinal<kStateOrdinals;++ordinal) {
+        int value=value_base+recurrence_state_v(tid,ordinal);
+        int key=64*panel+recurrence_state_k(tid,ordinal);
+        if constexpr(Pass==CpPass::Transition) {
+          carried[panel][ordinal]=(value==key) ? 1.0f : 0.0f;
+        } else if constexpr(Pass==CpPass::Correction) {
+          const int64_t plane=int64_t(segment_count)*FLA_HEADS*128*128;
+          carried[panel][ordinal]=checkpoints[plane+state_offset(segment,head,value,key)];
+        } else if constexpr(Pass==CpPass::LegacyRepair) {
+          carried[panel][ordinal]=ends[state_offset(segment-1,head,value,key)];
+        }
+      }
+  }
 
   Mma mma;
   auto thr=mma.get_thread_slice(tid);
@@ -387,11 +392,19 @@ CUTE_DEVICE void fused_pretriangular_output_body_pipeline5(
         float value_at_end=carried[panel][ordinal];
         if constexpr(SaveEnd)
           destination[state_offset(slot,head,value_base+value,64*panel+key)]=value_at_end;
-        if constexpr(Pass==CpPass::Zero)
-          if(segment_count==1)
-            store_cp_public_state(final_state,state_is_fp32,public_slot,head,
-                value_base+value,64*panel+key,value_at_end);
       }
+    if constexpr(Pass==CpPass::Zero) {
+      if(segment_count==1 && final_state) {
+        if(fp32)
+          public_tile([&](float x,int64_t offset) {
+            static_cast<float*>(final_state)[offset]=load_bf16(round_bf16(x));
+          });
+        else
+          public_tile([&](float x,int64_t offset) {
+            static_cast<uint16_t*>(final_state)[offset]=round_bf16(x);
+          });
+      }
+    }
   }
 }
 } // namespace fla_recurrence

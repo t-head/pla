@@ -545,6 +545,7 @@ int main() {
   assert(select_prefill_schedule(4, 3, 4968).packed == PackedPrefill::Bv32);
   assert(select_prefill_schedule(8, 3, 1024).packed == PackedPrefill::Bv16);
   assert(select_prefill_schedule(8, 3, 1025).packed == PackedPrefill::Bv32);
+  assert(select_prefill_schedule(24, 3, 1 + 2048 + 2049).packed == PackedPrefill::Bv32);
   assert(select_prefill_schedule(96, 9, 4096).packed_tokens);
   assert(!select_prefill_schedule(96, 8, 4096).packed_tokens);
   for (int h : {4, 6, 8}) {
@@ -639,6 +640,67 @@ int main() {
             binary = str(Path(directory) / 'cp_policy')
             subprocess.run([compiler, '-std=c++17', '-x', 'c++', '-I', str(SOURCE),
                             '-', '-o', binary], input=source, text=True, check=True)
+            subprocess.run([binary], check=True)
+
+    def test_public_state_tile_matches_recurrence_layout(self):
+        compiler = shutil.which('c++')
+        if not compiler:
+            self.skipTest('requires a C++17 host compiler')
+        recurrence = (SOURCE / 'recurrence.cu').read_text()
+        body = (SOURCE / 'cp_pretriangular_body.cuh').read_text()
+
+        def fragment(text, start, end):
+            begin = text.index(start)
+            return text[begin:text.index(end, begin) + len(end)] + '\n'
+
+        # Run both traversals and compare each register with direct indexing.
+        geometry = fragment(recurrence, 'constexpr int kThreads', ';')
+        geometry += fragment(recurrence, 'constexpr int kStateOrdinals', ';')
+        layout = fragment(recurrence, 'CUTE_HOST_DEVICE int recurrence_state_v(', '\n}')
+        layout += fragment(recurrence, 'CUTE_HOST_DEVICE int recurrence_state_k(', '\n}')
+        offset = fragment(recurrence, 'FLA_HEAD_OFFSET int64_t state_offset(', '\n}')
+        fused = fragment(body, 'auto public_tile', '\n  };')
+        serial = fragment(recurrence, 'auto state_tile', '\n  };')
+        source = r'''
+#include <bitset>
+#include <cassert>
+#include <cstdint>
+#define CUTE_HOST_DEVICE
+#define FLA_HEAD_OFFSET
+#define CUTE_UNROLL
+constexpr int kHeads=24, kDim=128;
+''' + layout + offset + r'''
+template<int kBv, bool Fused> void check() {
+  ''' + geometry + r'''
+  constexpr int public_slot=8192, head=17;  // Exercise offsets above INT32_MAX.
+  constexpr int slot=public_slot;
+  std::bitset<kDim*kDim> seen;
+  for(int value_base=0;value_base<kDim;value_base+=kBv)
+    for(int tid=0;tid<kThreads;++tid) {
+      int64_t carried[2][kStateOrdinals]={};
+      ''' + fused + serial + r'''
+      auto record=[](int64_t& address,int64_t index) { address=index; };
+      if constexpr(Fused) public_tile(record);
+      else state_tile(record);
+      for(int panel=0;panel<2;++panel)
+        for(int ordinal=0;ordinal<kStateOrdinals;++ordinal) {
+          int value=value_base+recurrence_state_v(tid,ordinal);
+          int key=64*panel+recurrence_state_k(tid,ordinal);
+          assert(carried[panel][ordinal]==state_offset(public_slot,head,value,key));
+          seen.set(value*kDim+key);
+        }
+    }
+  assert(seen.all());
+}
+int main() {
+  check<16,true>(); check<32,true>();
+  check<16,false>(); check<32,false>();
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            binary = str(Path(directory) / 'public_state_tile')
+            subprocess.run([compiler, '-std=c++17', '-x', 'c++', '-', '-o', binary],
+                           input=source, text=True, check=True)
             subprocess.run([binary], check=True)
 
     def test_n1_metadata_matches_device_geometry_and_tail(self):

@@ -51,8 +51,8 @@ __global__ void gate_cumsum_bf16_h8_k128_bt64_bs32_aligned_m1_kernel(
     float lower_bound) {
   __shared__ float carry[16 * 32];
   fla_gate::scan<DefaultBound>(input, a_log, bias, output, tokens, cu, indices, n,
-      FLA_CUTE_INT(FLA_DEVICE_HEADS(z)), lower_bound, blockIdx.y, blockIdx.x,
-      blockIdx.z, carry);
+      FLA_CUTE_INT(FLA_DEVICE_HEADS(y)), lower_bound, blockIdx.z, blockIdx.x,
+      blockIdx.y, carry);
 }
 
 }  // namespace fla_glm53_gate_aligned_m1
@@ -66,7 +66,7 @@ hggcError_t launch_fla_gate_cumsum_bf16_h8_aligned_m1(
     int n, int chunks, int heads, float lower_bound,
     hggcStream_t stream) {
   if (chunks == 0) return hggcSuccess;
-  const dim3 grid(4, chunks, heads);
+  const dim3 grid(4, heads, chunks);
   if (lower_bound == -5.0f)
     fla_glm53_gate_aligned_m1::gate_cumsum_bf16_h8_k128_bt64_bs32_aligned_m1_kernel<true>
         <<<grid, 256, 0, stream>>>(static_cast<const __ppu_bfloat16*>(g), a,

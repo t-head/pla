@@ -719,6 +719,9 @@ __global__ void fused_kda_decode_ppu_kernel(
         for (int r = 0; r < 4; ++r) {
           v_new[r] = (v_val[r] - vd[r]) * b_beta;
           int next = task_idx + r + PIPE_STAGES;
+#ifdef __HGGC_ARCH__
+          if (r == 0 && next < TOTAL_TASKS) __ppu_wait_tsmcnt(0);
+#endif
           issue_async_stage(next, next % PIPE_STAGES, next < TOTAL_TASKS);
           cp_async_commit();
         }
@@ -802,7 +805,12 @@ __global__ void fused_kda_decode_ppu_kernel(
       // prefetch the next two H0 stages before the rank-1 update math
       int next_a = task_a + STAGE_NUM;
       int next_b = task_b + STAGE_NUM;
-      issue_async_stage(next_a, next_a % STAGE_NUM, next_a < TOTAL_TASKS);
+      const bool refill_a = next_a < TOTAL_TASKS;
+#ifdef __HGGC_ARCH__
+      // Wait for both reads before reusing either stage, including a single-row tail.
+      if (refill_a) __ppu_wait_tsmcnt(0);
+#endif
+      issue_async_stage(next_a, next_a % STAGE_NUM, refill_a);
       cp_async_commit();
       issue_async_stage(next_b, next_b % STAGE_NUM, next_b < TOTAL_TASKS);
       cp_async_commit();
