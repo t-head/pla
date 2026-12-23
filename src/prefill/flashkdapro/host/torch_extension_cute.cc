@@ -1846,14 +1846,17 @@ void flashkda_fwd_impl(
     // DK=64 shares the public layout and cache contract, with a smaller
     // workspace and a separate dispatch before any square-state kernels.
     if (Dd == 64) {
-        const int tiles = (T_total + 15 * N) / 16;
+        const char* dim64_repair_env = std::getenv("PLA_FLASHKDA_TC02_DIM64_REPAIR");
+        const bool enable_dim64_repair =
+            dim64_repair_env && std::string_view(dim64_repair_env) == "1";
+        const int tiles = flashkda::dim64_tile_count(T_total, N);
         const auto bytes = q.options().dtype(torch::kByte);
         auto workspace = torch::empty(
             {int64_t(flashkda::dim64_workspace_bytes(T_total, H, N))}, bytes);
         const auto stream = pla::current_stream(q.get_device());
         zero_padded_output(stream);
         const int error = flashkda::launch_dim64(
-            *conditioned, stream, workspace.data_ptr(), tiles, nullptr);
+            *conditioned, stream, workspace.data_ptr(), tiles, nullptr, enable_dim64_repair);
         TORCH_CHECK(error == int(hggcSuccess), "FlashKDA DK=64 launch failed: ", error);
         return;
     }
@@ -2514,8 +2517,8 @@ flashkda::ConditionedArguments conditioned_arguments(
     }
     if (dk == 64) {
         TORCH_CHECK(cp_cu_count() == 39 && (h == 4 || h == 8 || h == 16 || h == 32) &&
-                        n <= 2 && t > 0 && t <= INT32_MAX - 30,
-                    "DK=64 requires 39-CU TC02, H=4/8/16/32, N=1/2 and positive T");
+                        n >= 1 && t > 0 && (t + 15 * n) / 16 <= INT32_MAX,
+                    "DK=64 requires 39-CU TC02, H=4/8/16/32, positive N and T");
         TORCH_CHECK(lower_bound == -5.0 && std::isfinite(static_cast<float>(scale)),
                     "DK=64 requires lower_bound=-5 and a finite FP32 scale");
     }

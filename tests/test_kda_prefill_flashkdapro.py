@@ -475,7 +475,7 @@ def case_dim64(rep, heads, lengths, grid=False):
     offsets = [0]
     for length in lengths:
         offsets.append(offsets[-1] + length)
-    tokens = offsets[-1] + (3 if n == 2 and not grid else 0)
+    tokens = offsets[-1] + (3 if n >= 2 and not grid else 0)
     rng = torch.Generator(device="cuda").manual_seed(3127 + heads + n)
 
     def draw(*shape):
@@ -501,13 +501,14 @@ def case_dim64(rep, heads, lengths, grid=False):
         flashkda_fwd(*inputs, zero_state, initial_state=torch.zeros_like(initial))
         assert torch.equal(stateless, zero_state)
     else:
-        pool = draw(3, heads, dv, dk * 2)[..., ::2]
-        indices = torch.tensor([2, 0], device="cuda", dtype=torch.int32)
+        pool = draw(n + 1, heads, dv, dk * 2)[..., ::2]
+        slot_order = [(i + 2) % (n + 1) for i in range(n)]
+        indices = torch.tensor(slot_order, device="cuda", dtype=torch.int32)
         cu = torch.tensor(offsets, device="cuda", dtype=torch.int32)
         before = pool.cpu()
         flashkda_fwd(*inputs, out, cu_seqlens=cu, state_pool=pool, state_indices=indices)
         assert torch.equal(pool[1].cpu(), before[1])
-        before = before[[2, 0]]
+        before = before[slot_order]
         final = pool.index_select(0, indices.long())
         assert torch.count_nonzero(out[offsets[-1]:]).item() == 0
 
@@ -538,6 +539,69 @@ def case_dim64(rep, heads, lengths, grid=False):
                 if not ok:
                     failures.append(f"{name} seq={i} head={h} rel={rel:g} max_abs={absolute:g}")
     rep.info(f"DK={dk} DV={dv} H={heads} lengths={lengths} failures={len(failures)}")
+    return failures
+
+
+def case_dim64_repair(rep, heads, lengths):
+    """Check opt-in DK=64 precision repair on correlated weak-decay inputs."""
+    from pla.prefill.flashkdapro import flashkda_fwd
+
+    dk, dv = 64, 128
+    n = len(lengths)
+    offsets = [0]
+    for length in lengths:
+        offsets.append(offsets[-1] + length)
+    tokens = offsets[-1]
+    rng = torch.Generator(device="cuda").manual_seed(3136 + heads + n)
+
+    def draw(*shape):
+        return torch.randn(*shape, generator=rng, device="cuda", dtype=torch.float32) * .25
+
+    base = draw(1, heads, dk)
+    q = (base + draw(tokens, heads, dk) * .01).bfloat16()
+    k = (base + draw(tokens, heads, dk) * .01).bfloat16()
+    v = draw(tokens, heads, dv).bfloat16()
+    g = torch.full((tokens, heads, dk), -12., device="cuda", dtype=torch.bfloat16)
+    beta = torch.full((tokens, heads), 16., device="cuda", dtype=torch.bfloat16)
+    a_log = torch.zeros(heads, device="cuda", dtype=torch.float32)
+    bias = torch.zeros(heads, dk, device="cuda", dtype=torch.float32)
+    out = torch.empty(tokens, heads, dv, device="cuda", dtype=torch.bfloat16)
+    final = torch.empty(n, heads, dv, dk, device="cuda", dtype=torch.float32)
+    cu = torch.tensor(offsets, device="cuda", dtype=torch.int32) if n > 1 else None
+
+    saved = os.environ.get("PLA_FLASHKDA_TC02_DIM64_REPAIR")
+    os.environ["PLA_FLASHKDA_TC02_DIM64_REPAIR"] = "1"
+    try:
+        flashkda_fwd(q, k, v, g, beta, a_log, bias, out,
+                     scale=dk ** -.5, lower_bound=-5., final_state=final, cu_seqlens=cu)
+    finally:
+        if saved is None:
+            os.environ.pop("PLA_FLASHKDA_TC02_DIM64_REPAIR", None)
+        else:
+            os.environ["PLA_FLASHKDA_TC02_DIM64_REPAIR"] = saved
+
+    q64, k64, v64, g64, b64, a64, bi64 = [x.cpu().double() for x in (q, k, v, g, beta, a_log, bias)]
+    q64 = q64 * torch.rsqrt(q64.square().sum(-1, keepdim=True) + 1e-6) * dk ** -.5
+    k64 = k64 * torch.rsqrt(k64.square().sum(-1, keepdim=True) + 1e-6)
+    decay = (-5 * torch.sigmoid(a64.exp()[:, None] * (g64 + bi64))).exp()
+    weight = b64.sigmoid()
+    expected = torch.zeros_like(v64)
+    state = torch.zeros(n, heads, dv, dk, dtype=torch.float64)
+    failures = []
+    for i, (start, stop) in enumerate(zip(offsets, offsets[1:])):
+        carry = state[i]
+        for t in range(start, stop):
+            carry *= decay[t, :, None, :]
+            delta = (v64[t] - (carry * k64[t, :, None, :]).sum(-1)) * weight[t, :, None]
+            carry += delta[:, :, None] * k64[t, :, None, :]
+            expected[t] = (carry * q64[t, :, None, :]).sum(-1)
+        for h in range(heads):
+            for name, got, want in (("output", out[start:stop, h].cpu(), expected[start:stop, h]),
+                                    ("state", final[i, h].cpu(), state[i, h])):
+                rel, absolute, ok = _master_metrics(got, want)
+                if not ok or (stop > start and rel > 0.01):
+                    failures.append(f"{name} seq={i} head={h} rel={rel:g} max_abs={absolute:g}")
+    rep.info(f"DK={dk} DV={dv} H={heads} repair=1 lengths={lengths} failures={len(failures)}")
     return failures
 
 
@@ -769,10 +833,16 @@ def main():
             for heads in (4, 8, 16, 32):
                 grid = args.phase == "dim64-grid"
                 shapes = ([(t,) * n for n in (1, 2) for t in (4096, 8192, 16384)]
-                          if grid else [(33,), (17, 31), (0, 19)])
+                          + [(2048, 2048, 2048, 2048)]
+                          if grid else [(33,), (17, 31), (0, 19), (17, 0, 31, 5),
+                                      (1, 16, 17, 0, 33, 15, 2, 19)])
                 for lengths in shapes:
                     plan.append((f"dim64_h{heads}_lens{lengths}", case_dim64,
                                  (heads, lengths, grid)))
+            if not grid:
+                for lengths in ((128,), (64, 0, 128, 33)):
+                    plan.append((f"dim64_repair_h8_lens{lengths}", case_dim64_repair,
+                                 (8, lengths)))
         elif args.phase in ("dim64", "dim64-grid"):
             print("ERROR: DK=64 requires a 39-CU TC02", file=sys.stderr)
             return 2
