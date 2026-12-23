@@ -904,6 +904,8 @@ folded_coefficients_fused_csg(
     torch::Tensor q, torch::Tensor k, torch::Tensor beta, torch::Tensor raw_g,
     torch::Tensor cu, torch::Tensor chunks, double scale, bool write_g_cum) {
     if (pla::bypass::enabled()) {
+        if (pla::instrument::show_params()) pla::instrument::dump_metadata("flashqla._folded_coefficients_fused_csg",
+            {{"q", &q}, {"k", &k}, {"beta", &beta}, {"raw_g", &raw_g}, {"cu", &cu}, {"chunks", &chunks}});
         const int H = beta.size(2), Hg = q.size(2), seqs = cu.numel() - 1;
         return {pla::bypass::output({0}, q.options()),
                 pla::bypass::output({1, q.size(1), H, 162}, q.options()),
@@ -1398,6 +1400,14 @@ torch::Tensor prepare_pair_seed_tc02(
     int64_t H, int64_t Hg, int64_t raw_batch_size,
     c10::optional<torch::Tensor> initial_state_opt,
     c10::optional<torch::Tensor> raw_to_cp_opt) {
+    if (pla::bypass::enabled()) {
+        if (pla::instrument::show_params()) pla::instrument::dump_metadata("flashqla._prepare_pair_seed_tc02",
+            {{"k", &k}, {"v", &v}, {"coefficients", &coefficients},
+             {"cu_seqlens", &cu_seqlens}, {"num_warmup_chunks", &num_warmup_chunks}});
+        const int64_t cp_batch = cu_seqlens.numel() - 1;
+        return pla::bypass::output({cp_batch, H, 128, 128},
+                                   k.options().dtype(torch::kFloat32));
+    }
     constexpr int DK = 128, DV = 128;
     TORCH_CHECK(k.is_cuda() && k.scalar_type() == torch::kBFloat16 &&
                 k.dim() == 4 && k.size(0) == 1 && k.size(3) == DK && k.is_contiguous(),
@@ -1911,6 +1921,15 @@ std::vector<torch::Tensor> fused_fwd(
 std::tuple<torch::Tensor, torch::Tensor> cumsum_and_guard_tc02(
     torch::Tensor g, torch::Tensor cu, torch::Tensor chunk_indices,
     torch::Tensor k, torch::Tensor beta, bool include_empty) {
+    if (pla::bypass::enabled()) {
+        if (pla::instrument::show_params()) pla::instrument::dump_metadata("flashqla._cumsum_and_guard_tc02",
+            {{"g", &g}, {"cu_seqlens", &cu}, {"chunk_indices", &chunk_indices},
+             {"k", &k}, {"beta", &beta}});
+        const int64_t seqs = cu.numel() - 1;
+        const int64_t Hg = k.size(2);
+        return {pla::bypass::output(g.sizes(), g.options()),
+                pla::bypass::output({seqs, Hg}, g.options().dtype(torch::kInt32))};
+    }
     TORCH_CHECK(g.is_cuda() && g.dim() == 3 && g.size(0) == 1 &&
                 g.scalar_type() == torch::kFloat && g.is_contiguous(),
                 "cumsum_and_guard_tc02 g must be contiguous FP32 [1,T,H]");
@@ -2268,11 +2287,9 @@ void precision_repair(torch::Tensor q, torch::Tensor k, torch::Tensor v,
     a.scale=scale; a.indexed=indices.has_value();
     a.state_bf16=final && final->scalar_type() == torch::kBFloat16;
     const c10::cuda::CUDAGuard guard(device);
-    bool suffix_shape = false;
-    if (fuse_suffix) {
-        const auto repair_device = logical_device_info(q);
-        suffix_shape = repair_device.compute_capability == 89 && repair_device.num_cu == 39;
-    }
+    const auto repair_device = logical_device_info(q);
+    const bool is_tc02_39 = repair_device.compute_capability == 89 && repair_device.num_cu == 39;
+    const bool suffix_shape = fuse_suffix && is_tc02_39;
     // Opt-in only: the old native entry permits aliases. Preserve its ordered
     // two-launch behavior whenever suffix stores could overlap any reader/state.
     bool suffix_disjoint = false;
@@ -2287,13 +2304,11 @@ void precision_repair(torch::Tensor q, torch::Tensor k, torch::Tensor v,
     TORCH_CHECK(!load_indexed_state || (n == 1 && t > 0 && t <= 3 && final && indices &&
         !snapshot.numel() && !flags && a.fuse_suffix), "invalid tiny indexed repair arguments");
     a.load_indexed_state = load_indexed_state;
-    int repair_block_cap = (a.flags != nullptr) ? 39 : 256;
-    if (staged_tokens == 32 && h == 8 &&
+    int repair_block_cap = (a.flags != nullptr && is_tc02_39) ? 39 : 256;
+    if (is_tc02_39 && staged_tokens == 32 && h == 8 &&
         ((n == 64 && (hg == 2 || hg == 4)) ||
          (hg == 2 && a.live_initial && n >= 40 && n <= 48 && t >= 16384 && t <= 20480))) {
-        const auto n64_device = logical_device_info(q);
-        if (n64_device.compute_capability == 89 && n64_device.num_cu == 39)
-            repair_block_cap = 2048;
+        repair_block_cap = 2048;
     }
     flashqla_precision::launch_repair(a, dtype_tag(q), pla::current_stream(q.get_device()),
                                     repair_block_cap);

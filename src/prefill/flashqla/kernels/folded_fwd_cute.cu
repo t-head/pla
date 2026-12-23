@@ -3499,14 +3499,31 @@ __global__ void __launch_bounds__(128, 2)
   {
     float4 *dst4 = reinterpret_cast<float4 *>(
         corrected + ((int64_t)folded_sequence * H_TPL + folded_head) * state_elems);
-    const float4 *src4 = seed_state ? reinterpret_cast<const float4 *>(seed_state) : nullptr;
-    const float4 z4 = make_float4(0.f, 0.f, 0.f, 0.f);
     const int c4_base = dv_half * 16;
-    CUTE_UNROLL
-    for (int i = 0; i < 16; ++i) {
-      const int r = (threadIdx.x >> 4) + i * 8;
-      const int off4 = r * 32 + c4_base + (threadIdx.x & 15);
-      dst4[off4] = src4 ? src4[off4] : z4;
+    if (!seed_state) {
+      const float4 z4 = make_float4(0.f, 0.f, 0.f, 0.f);
+      CUTE_UNROLL
+      for (int i = 0; i < 16; ++i) {
+        const int r = (threadIdx.x >> 4) + i * 8;
+        const int off4 = r * 32 + c4_base + (threadIdx.x & 15);
+        dst4[off4] = z4;
+      }
+    } else if ((reinterpret_cast<uintptr_t>(seed_state) & 15u) == 0u) {
+      const float4 *src4 = reinterpret_cast<const float4 *>(seed_state);
+      CUTE_UNROLL
+      for (int i = 0; i < 16; ++i) {
+        const int r = (threadIdx.x >> 4) + i * 8;
+        const int off4 = r * 32 + c4_base + (threadIdx.x & 15);
+        dst4[off4] = src4[off4];
+      }
+    } else {
+      CUTE_UNROLL
+      for (int i = 0; i < 16; ++i) {
+        const int r = (threadIdx.x >> 4) + i * 8;
+        const int off4 = r * 32 + c4_base + (threadIdx.x & 15);
+        const float *p = seed_state + (off4 << 2);
+        dst4[off4] = make_float4(p[0], p[1], p[2], p[3]);
+      }
     }
   }
   if constexpr (Mapped) {

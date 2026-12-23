@@ -635,7 +635,7 @@ __global__ void zero_suffix_kernel(Arguments a) {
 }
 
 __device__ __forceinline__ int repair_initial_slot(Arguments a, int seq, bool empty) {
-    if (empty) return -1;
+    if (a.indexed && empty) return -1;
     const int slot = a.indexed ? a.indices[seq] : seq;
     if (slot < 0 || slot >= a.initial_slots) __trap();
     return slot;
