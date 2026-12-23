@@ -44,9 +44,10 @@ FLA only uses the monolithic AOT extension inside the wheel and never compiles a
 a final state only if it asks for one.
 
 Tensors use packed tokens. In addition to DK=DV=128, the 39-CU TC02 supports
-DK=64 and DV=128 with FP32 state, H in {4, 8, 16, 32} and one or two sequences.
-This path uses lower_bound=-5, leaves output gating to the caller and
-does not export track_state. ``cu_seqlens`` is consumed as int32, matching
+DK=64 and DV=128 with FP32 state, H in {4, 8, 16, 32} and arbitrary batch size
+N >= 1. This path uses lower_bound=-5, leaves output gating to the caller,
+defaults precision repair to off (opt in via ``PLA_FLASHKDA_TC02_DIM64_REPAIR=1``)
+and does not export track_state. ``cu_seqlens`` is consumed as int32, matching
 the SGLang/vLLM serving metadata. Legacy int64 offsets remain accepted and are
 converted after an explicit range check.
 
