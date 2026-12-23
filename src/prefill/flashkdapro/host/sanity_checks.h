@@ -52,10 +52,10 @@ inline std::vector<int64_t> sanity_prepare_inputs(
     const torch::Tensor& beta, const torch::Tensor& A_log, const torch::Tensor& dt_bias,
     double scale, double lower_bound,
     const c10::optional<torch::Tensor>& cu_opt,
-    const c10::optional<std::vector<int64_t>>& raw_opt = c10::nullopt) {
+    const c10::optional<std::vector<int64_t>>& raw_opt = c10::nullopt,
+    int dk = 128) {
     check.tensor(q, "q");
-    check.check(q.dim() == 3 && q.size(2) == 128,
-                "q must be [T,H,128]");
+    check.check(q.dim() == 3 && q.size(2) == dk, "q must be [T,H,", dk, "]");
     const int64_t T = q.size(0), H = q.size(1);
     sp::int_extent(check, T, "T");
     sp::int_extent(check, H, "H");
@@ -65,13 +65,13 @@ inline std::vector<int64_t> sanity_prepare_inputs(
         check.check(named.second.sizes() == q.sizes() &&
                         named.second.scalar_type() == torch::kBFloat16 &&
                         flashkda::layout::qkv_native(named.second),
-                    named.first, " must be bf16 [T,H,128] matching q with packed rows "
+                    named.first, " must be bf16 [T,H,DK] matching q with packed rows "
                     "and a 16B-aligned int32 token stride");
     }
     check.tensor(g, "g");
     check.check(g.sizes() == q.sizes() && g.scalar_type() == torch::kBFloat16 &&
                     g.is_contiguous(),
-                "g must be contiguous bf16 [T,H,128] matching q");
+                "g must be contiguous bf16 [T,H,DK] matching q");
     check.tensor(beta, "beta");
     check.check(beta.dim() == 2 && beta.size(0) == T && beta.size(1) == H &&
                     beta.scalar_type() == torch::kBFloat16 &&
@@ -84,8 +84,8 @@ inline std::vector<int64_t> sanity_prepare_inputs(
                     A_log.size(0) == H && A_log.is_contiguous(),
                 "A_log must be contiguous fp32 [H]");
     check.check(dt_bias.scalar_type() == torch::kFloat32 && dt_bias.dim() == 2 &&
-                    dt_bias.size(0) == H && dt_bias.size(1) == 128 && dt_bias.is_contiguous(),
-                "dt_bias must be contiguous fp32 [H,128]");
+                    dt_bias.size(0) == H && dt_bias.size(1) == dk && dt_bias.is_contiguous(),
+                "dt_bias must be contiguous fp32 [H,DK]");
     check.check(std::isfinite(scale) && std::isfinite(static_cast<float>(scale)),
                 "scale must be finite and representable as fp32");
     check.check(std::isfinite(lower_bound) && lower_bound >= -5.0 && lower_bound <= 0.0,
@@ -109,7 +109,8 @@ inline std::vector<int64_t> sanity_prepare_inputs(
 inline void sanity_v(const pla::sanity::Context& check, const torch::Tensor& q,
               const torch::Tensor& v) {
     check.tensor(v, "v");
-    check.check(v.scalar_type() == torch::kBFloat16 && v.sizes() == q.sizes() &&
+    check.check(v.scalar_type() == torch::kBFloat16 && v.dim() == 3 &&
+                    v.size(0) == q.size(0) && v.size(1) == q.size(1) && v.size(2) == 128 &&
                     flashkda::layout::qkv_native(v),
                 "v must be bf16 [T,H,128] matching q with packed rows "
                 "and a 16B-aligned int32 token stride");

@@ -74,6 +74,7 @@
 
 #include "prefill/flashkdapro/common/launch_api.h"
 #include "prefill/flashkdapro/common/conditioned_api.h"
+#include "prefill/flashkdapro/tc02/dim64/launch.h"
 #include "prefill/flashkdapro/common/bt64_workspace_abi.h"
 #include "prefill/flashkdapro/common/runtime_arch.h"
 #include "prefill/flashkdapro/common/strided_inputs.h"
@@ -1647,12 +1648,13 @@ void validate_fwd_sanity(
     const pla::sanity::Context sanity("flashkda_fwd", q);
     if (sanity) {
         sanity_prepare_inputs(sanity, q, k, g, beta, A_log, dt_bias,
-                              scale, lower_bound, cu_seqlens_opt, raw_cu_seqlens_opt);
+                              scale, lower_bound, cu_seqlens_opt, raw_cu_seqlens_opt,
+                              q.dim() == 3 && q.size(2) == 64 ? 64 : 128);
         sanity_v(sanity, q, v);
         sanity.tensor(out, "out");
-        sanity.check(out.scalar_type() == torch::kBFloat16 && out.sizes() == q.sizes() &&
+        sanity.check(out.scalar_type() == torch::kBFloat16 && out.sizes() == v.sizes() &&
                          out.is_contiguous(),
-                     "out must be contiguous bf16 [T,H,128] matching q");
+                     "out must be contiguous bf16 [T,H,128] matching v");
         sanity.check(!sp::overlaps(out, v) && !sp::overlaps(out, beta),
                      "out must not overlap recurrence inputs v/beta");
         const int64_t N = cu_seqlens_opt.has_value() ? cu_seqlens_opt->numel() - 1 : 1;
@@ -1717,7 +1719,8 @@ void flashkda_fwd_impl(
                             initial_state_opt,final_state_opt,cu_seqlens_opt,
                             state_indices_opt,raw_cu_seqlens_opt);
     int T_total = q.size(0), H = q.size(1), Dd = q.size(2);
-    TORCH_CHECK(Dd == 128, "D must be 128");
+    TORCH_CHECK(Dd == 128 || (Dd == 64 && conditioned),
+                "FlashKDA requires DK=128 or TC02 DK=64");
     constexpr int CHUNK = 16;
 
     bool is_varlen = cu_seqlens_opt.has_value();
@@ -1738,15 +1741,15 @@ void flashkda_fwd_impl(
     }
 
     const pla::instrument::PrefillRange profile_range(
-        N, T_total, Dd, Dd, H, H, get_dtype_string(q), true,
+        N, T_total, Dd, 128, H, H, get_dtype_string(q), true,
         is_varlen ? &cu_t : nullptr, static_cast<float>(lower_bound));
 
     TORCH_CHECK(out.is_cuda() && out.dtype() == torch::kBFloat16,
                 "out must be bf16 CUDA");
     TORCH_CHECK(out.is_contiguous(), "out must be contiguous");
     TORCH_CHECK(out.dim() == 3 && out.size(0) == T_total && out.size(1) == H &&
-                    out.size(2) == Dd,
-                "out must be [T_total,H,D] matching q");
+                    out.size(2) == 128,
+                "out must be [T_total,H,128] matching v");
 
     // initial_state / final_state are caller-owned and may each be bf16 or fp32;
     // when both are given their dtypes must match (upstream contract). Neither
@@ -1765,9 +1768,9 @@ void flashkda_fwd_impl(
         TORCH_CHECK(s.dim() == 4
                         && (indexed_state ? s.size(0) >= 1 : s.size(0) == N) &&
                         s.size(1) == H &&
-                        s.size(2) == 128 && s.size(3) == 128,
-                    name, indexed_state ? " must be [slots,H,128,128]"
-                                        : " must be [N,H,128,128]");
+                        s.size(2) == 128 && s.size(3) == Dd,
+                    name, indexed_state ? " must be [slots,H,128,DK]"
+                                        : " must be [N,H,128,DK]");
         if (s.dtype() == torch::kFloat32) state_is_fp32 = true;
     };
     if (has_state_in) check_state(initial_state_opt.value(), "initial_state");
@@ -1824,6 +1827,23 @@ void flashkda_fwd_impl(
                 T_total, H, N, cu, valid_tokens, output_stream);
         }
     };
+    // DK=64 shares the public layout and cache contract, with a smaller
+    // workspace and a separate dispatch before any square-state kernels.
+    if (Dd == 64) {
+        const char* dim64_repair_env = std::getenv("PLA_FLASHKDA_TC02_DIM64_REPAIR");
+        const bool enable_dim64_repair =
+            dim64_repair_env && std::string_view(dim64_repair_env) == "1";
+        const int tiles = flashkda::dim64_tile_count(T_total, N);
+        const auto bytes = q.options().dtype(torch::kByte);
+        auto workspace = torch::empty(
+            {int64_t(flashkda::dim64_workspace_bytes(T_total, H, N))}, bytes);
+        const auto stream = pla::current_stream(q.get_device());
+        zero_padded_output(stream);
+        const int error = flashkda::launch_dim64(
+            *conditioned, stream, workspace.data_ptr(), tiles, nullptr, enable_dim64_repair);
+        TORCH_CHECK(error == int(hggcSuccess), "FlashKDA DK=64 launch failed: ", error);
+        return;
+    }
     if (!track && conditioned && (T_total <= flashkda::KDA_DIRECT_MAX_TOKENS || conditioned->force_direct)) {
         const hggcStream_t direct_stream = pla::current_stream(q.get_device());
         torch::Tensor protected_initial;
@@ -2410,19 +2430,20 @@ flashkda::ConditionedArguments conditioned_arguments(
     c10::optional<torch::Tensor> initial, c10::optional<torch::Tensor> final,
     c10::optional<torch::Tensor> cu, c10::optional<torch::Tensor> indices,
     bool fla_normalization) {
-    TORCH_CHECK(q.is_cuda() && q.dim() == 3 && q.size(2) == 128,
-                "q must be CUDA [T,H,128]");
+    TORCH_CHECK(q.is_cuda() && q.dim() == 3 && (q.size(2) == 128 || q.size(2) == 64),
+                "q must be CUDA [T,H,DK], DK=128 or 64");
     const auto device = q.device();
-    const int64_t t = q.size(0), h = q.size(1);
+    const int64_t t = q.size(0), h = q.size(1), dk = q.size(2);
     TORCH_CHECK(t <= INT32_MAX && h > 0 && h <= INT32_MAX, "invalid KDA dimensions");
     for (const auto* x : {&q, &k, &v})
         TORCH_CHECK(x->device() == device && x->scalar_type() == torch::kBFloat16 &&
-                    flashkda::layout::qkv_native(*x) && x->sizes() == q.sizes(),
-                    "q/k/v must have packed BF16 head rows [T,H,128] on the same device");
+                    flashkda::layout::qkv_native(*x) && x->size(0) == t && x->size(1) == h &&
+                    x->size(2) == (x == &v ? 128 : dk),
+                    "q/k/v must have packed BF16 head rows with matching T and H, DV=128");
     for (const auto* x : {&g, &out})
         TORCH_CHECK(x->device() == device && x->scalar_type() == torch::kBFloat16 &&
-                    x->is_contiguous() && x->sizes() == q.sizes(),
-                    "g/out must be contiguous BF16 [T,H,128] on the same device");
+                    x->is_contiguous() && x->sizes() == (x == &out ? v.sizes() : q.sizes()),
+                    "g/out must be contiguous BF16 matching q/v respectively");
     TORCH_CHECK(beta.device() == device && beta.scalar_type() == torch::kBFloat16 &&
                 beta.dim() == 2 && beta.size(0) == t && beta.size(1) == h &&
                 beta.stride(1) == 1 && beta.stride(0) >= h && beta.stride(0) <= INT32_MAX,
@@ -2432,14 +2453,21 @@ flashkda::ConditionedArguments conditioned_arguments(
                 "A_log must be contiguous FP32 [H]");
     TORCH_CHECK(dt_bias.device() == device && dt_bias.scalar_type() == torch::kFloat &&
                 dt_bias.is_contiguous() && dt_bias.dim() == 2 &&
-                dt_bias.size(0) == h && dt_bias.size(1) == 128,
-                "dt_bias must be contiguous FP32 [H,128]");
+                dt_bias.size(0) == h && dt_bias.size(1) == dk,
+                "dt_bias must be contiguous FP32 [H,DK]");
     int64_t n = 1;
     if (cu) {
         TORCH_CHECK(cu->device() == device && cu->scalar_type() == torch::kInt &&
                     cu->is_contiguous() && cu->dim() == 1 && cu->numel() >= 2,
                     "cu_seqlens must be contiguous int32 [N+1]");
         n = cu->numel() - 1;
+    }
+    if (dk == 64) {
+        TORCH_CHECK(cp_cu_count() == 39 && (h == 4 || h == 8 || h == 16 || h == 32) &&
+                        n >= 1 && t > 0 && (t + 15 * n) / 16 <= INT32_MAX,
+                    "DK=64 requires 39-CU TC02, H=4/8/16/32, positive N and T");
+        TORCH_CHECK(lower_bound == -5.0 && std::isfinite(static_cast<float>(scale)),
+                    "DK=64 requires lower_bound=-5 and a finite FP32 scale");
     }
     TORCH_CHECK(n * h <= INT32_MAX / 32, "conditioned KDA task count overflows int32");
     if (indices) TORCH_CHECK((initial || final) && indices->device() == device &&
@@ -2452,8 +2480,8 @@ flashkda::ConditionedArguments conditioned_arguments(
                     (x.scalar_type() == torch::kFloat || x.scalar_type() == torch::kBFloat16) &&
                     x.size(0) > 0 && (indices || x.size(0) == n) &&
                     x.size(0) <= INT32_MAX && x.size(1) == h &&
-                    x.size(2) == 128 && x.size(3) == 128,
-                    "state must be contiguous BF16/FP32 [slots,H,128,128]");
+                    x.size(2) == 128 && x.size(3) == dk,
+                    "state must be contiguous BF16/FP32 [slots,H,128,DK]");
     }
     TORCH_CHECK(!initial || !final || initial->scalar_type() == final->scalar_type(),
                 "initial_state and final_state must have the same dtype");
@@ -2469,8 +2497,9 @@ flashkda::ConditionedArguments conditioned_arguments(
     a.beta_stride = int(beta.stride(0));
     a.initial_slots = initial ? int(initial->size(0)) : 0;
     a.final_slots = final ? int(final->size(0)) : 0;
-    a.state_fp32 = initial ? initial->scalar_type() == torch::kFloat
-                          : final && final->scalar_type() == torch::kFloat;
+    // DK=64 retains a float carry even for calls without external state.
+    a.state_fp32 = dk == 64 || (initial ? initial->scalar_type() == torch::kFloat
+                                        : final && final->scalar_type() == torch::kFloat);
     a.q_stride = flashkda::layout::token_stride(q);
     a.k_stride = flashkda::layout::token_stride(k);
     a.v_stride = flashkda::layout::token_stride(v);
@@ -2518,6 +2547,13 @@ void flashkda_fwd(
     torch::Tensor final = final_state_opt.value_or(torch::Tensor());
     torch::Tensor indices = state_indices_opt.value_or(torch::Tensor());
     const torch::Tensor cu = cu_seqlens_opt.value_or(torch::Tensor());
+    const bool dim64 = q.dim() == 3 && q.size(2) == 64;
+    if (dim64) {
+        TORCH_CHECK(!track_state_opt, "DK=64 does not support state tracking");
+        for (const auto* state : {&initial, &final})
+            TORCH_CHECK(!state->defined() || state->scalar_type() == torch::kFloat,
+                        "DK=64 requires FP32 states");
+    }
     c10::optional<flashkda::TrackState> track;
     if (track_state_opt) {
         TORCH_CHECK(flashkda::host_runtime::current_architecture() ==
@@ -2620,7 +2656,7 @@ void flashkda_fwd(
         conditioned = conditioned_arguments(q, k, v, g, beta, A_log, dt_bias, out,
             scale, lower_bound, initial_state_opt, final_state_opt, cu_seqlens_opt,
             state_indices_opt, /*fla_normalization=*/false);
-        if (!original_repair && !flashkda::conditioned_mma_enabled(*conditioned, 2))
+        if (!dim64 && !original_repair && !flashkda::conditioned_mma_enabled(*conditioned, 2))
             conditioned.reset();
     }
     flashkda_fwd_impl(
