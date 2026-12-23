@@ -68,7 +68,7 @@
 #endif
 #ifdef FF_BODY_FOLDED
   const int seq_idx = folded_sequence;
-  const int head_idx = blockIdx.y;
+  const int head_idx = folded_head;
 #elif defined(FF_BODY_HEAD_MAJOR)
   const int seq_idx  = blockIdx.y;
   const int head_idx = blockIdx.x;
@@ -167,7 +167,7 @@
 #endif
   const int num_chunks = (seq_len + FF_CS - 1) / FF_CS;
   const int full_chunks = seq_len / FF_CS;  // chunks with actual==FF_CS (no partial)
-#if defined(FF_BODY_INDEXED_TC01)
+#if defined(FF_BODY_INDEXED_TC01) || defined(FF_BODY_FOLDED)
   // The mapped raw-batch slot is CTA-uniform. Reject a malformed private-call
   // map before reading raw_state_indices and before the first CTA barrier.
   if (raw_batch_idx < 0 || raw_batch_idx >= raw_batch_size) return;
@@ -297,7 +297,7 @@
                     (int64_t)head_idx * FF_DK * FF_DV;
 #ifdef FF_BODY_PREPARE
     if (seed_state != nullptr) {
-      folded_seed_state(rHreg, tc_dkdv, dv_base, seed_state);
+      folded_seed_state(rHreg, tc_dkdv, dv_base, seed_state, seed_k_last);
     } else
 #endif
     if constexpr (STATE_BF16) {
@@ -464,7 +464,15 @@
     // The next safe prefetch is deferred to the chunk fence (see loop end).
 
     // ============ PHASE A-tail: g_exp / g_rev / stable g snapshot =========
+#if defined(FF_BODY_FOLDED) && defined(FLASHQLA_ARCH_150)
+    if constexpr (NGRP == 1) {
+      asm volatile("ppu.bar.sync 0, 128;\n" ::: "memory");
+    } else {
+      __syncthreads();
+    }
+#else
     __syncthreads();  // publish AIU-drained chunk data (K/V/Q/A/g/b) to all
+#endif
     if constexpr (FF_PREFETCH_AFTER_DRAIN) {
       // Every thread has finished chunk c-1 at this barrier, and after the
       // drain barrier the register chain only reads shared memory.  Slot
@@ -734,10 +742,14 @@
     // rendezvous.  Each group then overlaps the other group's asymmetric
     // Ag or Pg work with tensor-cell work instead of idling at the barrier.
     constexpr bool ff_early_qk = H_TPL == 12 && Hg_TPL == 4;
+#ifndef FF_BODY_PREPARE
     auto o_acc = fq::make_acc<FF_DVH, FF_CS, MmaO, Element>(l);
+#endif
     auto u_acc = fq::make_acc<FF_DVH, FF_CS, MmaO, Element>(l);
+#ifndef FF_BODY_PREPARE
     if constexpr (ff_early_qk)
       ff_gemm_state_qkB_m4<Element>(h_reg, Q_buf, K_buf, l, o_acc, u_acc);
+#endif
 #endif
 
 #if FF_REG_CHAIN
@@ -771,6 +783,12 @@
     // layouts are identical, so h^T, W^T and Vd^T become the next GEMM's A
     // fragments with lane-local packing and no cross-lane shuffle.
 
+#ifdef FF_BODY_PREPARE
+#if !(defined(FLASHQLA_ARCH_150) && defined(FF_VD_INPLACE))
+    auto u_acc = fq::make_acc<FF_DVH, FF_CS, MmaO, Element>(l);
+#endif
+    folded_state_hk_m4<Element>(h_reg, K_buf, l, u_acc);
+#else
 #if defined(FLASHQLA_ARCH_150) && defined(FF_VD_INPLACE)
     if constexpr (ff_early_qk) {
     } else
@@ -779,10 +797,24 @@
     auto u_acc = fq::make_acc<FF_DVH, FF_CS, MmaO, Element>(l);
 #endif
     {
+#ifdef FF_BODY_FOLDED
+    if constexpr (H_TPL == 32) {
+      ff_gemm_state_qkB_m4<Element>(h_reg, Q_buf, K_buf, l, o_acc, u_acc);
+    } else
+#endif
+    {
     // Register h^T -> architecture-native A fragments, one tile at a time.
     uint32_t h_a_regs[FF_DK / 16][1][4];
     CUTE_UNROLL
     for (int kt = 0; kt < FF_DK / 16; ++kt) {
+#if defined(FF_BODY_FOLDED) && defined(FLASHQLA_ARCH_150)
+      CUTE_UNROLL
+      for (int i = 0; i < 4; ++i) {
+        const __ppu_bfloat162 bp = PLA_FLOATS2BF162_RN(
+            rHreg(2 * i, 0, kt), rHreg(2 * i + 1, 0, kt));
+        h_a_regs[kt][0][i] = *reinterpret_cast<const uint32_t*>(&bp);
+      }
+#else
       CUTE_UNROLL
       uint32_t h_c_regs[4];
       for (int i = 0; i < 4; ++i) {
@@ -793,16 +825,90 @@
         h_c_regs[i] = fq::pack_b16x2_u32(lo, hi);
       }
       fq::cfrag_to_afrag_mma_u32<Element>(h_c_regs, h_a_regs[kt][0], l & 31);
+#endif
     }
 
     // ---- GEMM3^T/GEMM1^T: O_int^T = h^T@Q^T, U^T = h^T@K^T ----
-#ifdef FF_BODY_PREPARE
-    folded_hk_m4<Element>(h_a_regs, K_buf, l, u_acc);
-#else
     ff_gemm_regA_qkB_m4<Element>(
         h_a_regs, Q_buf, K_buf, l, o_acc, u_acc);
-#endif
     }
+    }
+#endif
+#if defined(FF_BODY_FOLDED) && defined(FLASHQLA_ARCH_150)
+    // Load the 4 lane-owned g_exp pairs once via float2 (tsm.ld.b32x2) and reuse
+    // them across both rO scaling and W = V - g_exp*U.
+    const int g_cs0 = 2 * (l & 3);
+    const float2 g_e00 = *reinterpret_cast<const float2*>(&g_exp[g_cs0]);
+    const float2 g_e01 = *reinterpret_cast<const float2*>(&g_exp[g_cs0 + 8]);
+    const float2 g_e10 = *reinterpret_cast<const float2*>(&g_exp[g_cs0 + 16]);
+    const float2 g_e11 = *reinterpret_cast<const float2*>(&g_exp[g_cs0 + 24]);
+#ifndef FF_BODY_PREPARE
+    {
+      auto rO = cute::recast<float>(o_acc);
+      const float gs00x = scale * g_e00.x, gs00y = scale * g_e00.y;
+      const float gs01x = scale * g_e01.x, gs01y = scale * g_e01.y;
+      const float gs10x = scale * g_e10.x, gs10y = scale * g_e10.y;
+      const float gs11x = scale * g_e11.x, gs11y = scale * g_e11.y;
+      rO(0, 0, 0) *= gs00x; rO(1, 0, 0) *= gs00y;
+      rO(2, 0, 0) *= gs00x; rO(3, 0, 0) *= gs00y;
+      rO(4, 0, 0) *= gs01x; rO(5, 0, 0) *= gs01y;
+      rO(6, 0, 0) *= gs01x; rO(7, 0, 0) *= gs01y;
+      rO(0, 0, 1) *= gs10x; rO(1, 0, 1) *= gs10y;
+      rO(2, 0, 1) *= gs10x; rO(3, 0, 1) *= gs10y;
+      rO(4, 0, 1) *= gs11x; rO(5, 0, 1) *= gs11y;
+      rO(6, 0, 1) *= gs11x; rO(7, 0, 1) *= gs11y;
+    }
+#endif
+    // Load swizzled V^T [DV16, CS32] directly into tc02 C/A-fragment registers
+    // with zero bank conflicts (2x tsm.ld.swzl.b32x4.trans1 instead of 16x tsm.ld.b16).
+    uint32_t w_a_regs[FF_CS / 16][1][4];
+    {
+      auto rU = cute::recast<float>(u_acc);
+      uint32_t v_regs[2][4];
+      if (!compute_mt) {
+        using TsmV = cute::PPU0015_TSM_LD_SWZL<
+            typename fq::ElementTraits<Element>::CuteType, 32, 32,
+            /*Swap=*/false, /*Trans=*/true, /*InstNum=*/1>;
+        const int w_in_grp = l >> 5;
+        const int v_cube = (FF_VBASE / 32) + (w_in_grp >> 1);
+        const int v_col_in_cube = (w_in_grp & 1) * 16;
+        CUTE_UNROLL
+        for (int kt = 0; kt < 2; ++kt) {
+          TsmV::copy(reinterpret_cast<int*>(v_regs[kt]),
+                     reinterpret_cast<void*>(fq::ff_swzl_read_base<Element>(V_buf)),
+                     kt * 16, v_col_in_cube, 0, v_cube);
+        }
+      }
+      CUTE_UNROLL
+      for (int kt = 0; kt < 2; ++kt) {
+        const float2 g_lo = (kt == 0) ? g_e00 : g_e10;
+        const float2 g_hi = (kt == 0) ? g_e01 : g_e11;
+        CUTE_UNROLL
+        for (int i = 0; i < 4; ++i) {
+          const float2 gv = (i < 2) ? g_lo : g_hi;
+          float w0, w1;
+          if constexpr (FF_PREPARE_MODE) {
+            if (compute_mt) {
+              w0 = -gv.x * rU(2 * i, 0, kt);
+              w1 = -gv.y * rU(2 * i + 1, 0, kt);
+            } else {
+              const float2 vf = PLA_BF1622FLOAT2(
+                  *reinterpret_cast<const __ppu_bfloat162*>(&v_regs[kt][i]));
+              w0 = vf.x - gv.x * rU(2 * i, 0, kt);
+              w1 = vf.y - gv.y * rU(2 * i + 1, 0, kt);
+            }
+          } else {
+            const float2 vf = PLA_BF1622FLOAT2(
+                *reinterpret_cast<const __ppu_bfloat162*>(&v_regs[kt][i]));
+            w0 = vf.x - gv.x * rU(2 * i, 0, kt);
+            w1 = vf.y - gv.y * rU(2 * i + 1, 0, kt);
+          }
+          const __ppu_bfloat162 wp = PLA_FLOATS2BF162_RN(w0, w1);
+          w_a_regs[kt][0][i] = *reinterpret_cast<const uint32_t*>(&wp);
+        }
+      }
+    }
+#else
 #ifndef FF_BODY_PREPARE
     auto rO = cute::recast<float>(o_acc);
     CUTE_UNROLL
@@ -867,6 +973,7 @@
         fq::cfrag_to_afrag_mma_u32<Element>(w_c_regs, w_a_regs[kt][0], l & 31);
       }
     }
+#endif
 
     // ---- GEMM2^T: Vd^T = W^T @ Ag^T ----
     // With TN MMA semantics Ag is a natural [N=CS,K=CS] B view; using a
@@ -975,7 +1082,12 @@
       }
     }
 #ifdef FF_BODY_FOLDED
-    folded_update<Element, FF_PREPARE_MODE>(w_a_regs, A_buf, l, gid, h_reg, o_acc);
+#ifdef FF_BODY_PREPARE
+    int dummy_o = 0;
+    folded_update<Element, true>(w_a_regs, A_buf, l, gid, h_reg, dummy_o);
+#else
+    folded_update<Element, false>(w_a_regs, A_buf, l, gid, h_reg, o_acc);
+#endif
 #else
     if constexpr (FF_REUSE_VD) {
       ff_gemm_regA_ktB_m4_acc<Element>(vd_a_regs, K_buf, l, h_reg);
@@ -995,8 +1107,13 @@
     if (chunk_start >= output_start) {
       Element* O_ptr = o + (int64_t)chunk_start * H * FF_DV
                        + head_idx * FF_DV;
+#if defined(FF_BODY_FOLDED) && defined(FLASHQLA_ARCH_150)
+      folded_store_ot_direct<Element>(
+          o_acc, O_ptr, (int64_t)H * FF_DV, dv_base, l, actual);
+#else
       ff_store_ot_register_direct<Element>(
           o_acc, O_ptr, (int64_t)H * FF_DV, dv_base, l, actual);
+#endif
     }
 #endif
 #else
@@ -1498,28 +1615,42 @@
   }
 #endif
 #else
-  if (!is_aux && need_store_ht &&
-      (ht_out != nullptr || raw_state != nullptr)) {
-    int64_t hbase = (int64_t)raw_batch_idx * H * FF_DK * FF_DV +
-                    (int64_t)head_idx * FF_DK * FF_DV;
-    CUTE_UNROLL
-    for (int m = 0; m < cute::size<1>(tc_dkdv); ++m) {
+  if (!is_aux && need_store_ht) {
+    if (raw_state != nullptr) {
       CUTE_UNROLL
-      for (int n = 0; n < cute::size<2>(tc_dkdv); ++n) {
+      for (int m = 0; m < cute::size<1>(tc_dkdv); ++m) {
         CUTE_UNROLL
-        for (int vv = 0; vv < cute::size<0>(tc_dkdv); ++vv) {
-          auto crd = tc_dkdv(vv, m, n);
+        for (int n = 0; n < cute::size<2>(tc_dkdv); ++n) {
+          CUTE_UNROLL
+          for (int vv = 0; vv < cute::size<0>(tc_dkdv); ++vv) {
+            auto crd = tc_dkdv(vv, m, n);
 #if FF_REG_CHAIN
-          int dv = cute::get<0>(crd), dk = cute::get<1>(crd);
+            int dv = cute::get<0>(crd), dk = cute::get<1>(crd);
 #else
-          int dk = cute::get<0>(crd), dv = cute::get<1>(crd);
+            int dk = cute::get<0>(crd), dv = cute::get<1>(crd);
 #endif
-          if (raw_state != nullptr) {
             const int64_t raw_off =
                 ((int64_t)raw_state_idx * H + head_idx) * FF_DV * FF_DK +
                 (int64_t)(dv_base + dv) * FF_DK + dk;
             fq::state_from_f32(raw_state[raw_off], rHreg(vv, m, n));
-          } else {
+          }
+        }
+      }
+    } else if (ht_out != nullptr) {
+      int64_t hbase = (int64_t)raw_batch_idx * H * FF_DK * FF_DV +
+                      (int64_t)head_idx * FF_DK * FF_DV;
+      CUTE_UNROLL
+      for (int m = 0; m < cute::size<1>(tc_dkdv); ++m) {
+        CUTE_UNROLL
+        for (int n = 0; n < cute::size<2>(tc_dkdv); ++n) {
+          CUTE_UNROLL
+          for (int vv = 0; vv < cute::size<0>(tc_dkdv); ++vv) {
+            auto crd = tc_dkdv(vv, m, n);
+#if FF_REG_CHAIN
+            int dv = cute::get<0>(crd), dk = cute::get<1>(crd);
+#else
+            int dk = cute::get<0>(crd), dv = cute::get<1>(crd);
+#endif
             fq::state_from_f32(ht_out[hbase + dk * FF_DV + dv_base + dv],
                                rHreg(vv, m, n));
           }

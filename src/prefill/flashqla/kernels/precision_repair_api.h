@@ -35,5 +35,14 @@ void launch_guard(const void* k, const int32_t* cu, int32_t* flags,
                   int tokens, int key_heads, int sequences, int dtype_tag,
                   bool include_empty, hggcStream_t stream,
                   const float* beta = nullptr, int heads = 0, bool allow_parallel = false);
+void launch_guard_coalesced_tc02(const void* k, const int32_t* cu, int32_t* flags,
+                  int tokens, int key_heads, int sequences, int dtype_tag,
+                  bool include_empty, hggcStream_t stream,
+                  const float* beta = nullptr, int heads = 0);
+void launch_cumsum_and_guard_tc02(
+    const float* g, const int32_t* cu, const int32_t* chunk_indices,
+    float* g_cum, const void* k, const float* beta, int32_t* flags,
+    int num_chunks, int tokens, int heads, int key_heads, int sequences,
+    bool include_empty, hggcStream_t stream);
 void launch_repair(Arguments args, int dtype_tag, hggcStream_t stream, int block_cap = 256);
 }  // namespace flashqla_precision

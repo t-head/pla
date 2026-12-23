@@ -144,19 +144,26 @@ void launch_chunk_local_cumsum_qk_norm_gated_cute(
 // established stages. Coefficients are an optional internal workspace.
 void launch_folded_coefficients_cute(const void*, const void*, void*, const float*,
     const float*, void*, const int*, const int*, int, int, int, int, float, bool, hggcStream_t);
+void launch_folded_coefficients_fused_csg_cute(const void*, const void*, const float*,
+    const float*, void*, const int*, const int*, int, int, int, int, int, float,
+    float*, int32_t*, hggcStream_t);
 void launch_folded_prepare_h_cute(const void*, const void*, const void*, const int*,
     const int*, void*, void*, int, int, int, int, int64_t, bool, hggcStream_t,
-    const float*, const int*, float*);
+    const float*, const int*, float*, bool);
+void launch_folded_pair_seed_cute(const void*, const void*, const void*, const int*,
+    const int*, int, int, int, int, int64_t, const float*, float*, hggcStream_t,
+    int, const int*);
 void launch_folded_fwd_cute(void*, const void*, const void*, const void*, const void*,
-    const int*, const int*, const int*, const float*, float*, const int*, int, int, int,
-    int, int, int, int64_t, float, const int*, hggcStream_t);
+    const int*, const int*, const int*, const float*, void*, float*, const int*, int, int, int,
+    int, int, int, int64_t, float, const int*, int, const float*, const float*, const float*,
+    hggcStream_t);
 void launch_gdn_folded_gated_scan(const void*, const void*, const float*, const float*,
     const int*, const int*, float*, float*, const void*, const void*, void*, void*, int,
     int, int, int, int64_t, int64_t, int64_t, int64_t, hggcStream_t);
 void launch_gdn_correct_native(void*, const void*, const void*, const void*,
-    const signed char*, const int*, const int*, int, int, int, int, hggcStream_t, bool);
+    const signed char*, const int*, const int*, int, int, int, int, hggcStream_t, bool, bool);
 void launch_folded_correct_fp32(void*, const void*, const void*, const void*,
-    const signed char*, const int*, const int*, int, int, hggcStream_t, bool);
+    const signed char*, const int*, const int*, int, int, hggcStream_t, bool, bool);
 
 namespace {
 
@@ -841,11 +848,12 @@ void check_folded_coefficients(torch::Tensor const& reference, torch::Tensor con
 }
 
 std::tuple<torch::Tensor, torch::Tensor> folded_coefficients(torch::Tensor q, torch::Tensor k,
-    torch::Tensor beta, torch::Tensor g, torch::Tensor cu, torch::Tensor chunks, double scale, bool precise) {
+    torch::Tensor beta, torch::Tensor g, torch::Tensor cu, torch::Tensor chunks, double scale, bool precise, bool write_a = true) {
     if (pla::bypass::enabled()) {
         if (pla::instrument::show_params()) pla::instrument::dump_metadata("flashqla.folded_coefficients",
             {{"q", &q}, {"k", &k}, {"beta", &beta}, {"g", &g}, {"cu", &cu}, {"chunks", &chunks}});
-        return {pla::bypass::output({1, q.size(1), beta.size(2), 32}, q.options()),
+        return {write_a ? pla::bypass::output({1, q.size(1), beta.size(2), 32}, q.options())
+                        : pla::bypass::output({0}, q.options()),
                 pla::bypass::output({1, q.size(1), beta.size(2), 162}, q.options())};
     }
     TORCH_CHECK(q.is_cuda() && q.dim() == 4 && q.size(0) == 1 && q.size(3) == 128 &&
@@ -855,7 +863,7 @@ std::tuple<torch::Tensor, torch::Tensor> folded_coefficients(torch::Tensor q, to
     check_same_b16_dtype(q, k, "k");
     TORCH_CHECK(beta.dim() == 3 && beta.size(2) > 0, "beta must be [1,T,H]");
     const int H = beta.size(2), Hg = q.size(2);
-    TORCH_CHECK(Hg > 0 && H % Hg == 0 && (precise || (H == 24 && Hg == 8)),
+    TORCH_CHECK(Hg > 0 && H % Hg == 0,
                 "unsupported folded coefficient head configuration");
     for (const auto& tensor : {beta, g}) {
         check_same_cuda_device(q, tensor, "gate");
@@ -872,14 +880,78 @@ std::tuple<torch::Tensor, torch::Tensor> folded_coefficients(torch::Tensor q, to
                 chunks.size(1) == 2, "invalid folded sequence metadata");
     at::cuda::CUDAGuard device_guard(q.device());
     // SoA storage: BF16 R[H,T,128], BF16 M[H,T,32], FP32 decay[H,T].
-    auto a = torch::empty({1, q.size(1), H, 32}, q.options());
+    const char* fg_env = std::getenv("PLA_FOLDED_FUSED_G128");
+    const char* wph_env = std::getenv("PLA_FOLDED_WPH_COEFF");
+    const bool use_wph = !(wph_env && wph_env[0] == '0');
+    const int ratio_fg = H / Hg;
+    const bool use_fg = !(fg_env && fg_env[0] == '0') &&
+        ((ratio_fg % 4 == 0) || (ratio_fg % 3 == 0) || (use_wph && (ratio_fg % 2 == 0)));
+    const bool need_a_buf = write_a || (!precise && H != Hg && !use_fg);
+    auto a = need_a_buf ? torch::empty({1, q.size(1), H, 32}, q.options())
+                        : torch::empty({0}, q.options());
     auto coefficients = torch::empty({1, q.size(1), H, 162}, q.options());
     check_folded_coefficients(q, coefficients, H);
-    launch_folded_coefficients_cute(q.data_ptr(), k.data_ptr(), a.data_ptr(),
+    launch_folded_coefficients_cute(q.data_ptr(), k.data_ptr(),
+        need_a_buf ? a.data_ptr() : nullptr,
         beta.data_ptr<float>(), g.data_ptr<float>(), coefficients.data_ptr(), cu.data_ptr<int>(),
         cu.numel() == 2 ? nullptr : chunks.data_ptr<int>(), chunks.size(0),
         q.size(1), H, Hg, (float)scale, precise, pla::current_stream());
     return {a, coefficients};
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+folded_coefficients_fused_csg(
+    torch::Tensor q, torch::Tensor k, torch::Tensor beta, torch::Tensor raw_g,
+    torch::Tensor cu, torch::Tensor chunks, double scale, bool write_g_cum) {
+    if (pla::bypass::enabled()) {
+        if (pla::instrument::show_params()) pla::instrument::dump_metadata("flashqla._folded_coefficients_fused_csg",
+            {{"q", &q}, {"k", &k}, {"beta", &beta}, {"raw_g", &raw_g}, {"cu", &cu}, {"chunks", &chunks}});
+        const int H = beta.size(2), Hg = q.size(2), seqs = cu.numel() - 1;
+        return {pla::bypass::output({0}, q.options()),
+                pla::bypass::output({1, q.size(1), H, 162}, q.options()),
+                write_g_cum ? pla::bypass::output(raw_g.sizes(), raw_g.options())
+                            : pla::bypass::output({0}, raw_g.options()),
+                pla::bypass::output({seqs, Hg}, q.options().dtype(torch::kInt32))};
+    }
+    TORCH_CHECK(q.is_cuda() && q.dim() == 4 && q.size(0) == 1 && q.size(3) == 128 &&
+                q.is_contiguous() && q.sizes() == k.sizes() && k.is_contiguous() &&
+                q.scalar_type() == torch::kBFloat16,
+                "fused csg folded coefficients require contiguous BF16 [1,T,Hg,128] q/k");
+    check_same_cuda_device(q, k, "k");
+    check_same_b16_dtype(q, k, "k");
+    TORCH_CHECK(beta.dim() == 3 && beta.size(2) > 0, "beta must be [1,T,H]");
+    const int H = beta.size(2), Hg = q.size(2);
+    TORCH_CHECK(Hg > 0 && H % Hg == 0, "unsupported folded coefficient head configuration");
+    for (const auto& tensor : {beta, raw_g}) {
+        check_same_cuda_device(q, tensor, "gate");
+        TORCH_CHECK(tensor.dtype() == torch::kFloat32 && tensor.is_contiguous() &&
+                    tensor.dim() == 3 && tensor.size(0) == 1 && tensor.size(1) == q.size(1) &&
+                    tensor.size(2) == H, "g/beta must be contiguous FP32 [1,T,H]");
+    }
+    for (const auto& tensor : {cu, chunks}) {
+        check_same_cuda_device(q, tensor, "metadata");
+        TORCH_CHECK(tensor.dtype() == torch::kInt32 && tensor.is_contiguous(),
+                    "folded metadata must be contiguous int32");
+    }
+    TORCH_CHECK(cu.dim() == 1 && cu.numel() >= 2 && chunks.dim() == 2 &&
+                chunks.size(1) == 2, "invalid folded sequence metadata");
+    at::cuda::CUDAGuard device_guard(q.device());
+    const int sequences = static_cast<int>(cu.numel() - 1);
+    auto a = torch::empty({0}, q.options());
+    auto coefficients = torch::empty({1, q.size(1), H, 162}, q.options());
+    auto g_cum = write_g_cum ? torch::empty_like(raw_g)
+                             : torch::empty({0}, raw_g.options());
+    auto flags = torch::empty({sequences, Hg}, q.options().dtype(torch::kInt32));
+    check_folded_coefficients(q, coefficients, H);
+    launch_folded_coefficients_fused_csg_cute(
+        q.data_ptr(), k.data_ptr(), beta.data_ptr<float>(), raw_g.data_ptr<float>(),
+        coefficients.data_ptr(), cu.data_ptr<int>(),
+        cu.numel() == 2 ? nullptr : chunks.data_ptr<int>(),
+        static_cast<int>(chunks.size(0)), static_cast<int>(q.size(1)),
+        H, Hg, sequences, static_cast<float>(scale),
+        write_g_cum ? g_cum.data_ptr<float>() : nullptr,
+        flags.data_ptr<int32_t>(), pla::current_stream());
+    return {a, coefficients, g_cum, flags};
 }
 
 // correct_h0: affine-semigroup recurrence over CP segments. Returns cp_h0
@@ -970,10 +1042,10 @@ torch::Tensor correct_h0_impl(
                               : torch::empty({cp_batch, H, DK, DV}, opt_f);
     if (seeded_cp_h0) {
         TORCH_CHECK(folded &&
-                    (ht_buffer.dtype() == torch::kBFloat16 || ht_buffer.dtype() == torch::kFloat32) &&
-                    H == 24 && raw_h0_indices_opt && raw_batch_size == 1 &&
-                    cp_batch >= 2 && !out_bf16,
-                    "seeded correction requires a split indexed FP32 sequence");
+                    (ht_buffer.dtype() == torch::kBFloat16 ||
+                     (ht_buffer.dtype() == torch::kFloat32 && H == 24 && raw_h0_indices_opt)) &&
+                    raw_batch_size == 1 && cp_batch >= 2 && !out_bf16,
+                    "seeded correction requires a split folded FP32 sequence");
         check_same_cuda_device(ht_buffer, cp_h0, "seeded_cp_h0");
         TORCH_CHECK(cp_h0.dtype() == torch::kFloat32 && cp_h0.is_contiguous() &&
                     cp_h0.sizes() == ht_buffer.sizes(),
@@ -1038,20 +1110,22 @@ torch::Tensor correct_h0_impl(
         }
         if (folded) {
             TORCH_CHECK((ht_buffer.dtype() == torch::kFloat32 || ht_buffer.dtype() == torch::kBFloat16) &&
-                        raw_h0.dtype() == torch::kFloat32 && raw_h0_k_last &&
-                        raw_h0_indices_ptr && !out_bf16 && device.compute_capability == 89,
-                        "folded correction requires an indexed M890P FP32 state pool");
+                        raw_h0.dtype() == torch::kFloat32 && !out_bf16 &&
+                        device.compute_capability == 89 &&
+                        (!seeded_cp_h0.has_value() || ht_buffer.dtype() == torch::kBFloat16 ||
+                         (raw_h0_k_last && raw_h0_indices_ptr)),
+                        "folded correction requires M890P FP32 state input");
             if (ht_buffer.dtype() == torch::kFloat32) {
                 launch_folded_correct_fp32(cp_h0.data_ptr(), raw_h0.data_ptr(),
                     ht_buffer.data_ptr(), mt_buffer.data_ptr(), fb,
                     seq_map_r2c.data_ptr<int>(), raw_h0_indices_ptr,
-                    (int)raw_batch_size, H, stream, seeded_cp_h0.has_value());
+                    (int)raw_batch_size, H, stream, seeded_cp_h0.has_value(), raw_h0_k_last);
             } else {
                 launch_gdn_correct_native(cp_h0.data_ptr(), raw_h0.data_ptr(),
                     ht_buffer.data_ptr(), mt_buffer.data_ptr(), fb,
                     seq_map_r2c.data_ptr<int>(), raw_h0_indices_ptr,
                     cp_batch, (int)raw_batch_size, H, device.index, stream,
-                    seeded_cp_h0.has_value());
+                    seeded_cp_h0.has_value(), raw_h0_k_last);
             }
         } else launch_correct_h0_raw_cute(
             cp_h0.data_ptr(), raw_h0.data_ptr(),
@@ -1061,6 +1135,23 @@ torch::Tensor correct_h0_impl(
             raw_h0.dtype() == torch::kBFloat16, out_bf16,
             dtype_tag(ht_buffer), device.index, device.num_cu,
             device.compute_capability, precision_flags, static_cast<int>(key_heads), stream);
+    } else if (folded) {
+        TORCH_CHECK((ht_buffer.dtype() == torch::kFloat32 || ht_buffer.dtype() == torch::kBFloat16) &&
+                    !out_bf16 && (!seeded_cp_h0.has_value() || ht_buffer.dtype() == torch::kBFloat16) &&
+                    device.compute_capability == 89,
+                    "folded correction requires M890P FP32 output");
+        if (ht_buffer.dtype() == torch::kFloat32) {
+            launch_folded_correct_fp32(cp_h0.data_ptr(), nullptr,
+                ht_buffer.data_ptr(), mt_buffer.data_ptr(), fb,
+                seq_map_r2c.data_ptr<int>(), nullptr,
+                (int)raw_batch_size, H, stream, false, false);
+        } else {
+            launch_gdn_correct_native(cp_h0.data_ptr(), nullptr,
+                ht_buffer.data_ptr(), mt_buffer.data_ptr(), fb,
+                seq_map_r2c.data_ptr<int>(), nullptr,
+                cp_batch, (int)raw_batch_size, H, device.index, stream,
+                seeded_cp_h0.has_value(), false);
+        }
     } else {
         launch_correct_h0_no_raw_cute(
             cp_h0.data_ptr(),
@@ -1143,7 +1234,8 @@ std::vector<torch::Tensor> prepare_h_impl(
         sanity.check(Hg > 0 && H % Hg == 0, "H must be divisible by positive Hg");
         sanity_feature(sanity, k, "k", k.size(1), Hg, 128);
         sanity_feature(sanity, v, "v", k.size(1), H, 128, true);
-        sanity_feature(sanity, a, "a", k.size(1), H, 32);
+        if (!(coefficients_opt.has_value() && a.numel() == 0))
+            sanity_feature(sanity, a, "a", k.size(1), H, 32);
         sanity_gate(sanity, g, "g", k.size(1), H);
         sanity_gate(sanity, beta, "beta", k.size(1), H);
         const auto cu = sp::offsets(sanity, cu_seqlens, k.size(1));
@@ -1198,23 +1290,30 @@ std::vector<torch::Tensor> prepare_h_impl(
     auto mt = torch::empty({batch_size * (int)H, DK, DK}, opt_e);
 
     if (seeded_cp_h0) {
-        TORCH_CHECK(coefficients_opt && H == 24 && Hg == 8 &&
-                    initial_pool && first_slot && batch_size >= 2,
-                    "seeded prepare requires a short folded 24/8 sequence");
+        TORCH_CHECK(coefficients_opt && batch_size >= 2,
+                    "seeded prepare requires folded coefficients and >=2 segments");
         check_same_cuda_device(k, *seeded_cp_h0, "seeded_cp_h0");
-        check_same_cuda_device(k, *initial_pool, "initial_pool");
-        check_same_cuda_device(k, *first_slot, "first_slot");
         TORCH_CHECK(seeded_cp_h0->dtype() == torch::kFloat32 &&
                     seeded_cp_h0->is_contiguous() &&
                     seeded_cp_h0->sizes() == at::IntArrayRef({batch_size, H, DK, DV}),
                     "seeded_cp_h0 must be contiguous FP32 [segments,H,128,128]");
-        TORCH_CHECK(initial_pool->dtype() == torch::kFloat32 &&
-                    initial_pool->is_contiguous() && initial_pool->dim() == 4 &&
-                    initial_pool->size(0) > 0 && initial_pool->size(1) == H &&
-                    initial_pool->size(2) == DV && initial_pool->size(3) == DK &&
-                    first_slot->dtype() == torch::kInt32 && first_slot->is_contiguous() &&
-                    first_slot->numel() == 1,
-                    "seeded prepare requires a contiguous FP32 state pool and one slot");
+        const bool has_pool = initial_pool.has_value() && initial_pool->numel() > 0;
+        const bool has_slot = first_slot.has_value() && first_slot->numel() > 0;
+        TORCH_CHECK(!has_slot || has_pool, "first_slot requires initial_pool");
+        if (has_pool) {
+            check_same_cuda_device(k, *initial_pool, "initial_pool");
+            TORCH_CHECK(initial_pool->dtype() == torch::kFloat32 &&
+                        initial_pool->is_contiguous() && initial_pool->dim() == 4 &&
+                        initial_pool->size(0) > 0 && initial_pool->size(1) == H &&
+                        initial_pool->size(2) == DK && initial_pool->size(3) == DV,
+                        "seeded prepare initial_pool must be contiguous FP32 [slots,H,128,128]");
+        }
+        if (has_slot) {
+            check_same_cuda_device(k, *first_slot, "first_slot");
+            TORCH_CHECK(first_slot->dtype() == torch::kInt32 && first_slot->is_contiguous() &&
+                        first_slot->numel() == 1,
+                        "seeded prepare first_slot must be contiguous int32[1]");
+        }
     }
 
     const auto device = logical_device_info(k);
@@ -1278,9 +1377,10 @@ std::vector<torch::Tensor> prepare_h_impl(
             cu_seqlens.data_ptr<int>(), num_warmup_chunks.data_ptr<int>(), ht.data_ptr(),
             mt.data_ptr(), prepare_batch,
             T, (int)H, (int)Hg, v.stride(1), precise, stream,
-            seeded_cp_h0 ? initial_pool->data_ptr<float>() : nullptr,
-            seeded_cp_h0 ? first_slot->data_ptr<int>() : nullptr,
-            seeded_cp_h0 ? seeded_cp_h0->data_ptr<float>() : nullptr);
+            (seeded_cp_h0 && initial_pool && initial_pool->numel() > 0) ? initial_pool->data_ptr<float>() : nullptr,
+            (seeded_cp_h0 && first_slot && first_slot->numel() > 0) ? first_slot->data_ptr<int>() : nullptr,
+            seeded_cp_h0 ? seeded_cp_h0->data_ptr<float>() : nullptr,
+            (seeded_cp_h0 && first_slot && first_slot->numel() > 0));
     } else launch_prepare_h_cp_cute(
         data_ptr_b16(k), data_ptr_b16(v), data_ptr_b16(a),
         g.data_ptr<float>(), beta.data_ptr<float>(), data_ptr_b16(ht), data_ptr_b16(mt),
@@ -1292,6 +1392,69 @@ std::vector<torch::Tensor> prepare_h_impl(
         cp_to_raw, raw_to_cp, raw_cu_seqlens, raw_batch_size, stream);
 
     return {ht, mt};
+}
+
+torch::Tensor prepare_pair_seed_tc02(
+    torch::Tensor k, torch::Tensor v, torch::Tensor coefficients,
+    torch::Tensor cu_seqlens, torch::Tensor num_warmup_chunks,
+    int64_t H, int64_t Hg, int64_t raw_batch_size,
+    c10::optional<torch::Tensor> initial_state_opt,
+    c10::optional<torch::Tensor> raw_to_cp_opt) {
+    if (pla::bypass::enabled()) {
+        if (pla::instrument::show_params()) pla::instrument::dump_metadata("flashqla._prepare_pair_seed_tc02",
+            {{"k", &k}, {"v", &v}, {"coefficients", &coefficients},
+             {"cu_seqlens", &cu_seqlens}, {"num_warmup_chunks", &num_warmup_chunks}});
+        const int64_t cp_batch = cu_seqlens.numel() - 1;
+        return pla::bypass::output({cp_batch, H, 128, 128},
+                                   k.options().dtype(torch::kFloat32));
+    }
+    constexpr int DK = 128, DV = 128;
+    TORCH_CHECK(k.is_cuda() && k.scalar_type() == torch::kBFloat16 &&
+                k.dim() == 4 && k.size(0) == 1 && k.size(3) == DK && k.is_contiguous(),
+                "pair_seed k must be contiguous BF16 [1,T,Hg,128]");
+    const int T = int(k.size(1));
+    const int cp_batch = int(cu_seqlens.size(0)) - 1;
+    const bool mapped = raw_to_cp_opt.has_value();
+    TORCH_CHECK(raw_batch_size >= 1 &&
+                (mapped ? (cp_batch >= raw_batch_size && cp_batch <= 2 * raw_batch_size)
+                        : cp_batch == 2 * raw_batch_size),
+                "pair_seed requires one or two segments per raw sequence");
+    if (mapped) {
+        const auto& mapping = *raw_to_cp_opt;
+        check_same_cuda_device(k, mapping, "raw_to_cp");
+        TORCH_CHECK(mapping.scalar_type() == torch::kInt32 && mapping.is_contiguous() &&
+                    mapping.dim() == 1 && mapping.numel() == raw_batch_size + 1,
+                    "pair_seed raw_to_cp must be contiguous INT32 [B+1]");
+    }
+    TORCH_CHECK(v.device() == k.device() && v.scalar_type() == torch::kBFloat16 &&
+                v.dim() == 4 && v.size(0) == 1 && v.size(1) == T && v.size(2) == H &&
+                v.size(3) == DV && v.stride(3) == 1 && v.stride(2) == DV && v.stride(1) >= H * DV,
+                "pair_seed invalid v layout");
+    TORCH_CHECK(cu_seqlens.device() == k.device() && cu_seqlens.scalar_type() == torch::kInt32 &&
+                cu_seqlens.is_contiguous(), "pair_seed invalid cu_seqlens");
+    TORCH_CHECK(num_warmup_chunks.device() == k.device() && num_warmup_chunks.scalar_type() == torch::kInt32 &&
+                num_warmup_chunks.is_contiguous(), "pair_seed invalid warmup");
+    check_folded_coefficients(k, coefficients, H);
+    const bool has_h0 = initial_state_opt.has_value() && initial_state_opt->numel() > 0;
+    if (has_h0) {
+        const auto& h0 = *initial_state_opt;
+        check_same_cuda_device(k, h0, "initial_state");
+        TORCH_CHECK(h0.scalar_type() == torch::kFloat32 && h0.is_contiguous() &&
+                    h0.dim() == 4 && h0.size(0) >= raw_batch_size &&
+                    h0.size(1) == H && h0.size(2) == DK && h0.size(3) == DV,
+                    "pair_seed initial_state must be contiguous FP32 [>=B,H,128,128]");
+    }
+    at::cuda::CUDAGuard device_guard(k.device());
+    auto cp_h0 = torch::empty({cp_batch, H, DK, DV},
+                              torch::TensorOptions().dtype(torch::kFloat32).device(k.device()));
+    launch_folded_pair_seed_cute(
+        k.data_ptr(), v.data_ptr(), coefficients.data_ptr(),
+        cu_seqlens.data_ptr<int>(), num_warmup_chunks.data_ptr<int>(),
+        int(raw_batch_size), T, int(H), int(Hg), v.stride(1),
+        has_h0 ? initial_state_opt->data_ptr<float>() : nullptr,
+        cp_h0.data_ptr<float>(), pla::current_stream(k.get_device()), cp_batch,
+        mapped ? raw_to_cp_opt->data_ptr<int>() : nullptr);
+    return cp_h0;
 }
 
 // Public native prepare preserves its original initialized-scratch contract.
@@ -1351,7 +1514,9 @@ std::vector<torch::Tensor> fused_fwd(
     c10::optional<torch::Tensor> packed_pg_opt,
     c10::optional<torch::Tensor> precision_flags_opt,
     c10::optional<torch::Tensor> coefficients_opt,
-    bool skip_folded_repair_heads
+    bool skip_folded_repair_heads,
+    c10::optional<torch::Tensor> repair_g_opt,
+    c10::optional<torch::Tensor> repair_h0_opt
 ) {
     if (pla::bypass::enabled()) {
         const c10::cuda::OptionalCUDAGuard guard(q.is_cuda()
@@ -1379,6 +1544,7 @@ std::vector<torch::Tensor> fused_fwd(
             : pla::bypass::output({0}, state_options);
         return {pla::bypass::output({1, q.size(1), H, v.size(3)}, q.options()), ht};
     }
+    const bool skip_a_check = coefficients_opt.has_value() && a.numel() == 0;
     const pla::sanity::Context sanity("flashqla.fused_fwd", q);
     if (sanity) {
         sanity.check(q.dim() == 4, "q must have rank four");
@@ -1387,8 +1553,9 @@ std::vector<torch::Tensor> fused_fwd(
         sanity.check(std::isfinite(scale) && std::isfinite(static_cast<float>(scale)),
                      "scale must be finite and representable as fp32");
         for (const auto& named : std::initializer_list<std::pair<const char*, torch::Tensor>>{
-                 {"q", q}, {"k", k}, {"v", v}, {"a", a}, {"beta", beta}, {"g", g}})
+                 {"q", q}, {"k", k}, {"v", v}, {"beta", beta}, {"g", g}})
             sanity.tensor(named.second, named.first);
+        if (!skip_a_check) sanity.tensor(a, "a");
         const auto cu = sp::offsets(sanity, cu_seqlens, q.size(1));
         const auto raw = sp::offsets(sanity, raw_cu_seqlens, q.size(1), "raw_cu_seqlens");
         std::vector<int64_t> map;
@@ -1427,8 +1594,11 @@ std::vector<torch::Tensor> fused_fwd(
             sp::slots(sanity, raw_state_indices_opt.value(), raw_cu_seqlens.numel() - 1,
                       raw_state_opt->size(0), "raw_state_indices", true, raw);
             // These buffers are consumed while other CP CTAs write the pool.
-            for (const auto& input : {q, k, v, a, beta, g})
+            for (const auto& input : {q, k, v, beta, g})
                 sanity.check(!sp::overlaps(raw_state_opt.value(), input),
+                             "raw_state must not overlap token inputs");
+            if (!skip_a_check)
+                sanity.check(!sp::overlaps(raw_state_opt.value(), a),
                              "raw_state must not overlap token inputs");
             if (packed_pg_opt.has_value())
                 sanity.check(!sp::overlaps(raw_state_opt.value(), packed_pg_opt.value()),
@@ -1454,7 +1624,7 @@ std::vector<torch::Tensor> fused_fwd(
     TORCH_CHECK(q.dim() == 4, "q must be [1,T,Hg,128]");
     TORCH_CHECK(k.dim() == 4, "k must be [1,T,Hg,128]");
     TORCH_CHECK(v.dim() == 4, "v must be [1,T,H,128]");
-    TORCH_CHECK(a.dim() == 4, "a must be [1,T,H,32]");
+    if (!skip_a_check) TORCH_CHECK(a.dim() == 4, "a must be [1,T,H,32]");
     TORCH_CHECK(beta.dim() == 3, "beta must be [1,T,H]");
     TORCH_CHECK(g.dim() == 3, "g must be [1,T,H]");
     TORCH_CHECK(q.is_contiguous(), "q must be contiguous");
@@ -1462,7 +1632,7 @@ std::vector<torch::Tensor> fused_fwd(
     TORCH_CHECK(v.stride(3) == 1 && v.stride(2) == 128 &&
                     v.stride(1) >= H * 128,
                 "v must be head-contiguous with a positive token stride");
-    TORCH_CHECK(a.is_contiguous(), "a must be contiguous");
+    if (!skip_a_check) TORCH_CHECK(a.is_contiguous(), "a must be contiguous");
     TORCH_CHECK(beta.is_contiguous(), "beta must be contiguous");
     TORCH_CHECK(g.is_contiguous(), "g must be contiguous");
     check_same_cuda_device(q, k, "k");
@@ -1501,9 +1671,10 @@ std::vector<torch::Tensor> fused_fwd(
     TORCH_CHECK(v.size(0) == 1 && v.size(1) == T &&
                 v.size(2) == H && v.size(3) == DV,
                 "v must be [1,T,H,128] and match q's token dimension");
-    TORCH_CHECK(a.size(0) == 1 && a.size(1) == T &&
-                a.size(2) == H && a.size(3) == CS,
-                "a must be [1,T,H,32] and match q's token dimension");
+    if (!skip_a_check)
+        TORCH_CHECK(a.size(0) == 1 && a.size(1) == T &&
+                    a.size(2) == H && a.size(3) == CS,
+                    "a must be [1,T,H,32] and match q's token dimension");
     TORCH_CHECK(beta.size(0) == 1 && beta.size(1) == T && beta.size(2) == H,
                 "beta must be [1,T,H]");
     TORCH_CHECK(g.size(0) == 1 && g.size(1) == T && g.size(2) == H,
@@ -1694,15 +1865,41 @@ std::vector<torch::Tensor> fused_fwd(
     } else if (coefficients_opt.has_value()) {
         auto coefficients = coefficients_opt.value();
         check_folded_coefficients(q, coefficients, H);
-        TORCH_CHECK(raw_state_ptr && raw_state_indices_ptr &&
-                    !final_state_bf16 && !num_warmup_ptr,
-                    "folded forward requires an indexed FP32 state pool without overlap replay");
+        TORCH_CHECK(!final_state_bf16 && !num_warmup_ptr,
+                    "folded forward requires FP32 state without overlap replay");
+        const float* repair_g_ptr = nullptr;
+        const float* repair_beta_ptr = nullptr;
+        const float* repair_h0_ptr = nullptr;
+        int repair_mode = skip_folded_repair_heads ? 1 : 0;
+        if (repair_g_opt.has_value()) {
+            const auto& rg = repair_g_opt.value();
+            check_same_cuda_device(q, rg, "repair_g");
+            TORCH_CHECK(precision_flags_ptr != nullptr && raw_state_ptr == nullptr &&
+                        !skip_folded_repair_heads &&
+                        rg.dtype() == torch::kFloat32 && rg.is_contiguous() &&
+                        rg.dim() == 3 && rg.size(0) == 1 && rg.size(1) == T && rg.size(2) == H,
+                        "inline folded repair requires non-indexed precision_flags and contiguous fp32 [1,T,H] repair_g");
+            repair_g_ptr = rg.data_ptr<float>();
+            repair_beta_ptr = beta.data_ptr<float>();
+            if (repair_h0_opt.has_value() && repair_h0_opt->numel() > 0) {
+                const auto& rh0 = repair_h0_opt.value();
+                check_same_cuda_device(q, rh0, "repair_h0");
+                TORCH_CHECK(rh0.dtype() == torch::kFloat32 && rh0.is_contiguous() &&
+                            rh0.dim() == 4 && rh0.size(0) >= raw_batch &&
+                            rh0.size(1) == H && rh0.size(2) == DK && rh0.size(3) == DV,
+                            "repair_h0 must be contiguous fp32 [>=raw_batch,H,128,128]");
+                repair_h0_ptr = rh0.data_ptr<float>();
+            }
+            repair_mode = 2;
+        }
         launch_folded_fwd_cute(o.data_ptr(), q.data_ptr(), k.data_ptr(), v.data_ptr(),
             coefficients.data_ptr(), cu_seqlens.data_ptr<int>(), cp_seq_map_ptr,
             raw_cu_seqlens.data_ptr<int>(), static_cast<const float*>(h0_ptr),
+            ht_out.numel() > 0 ? ht_out.data_ptr() : nullptr,
             static_cast<float*>(raw_state_ptr), raw_state_indices_ptr, cp_batch, T,
             raw_batch, device.index, (int)H, (int)Hg, v.stride(1), (float)scale,
-            skip_folded_repair_heads ? precision_flags_ptr : nullptr, stream);
+            repair_mode ? precision_flags_ptr : nullptr, repair_mode,
+            repair_g_ptr, repair_beta_ptr, repair_h0_ptr, stream);
     } else {
     launch_fused_fwd_cp_cute(
         data_ptr_b16(o), data_ptr_b16(q), data_ptr_b16(k), data_ptr_b16(v), data_ptr_b16(a),
@@ -1721,6 +1918,56 @@ std::vector<torch::Tensor> fused_fwd(
 
 // Structural selection and FP64 recovery keep scratch local to a call/Graph.
 // A missing selection tensor retains the private force-all diagnostic mode.
+std::tuple<torch::Tensor, torch::Tensor> cumsum_and_guard_tc02(
+    torch::Tensor g, torch::Tensor cu, torch::Tensor chunk_indices,
+    torch::Tensor k, torch::Tensor beta, bool include_empty) {
+    if (pla::bypass::enabled()) {
+        if (pla::instrument::show_params()) pla::instrument::dump_metadata("flashqla._cumsum_and_guard_tc02",
+            {{"g", &g}, {"cu_seqlens", &cu}, {"chunk_indices", &chunk_indices},
+             {"k", &k}, {"beta", &beta}});
+        const int64_t seqs = cu.numel() - 1;
+        const int64_t Hg = k.size(2);
+        return {pla::bypass::output(g.sizes(), g.options()),
+                pla::bypass::output({seqs, Hg}, g.options().dtype(torch::kInt32))};
+    }
+    TORCH_CHECK(g.is_cuda() && g.dim() == 3 && g.size(0) == 1 &&
+                g.scalar_type() == torch::kFloat && g.is_contiguous(),
+                "cumsum_and_guard_tc02 g must be contiguous FP32 [1,T,H]");
+    TORCH_CHECK(k.device() == g.device() && k.dim() == 4 && k.size(0) == 1 &&
+                k.size(1) == g.size(1) && k.size(3) == 128 &&
+                k.scalar_type() == torch::kBFloat16 && k.is_contiguous(),
+                "cumsum_and_guard_tc02 k must be contiguous BF16 [1,T,Hg,128]");
+    TORCH_CHECK(beta.device() == g.device() && beta.dim() == 3 &&
+                beta.size(0) == 1 && beta.size(1) == g.size(1) &&
+                beta.size(2) == g.size(2) && beta.scalar_type() == torch::kFloat &&
+                beta.is_contiguous(),
+                "cumsum_and_guard_tc02 beta must match g shape/dtype");
+    TORCH_CHECK(cu.device() == g.device() && cu.scalar_type() == torch::kInt &&
+                cu.is_contiguous() && cu.dim() == 1 && cu.numel() >= 2,
+                "cumsum_and_guard_tc02 cu must be contiguous int32 [N+1]");
+    TORCH_CHECK(chunk_indices.device() == g.device() &&
+                chunk_indices.scalar_type() == torch::kInt &&
+                chunk_indices.is_contiguous() && chunk_indices.dim() == 2 &&
+                chunk_indices.size(1) == 2,
+                "cumsum_and_guard_tc02 chunk_indices must be contiguous int32 [C,2]");
+    const int64_t t = g.size(1), h = g.size(2), hg = k.size(2), n = cu.numel() - 1;
+    const int64_t nc = chunk_indices.size(0);
+    TORCH_CHECK(h > 0 && h <= 128 && (h & 3) == 0 && hg > 0 && hg <= 32 && h % hg == 0,
+                "invalid head counts for cumsum_and_guard_tc02");
+    const c10::cuda::CUDAGuard guard(g.device());
+    auto g_cum = torch::empty_like(g);
+    auto flags = torch::empty({n, hg}, cu.options());
+    TORCH_CHECK((((uintptr_t)g.data_ptr() | (uintptr_t)g_cum.data_ptr() |
+                  (uintptr_t)beta.data_ptr()) & 15) == 0,
+                "cumsum_and_guard_tc02 requires 16-byte aligned FP32 buffers");
+    flashqla_precision::launch_cumsum_and_guard_tc02(
+        g.data_ptr<float>(), cu.data_ptr<int32_t>(), chunk_indices.data_ptr<int32_t>(),
+        g_cum.data_ptr<float>(), k.data_ptr(), beta.data_ptr<float>(),
+        flags.data_ptr<int32_t>(), int(nc), int(t), int(h), int(hg), int(n),
+        include_empty, reinterpret_cast<hggcStream_t>(c10::cuda::getCurrentCUDAStream().stream()));
+    return std::make_tuple(g_cum, flags);
+}
+
 torch::Tensor precision_guard(torch::Tensor k, torch::Tensor cu, bool include_empty,
     c10::optional<torch::Tensor> beta, bool complete_layout) {
     TORCH_CHECK(k.is_cuda() && k.dim() == 4 && k.size(0) == 1 && k.size(3) == 128 &&
@@ -1765,11 +2012,18 @@ torch::Tensor precision_guard(torch::Tensor k, torch::Tensor cu, bool include_em
         (n == 1 && heads == 16 && hg == 4 && t >= 768 && t < 1024));
     auto flags = torch::empty({n,hg}, k.options().dtype(torch::kInt));
     if (!pla::bypass::enabled()) {
-        flashqla_precision::launch_guard(k.data_ptr(),cu.data_ptr<int32_t>(),
-            flags.data_ptr<int32_t>(),int(t),int(hg),int(n),dtype_tag(k),include_empty,
-            pla::current_stream(k.get_device()),
-            beta ? beta->data_ptr<float>() : nullptr, int(heads),
-            tc01_windows || tc02_windows);
+        if (device.compute_capability == 89 && device.num_cu == 39) {
+            flashqla_precision::launch_guard_coalesced_tc02(k.data_ptr(),cu.data_ptr<int32_t>(),
+                flags.data_ptr<int32_t>(),int(t),int(hg),int(n),dtype_tag(k),include_empty,
+                pla::current_stream(k.get_device()),
+                beta ? beta->data_ptr<float>() : nullptr, int(heads));
+        } else {
+            flashqla_precision::launch_guard(k.data_ptr(),cu.data_ptr<int32_t>(),
+                flags.data_ptr<int32_t>(),int(t),int(hg),int(n),dtype_tag(k),include_empty,
+                pla::current_stream(k.get_device()),
+                beta ? beta->data_ptr<float>() : nullptr, int(heads),
+                tc01_windows || tc02_windows);
+        }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
     return flags;
@@ -2033,17 +2287,9 @@ void precision_repair(torch::Tensor q, torch::Tensor k, torch::Tensor v,
     a.scale=scale; a.indexed=indices.has_value();
     a.state_bf16=final && final->scalar_type() == torch::kBFloat16;
     const c10::cuda::CUDAGuard guard(device);
-    bool suffix_shape = false;
-    if (fuse_suffix) {
-        const auto repair_device = logical_device_info(q);
-        suffix_shape = repair_device.compute_capability == 89 && repair_device.num_cu == 39 &&
-            ((n == 1 && (tc02_quick_guard_shape(t, h, hg) ||
-                (h == 8 && (hg == 2 || hg == 4) && t >= 768 && t <= 1023) ||
-                (h == 16 && (hg == 2 || hg == 4 || hg == 8) && t >= 768 && t <= 1408))) ||
-             (n == 2 && ((t == 920 && h == 8 && hg == 4) ||
-                         (t == 1041 && h == 8 && hg == 2))) ||
-             ((n == 11 || n == 22) && h == 8 && (hg == 2 || hg == 4)));
-    }
+    const auto repair_device = logical_device_info(q);
+    const bool is_tc02_39 = repair_device.compute_capability == 89 && repair_device.num_cu == 39;
+    const bool suffix_shape = fuse_suffix && is_tc02_39;
     // Opt-in only: the old native entry permits aliases. Preserve its ordered
     // two-launch behavior whenever suffix stores could overlap any reader/state.
     bool suffix_disjoint = false;
@@ -2058,13 +2304,11 @@ void precision_repair(torch::Tensor q, torch::Tensor k, torch::Tensor v,
     TORCH_CHECK(!load_indexed_state || (n == 1 && t > 0 && t <= 3 && final && indices &&
         !snapshot.numel() && !flags && a.fuse_suffix), "invalid tiny indexed repair arguments");
     a.load_indexed_state = load_indexed_state;
-    int repair_block_cap = 256;
-    if (staged_tokens == 32 && h == 8 &&
+    int repair_block_cap = (a.flags != nullptr && is_tc02_39) ? 39 : 256;
+    if (is_tc02_39 && staged_tokens == 32 && h == 8 &&
         ((n == 64 && (hg == 2 || hg == 4)) ||
          (hg == 2 && a.live_initial && n >= 40 && n <= 48 && t >= 16384 && t <= 20480))) {
-        const auto n64_device = logical_device_info(q);
-        if (n64_device.compute_capability == 89 && n64_device.num_cu == 39)
-            repair_block_cap = 2048;
+        repair_block_cap = 2048;
     }
     flashqla_precision::launch_repair(a, dtype_tag(q), pla::current_stream(q.get_device()),
                                     repair_block_cap);
@@ -2094,6 +2338,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     (void)pla::instrument::show_params();
     (void)pla::instrument::perf_instrument();
 
+    m.def("_prepare_pair_seed_tc02", &prepare_pair_seed_tc02,
+          py::arg("k"), py::arg("v"), py::arg("coefficients"),
+          py::arg("cu_seqlens"), py::arg("num_warmup_chunks"),
+          py::arg("H"), py::arg("Hg"), py::arg("raw_batch_size"),
+          py::arg("initial_state") = c10::nullopt,
+          py::arg("raw_to_cp") = c10::nullopt);
+    m.def("_cumsum_and_guard_tc02", &cumsum_and_guard_tc02,
+          py::arg("g"), py::arg("cu"), py::arg("chunk_indices"),
+          py::arg("k"), py::arg("beta"), py::arg("include_empty") = true);
     m.def("_precision_guard", &precision_guard,
           py::arg("k"), py::arg("cu"), py::arg("include_empty") = false,
           py::arg("beta") = c10::nullopt, py::arg("complete_layout") = false);
@@ -2147,7 +2400,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("folded_coefficients", &folded_coefficients,
           "FlashQLA M890P folded coefficient workspace",
           py::arg("q"), py::arg("k"), py::arg("beta"), py::arg("g"),
-          py::arg("cu_seqlens"), py::arg("chunk_indices"), py::arg("scale"), py::arg("precise") = false);
+          py::arg("cu_seqlens"), py::arg("chunk_indices"), py::arg("scale"), py::arg("precise") = false, py::arg("write_a") = true);
+    m.def("_folded_coefficients_fused_csg", &folded_coefficients_fused_csg,
+          "FlashQLA M890P fused cumsum+guard+folded coefficients",
+          py::arg("q"), py::arg("k"), py::arg("beta"), py::arg("raw_g"),
+          py::arg("cu_seqlens"), py::arg("chunk_indices"), py::arg("scale"),
+          py::arg("write_g_cum") = false);
     m.def("correct_h0", &correct_h0,
           "FlashQLA CuTe correct_h0; raw_h0_indices must index raw_h0 slots",
           py::arg("ht_buffer"), py::arg("mt_buffer"), py::arg("fallback_mask"),
@@ -2197,5 +2455,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("packed_pg") = c10::optional<torch::Tensor>(),
           py::arg("precision_flags") = c10::optional<torch::Tensor>(),
           py::arg("coefficients") = c10::optional<torch::Tensor>(),
-          py::arg("skip_folded_repair_heads") = false);
+          py::arg("skip_folded_repair_heads") = false,
+          py::arg("repair_g") = c10::optional<torch::Tensor>(),
+          py::arg("repair_h0") = c10::optional<torch::Tensor>());
 }

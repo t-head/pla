@@ -1656,8 +1656,8 @@ def calc_cp_seqs(
                 _cdiv(cp_cu_seqlens[i + 1] - cp_cu_seqlens[i], chunk_size)
                 for i in range(num_cp_segments)
             ]
-            if mixed_decode_prefill and (raw_batch >= 32 or
-                    (raw_batch == 16 and max_seqlen >= 28 * 1024)):
+            if folded_prefill or (mixed_decode_prefill and (raw_batch >= 32 or
+                    (raw_batch == 16 and max_seqlen >= 28 * 1024))):
                 # Final and unsplit segments do not produce a carry for another segment.
                 segment_chunks = [0 if ht_mask[i] else chunks
                                   for i, chunks in enumerate(segment_chunks)]

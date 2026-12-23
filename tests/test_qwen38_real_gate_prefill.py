@@ -1425,7 +1425,7 @@ def folded_prefill_reference(q, k, v, g, beta, offsets, initial_state):
         for h, hg in sorted(SUPPORTED_HEAD_CONFIGS)
     ]
     + [
-        ((4096, 4096), 8192, False, True, h != hg, h, hg)
+        ((4096, 4096), 8192, False, True, True, h, hg)
         for h, hg in sorted(SUPPORTED_HEAD_CONFIGS)
     ]
     + [
@@ -1484,7 +1484,7 @@ def test_folded_prefill(
     calls = []
 
     def track(*args, **kwargs):
-        calls.append(args[-1])
+        calls.append(kwargs.get("precise", args[7] if len(args) > 7 else False))
         return prepare(*args, **kwargs)
 
     monkeypatch.setattr(_C, "folded_coefficients", track)
@@ -1563,7 +1563,11 @@ def test_folded_prefill(
         )
     assert bool(calls) == expect_folded
     if calls:
-        assert calls == [(heads, qk_heads) != (24, 8) or max(lengths) > 65536]
+        expect_precise = (
+            (len(lengths) == 1 and (heads, qk_heads) == (12, 4) and sum(lengths) >= 24576)
+            or max(lengths) > 65536
+        )
+        assert calls == [expect_precise]
     assert_folded_close(result[2][:, :valid], expected)
     assert_folded_close(pool[indices], expected_state.transpose(-1, -2))
     assert torch.equal(result[4], pool[indices])
@@ -1866,3 +1870,175 @@ def test_large_repair_preserves_live_initial_state(folded_precision, monkeypatch
     assert torch.equal(actual[2], expected[2])
     assert torch.equal(actual[4], expected[4])
     assert torch.equal(actual_pool, expected_pool)
+
+
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("offsets", [(0, 0, 32), (0, 16, 16, 32), (0, 32, 32)])
+@torch.inference_mode()
+def test_dense_empty_rows_preserve_initial_state(folded_precision, state_dtype, offsets):
+    torch.manual_seed(20261223)
+    heads, qk_heads, tokens = 8, 2, offsets[-1]
+    batch = len(offsets) - 1
+    q = torch.randn((1, tokens, qk_heads, D), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn((1, tokens, heads, D), device="cuda", dtype=torch.bfloat16) * 0.1
+    g = torch.full((1, tokens, heads), -0.1, device="cuda", dtype=torch.float32)
+    beta = torch.full_like(g, 0.5)
+    cu = torch.tensor(offsets, dtype=torch.int32, device="cuda")
+    # Distinct non-zero values per row so zero-overwrite or row swap fails loudly.
+    row_scales = torch.arange(1, batch + 1, device="cuda", dtype=torch.float32).view(batch, 1, 1, 1)
+    h0 = (torch.ones((batch, heads, D, D), device="cuda", dtype=torch.float32) * row_scales).to(state_dtype)
+    before = h0.clone()
+
+    expected_o, expected_ht = folded_prefill_reference(q, k, v, g, beta, offsets, h0.float())
+    result = chunk_gated_delta_rule_fwd(
+        q, k, v, g, beta, initial_state=h0, cu_seqlens=cu,
+        raw_cu_seqlens=offsets, normalize_qk=True, auto_cp=False,
+        is_inference=False, output_final_state=True,
+    )
+    o, ht = result[2], result[4]
+    assert torch.equal(h0, before)
+    assert_folded_close(o, expected_o)
+    for seq, (start, stop) in enumerate(zip(offsets, offsets[1:])):
+        if start == stop:
+            assert torch.equal(ht[seq], before[seq]), f"empty row {seq} lost initial state"
+        else:
+            assert_folded_close(ht[seq], expected_ht[seq])
+
+
+@pytest.mark.parametrize(
+    "heads,qk_heads,offsets",
+    [
+        (16, 2, (0, 8744, 15952)),
+        (24, 8, (0, 12288, 16384)),
+    ],
+)
+@torch.inference_mode()
+def test_pair_seed_unaligned_initial_state(folded_precision, monkeypatch, heads, qk_heads, offsets):
+    from pla.prefill.flashqla import ops
+
+    torch.manual_seed(20261224)
+    tokens = offsets[-1]
+    batch = len(offsets) - 1
+    q = F.normalize(torch.randn((1, tokens, qk_heads, D), device="cuda", dtype=torch.float32), dim=-1).to(torch.bfloat16)
+    k = F.normalize(torch.randn((1, tokens, qk_heads, D), device="cuda", dtype=torch.float32), dim=-1).to(torch.bfloat16)
+    v = (torch.randn((1, tokens, heads, D), device="cuda", dtype=torch.float32) * 0.1).to(torch.bfloat16)
+    g = torch.full((1, tokens, heads), -0.05, device="cuda", dtype=torch.float32)
+    beta = torch.full_like(g, 0.5)
+    cu = torch.tensor(offsets, dtype=torch.int32, device="cuda")
+
+    state_elems = batch * heads * D * D
+    base_h0 = torch.randn((batch, heads, D, D), device="cuda", dtype=torch.float32) * 0.05
+    buf = torch.empty(state_elems + 4, device="cuda", dtype=torch.float32)
+
+    orig_pair_seed = ops.flashqla_cute._prepare_pair_seed_tc02
+    calls = []
+
+    def spy_pair_seed(*args, **kwargs):
+        calls.append(1)
+        return orig_pair_seed(*args, **kwargs)
+
+    monkeypatch.setattr(ops.flashqla_cute, "_prepare_pair_seed_tc02", spy_pair_seed)
+
+    ref_o = ref_ht = None
+    for off in (0, 1, 2, 3):
+        calls.clear()
+        h0_view = buf[off : off + state_elems].view(batch, heads, D, D)
+        assert (h0_view.data_ptr() % 16) == ((4 * off) % 16)
+        h0_view.copy_(base_h0)
+        res = chunk_gated_delta_rule_fwd(
+            q, k, v, g, beta, initial_state=h0_view, cu_seqlens=cu,
+            raw_cu_seqlens=offsets, normalize_qk=False, auto_cp=True,
+            is_inference=False, output_final_state=True,
+        )
+        if ops._cuda_device_properties(q.device.index) == (8, 9, 39):
+            assert calls, f"expected pair-seed dispatch for ({heads}, {qk_heads}) {offsets} off={off}"
+        assert torch.equal(h0_view, base_h0)
+        if off == 0:
+            ref_o, ref_ht = res[2].clone(), res[4].clone()
+        else:
+            assert torch.equal(res[2], ref_o), f"output mismatch for float offset {off}"
+            assert torch.equal(res[4], ref_ht), f"final state mismatch for float offset {off}"
+
+
+@pytest.mark.parametrize("heads,qk_heads", [(8, 2), (16, 16), (24, 8), (32, 16)])
+@pytest.mark.parametrize(
+    "offsets",
+    [
+        (0, 15), (0, 16), (0, 17), (0, 31), (0, 32), (0, 33),
+        (0, 63), (0, 65), (0, 17, 49, 82), (0, 15, 31, 64, 97),
+    ],
+)
+@torch.inference_mode()
+def test_folded_fused_csg_tail_lengths_match_unfused(folded_precision, monkeypatch, heads, qk_heads, offsets):
+    torch.manual_seed(20261225 + offsets[-1] + heads)
+    tokens = offsets[-1]
+    q = F.normalize(torch.randn((1, tokens, qk_heads, D), device="cuda", dtype=torch.float32), dim=-1).to(torch.bfloat16)
+    k = F.normalize(torch.randn((1, tokens, qk_heads, D), device="cuda", dtype=torch.float32), dim=-1).to(torch.bfloat16)
+    v = (torch.randn((1, tokens, heads, D), device="cuda", dtype=torch.float32) * 0.1).to(torch.bfloat16)
+    g = torch.randn((1, tokens, heads), device="cuda", dtype=torch.float32) * 0.2 - 0.1
+    beta = torch.sigmoid(torch.randn((1, tokens, heads), device="cuda", dtype=torch.float32)) * 0.9
+    cu = torch.tensor(offsets, dtype=torch.int32, device="cuda")
+
+    monkeypatch.setenv("PLA_FOLDED_FUSE_CSG", "1")
+    o_fused = chunk_gated_delta_rule_fwd(
+        q, k, v, g, beta, cu_seqlens=cu, raw_cu_seqlens=offsets,
+        normalize_qk=False, auto_cp=True, is_inference=True, output_final_state=False,
+    )[2]
+    monkeypatch.setenv("PLA_FOLDED_FUSE_CSG", "0")
+    o_unfused = chunk_gated_delta_rule_fwd(
+        q, k, v, g, beta, cu_seqlens=cu, raw_cu_seqlens=offsets,
+        normalize_qk=False, auto_cp=True, is_inference=True, output_final_state=False,
+    )[2]
+    assert torch.isfinite(o_fused).all()
+    assert_folded_close(o_fused, o_unfused)
+
+
+def test_bypass_exec_skips_pair_seed_and_cumsum_guard():
+    import os
+    import subprocess
+    import sys
+
+    script = r"""
+import torch
+from pla.prefill.flashqla import _C as flashqla_cute
+from pla.prefill.flashqla import chunk_gated_delta_rule_fwd
+from pla.prefill.flashqla import ops
+
+heads, qk_heads = 16, 2
+offsets = (0, 8744, 15952)
+tokens = offsets[-1]
+q = torch.zeros((1, tokens, qk_heads, 128), device="cuda", dtype=torch.bfloat16)
+k = torch.zeros_like(q)
+v = torch.zeros((1, tokens, heads, 128), device="cuda", dtype=torch.bfloat16)
+g = torch.zeros((1, tokens, heads), device="cuda", dtype=torch.float32)
+beta = torch.zeros_like(g)
+cu = torch.tensor(offsets, dtype=torch.int32, device="cuda")
+
+chunk_gated_delta_rule_fwd(
+    q, k, v, g, beta, cu_seqlens=cu, raw_cu_seqlens=offsets,
+    normalize_qk=False, auto_cp=True, is_inference=True,
+)
+is_tc02_39 = ops._cuda_device_properties(q.device.index) == (8, 9, 39)
+coeffs = torch.zeros((1, tokens, heads, 162), device="cuda", dtype=torch.bfloat16)
+cp_cu = torch.tensor([0, 4384, 8744, 12352, 15952], dtype=torch.int32, device="cuda")
+warmup = torch.zeros((4 * heads,), dtype=torch.int32, device="cuda")
+ps = flashqla_cute._prepare_pair_seed_tc02(
+    k, v, coeffs, cp_cu, warmup, heads, qk_heads, 2,
+)
+assert tuple(ps.shape) == (4, heads, 128, 128) and ps.dtype == torch.float32
+chunk_idx = torch.zeros((1, 2), dtype=torch.int32, device="cuda")
+gc, fl = flashqla_cute._cumsum_and_guard_tc02(g, cu, chunk_idx, k, beta, True)
+assert tuple(gc.shape) == tuple(g.shape) and tuple(fl.shape) == (2, qk_heads)
+torch.cuda.synchronize()
+print(f"BYPASS_OK tc02_39={int(is_tc02_39)}")
+"""
+    env = dict(os.environ, PLA_BYPASS_EXEC="1", PPU_LIB_SHOW_PARAMS="1")
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+    assert "BYPASS_OK" in proc.stdout, proc.stdout
+    assert "flashqla._prepare_pair_seed_tc02" in proc.stdout, proc.stdout
+    assert "flashqla._cumsum_and_guard_tc02" in proc.stdout, proc.stdout
+    if "tc02_39=1" in proc.stdout:
+        assert proc.stdout.count("flashqla._prepare_pair_seed_tc02") >= 2, proc.stdout
+

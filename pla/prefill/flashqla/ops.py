@@ -529,15 +529,14 @@ def chunk_gated_delta_rule_fwd(
     complete_layout = valid_num_tokens == num_tokens
     if (os.environ.get("PLA_FLASHQLA_TC02_FOLDED", "1") != "0"
             and not direct_precision and not force_precision
-            and q.dtype == torch.bfloat16 and indexed_state
-            and initial_state.dtype == torch.float32
+            and q.dtype == torch.bfloat16 and state_dtype == torch.float32
             and overlap_warmup_threshold is None and not force_tc01_cp_candidate
             and (normalize_qk or (q.is_contiguous() and k.is_contiguous()))
             and (not use_raw_gating or auto_cp and complete_layout)
             and _cuda_device_properties(q.device.index) == (8, 9, 39)):
         folded_max_local_chunks = folded_schedule(
             H, Hg, raw_cu, use_raw_gating, auto_cp,
-            auto_cp and complete_layout and normalize_qk)
+            auto_cp and complete_layout)
     use_folded = folded_max_local_chunks is not None
     packed_short = (
         indexed_state and H == 8 and Hg in (2, 4) and batch in (11, 22)
@@ -549,9 +548,29 @@ def chunk_gated_delta_rule_fwd(
         or any(
             b - a > 65536 for a, b in zip(raw_cu, raw_cu[1:])))
     precise_folded = use_folded and (
-        (H, Hg) != (24, 8) or precise_transitions)
+        precise_transitions or os.environ.get("PLA_FLASHQLA_FOLDED_PRECISE") == "1")
     # Framework adapters may pass raw q/k and fold both L2 normalizations into
     # the cumsum launch. The default preserves the existing normalized-q/k API.
+    fused_precision_flags = None
+    fused_a = None
+    fused_coefficients = None
+    ratio_folded = H // Hg
+    fuse_csg_into_coeff = (
+        use_folded and not precise_folded and not use_raw_gating and not normalize_qk
+        and not flashqla_cute._precision_bypass_enabled()
+        and not force_precision and not direct_precision and not indexed_state
+        and is_inference and complete_layout
+        and q.is_cuda and _cuda_device_properties(q.device.index) == (8, 9, 39)
+        and k.dtype == torch.bfloat16 and q.dtype == torch.bfloat16
+        and g.is_contiguous() and k.is_contiguous() and beta.is_contiguous()
+        and all(b > a for a, b in zip(raw_cu, raw_cu[1:]))
+        and chunk_indices is not None
+        and (ratio_folded == 1 or ratio_folded % 4 == 0 or ratio_folded % 3 == 0 or ratio_folded % 2 == 0)
+        and os.environ.get("PLA_FOLDED_WPH_COEFF", "1") != "0"
+        and os.environ.get("PLA_FOLDED_FUSED_G128", "1") != "0"
+        and os.environ.get("PLA_FOLDED_G1_NOBAR", "1") != "0"
+        and os.environ.get("PLA_FOLDED_FUSE_CSG", "1") != "0"
+    )
     if use_raw_gating:
         # The precision guard classifies saturation using the FP32 sigmoid.
         g_cum_32, beta, q, k = (
@@ -562,6 +581,24 @@ def chunk_gated_delta_rule_fwd(
     elif normalize_qk:
         g_cum_32, q, k = flashqla_cute.chunk_local_cumsum_qk_norm(
             g, cu32, chunk_indices, q, k)
+    elif fuse_csg_into_coeff:
+        fused_a, fused_coefficients, g_cum_32, fused_precision_flags = (
+            flashqla_cute._folded_coefficients_fused_csg(
+                q, k, beta, g, cu32, chunk_indices, float(scale), False)
+        )
+        # Folded kernels consume `coefficients` (not g_cum_32); pass raw `g` as
+        # the shape-matching placeholder for prepare_h / fused_fwd checks.
+        g_cum_32 = g
+    elif (use_folded and not flashqla_cute._precision_bypass_enabled()
+          and not force_precision and not direct_precision and not indexed_state
+          and q.is_cuda and _cuda_device_properties(q.device.index) == (8, 9, 39)
+          and k.dtype == torch.bfloat16 and H <= 128 and (H % 4) == 0 and Hg <= 32
+          and g.is_contiguous() and k.is_contiguous() and beta.is_contiguous()
+          and ((g.data_ptr() | beta.data_ptr()) & 15) == 0
+          and all(b > a for a, b in zip(raw_cu, raw_cu[1:]))
+          and chunk_indices is not None):
+        g_cum_32, fused_precision_flags = flashqla_cute._cumsum_and_guard_tc02(
+            g, cu32, chunk_indices, k, beta, True)
     else:
         g_cum_32 = _chunk_local_cumsum(g, CHUNK_SIZE, cu32, chunk_indices)
 
@@ -665,7 +702,7 @@ def chunk_gated_delta_rule_fwd(
             tc02_live_pnd = (min(lengths) > 0 and 2 * decode_rows >= batch
                              and (long_pnd or short_pnd))
         if (initial_state is not None and not force_precision and not direct_precision
-                and (tc01_live_indexed or tc02_live_pnd
+                and (not indexed_state or tc01_live_indexed or tc02_live_pnd
                      or batch * H * DK * DV * 4 > _MAX_REPAIR_SNAPSHOT_BYTES)):
             # Fast kernels skip selected heads. Their original state remains
             # available to FP64 repair even if the other heads update in place.
@@ -680,9 +717,11 @@ def chunk_gated_delta_rule_fwd(
                         dv_per_warp = 4
                     if repair_stage_override is None:
                         staged_tokens = 0
-            precision_flags = flashqla_cute._precision_guard(
-                repair_values[1], cu32, not indexed_state, repair_values[3],
-                complete_layout=complete_layout)
+            precision_flags = (
+                fused_precision_flags if fused_precision_flags is not None else
+                flashqla_cute._precision_guard(
+                    repair_values[1], cu32, not indexed_state, repair_values[3],
+                    complete_layout=complete_layout))
             snapshot = torch.empty(0, device=q.device, dtype=torch.float32)
         elif tiny_indexed:
             snapshot = torch.empty(0, device=q.device, dtype=torch.float32)
@@ -696,9 +735,10 @@ def chunk_gated_delta_rule_fwd(
                 initial_state, initial_state_indices, H)
         else:
             precision_flags = (None if force_precision or direct_precision else
-                               flashqla_cute._precision_guard(
-                                   repair_values[1], cu32, not indexed_state, repair_values[3],
-                                   complete_layout=complete_layout))
+                               (fused_precision_flags if fused_precision_flags is not None else
+                                flashqla_cute._precision_guard(
+                                    repair_values[1], cu32, not indexed_state, repair_values[3],
+                                    complete_layout=complete_layout)))
             snapshot = (flashqla_cute._precision_snapshot(
                 initial_state, initial_state_indices, cu32, H, precision_flags)
                 if initial_state is not None else
@@ -713,7 +753,8 @@ def chunk_gated_delta_rule_fwd(
             flashqla_cute._precision_repair(
                 *arguments, dv_per_warp=dv_per_warp, staged_tokens=staged_tokens,
                 flags=precision_flags,
-                fuse_suffix=(quick_guard or compact_guard_snapshot or wide_short_guard or ((medium_guard_snapshot and cu32.numel() <= 3) or
+                fuse_suffix=(_cuda_device_properties(q.device.index) == (8, 9, 39)
+                    or quick_guard or compact_guard_snapshot or wide_short_guard or ((medium_guard_snapshot and cu32.numel() <= 3) or
                     (cu32.numel() == 2 and H == 16 and Hg in (2, 4, 8) and
                      768 <= num_tokens <= 1408))),
                 load_indexed_state=tiny_indexed, live_initial=live_initial)
@@ -734,9 +775,12 @@ def chunk_gated_delta_rule_fwd(
             group_override=os.environ.get("FF_TC01_NGRP2", "")[:1] in ("0", "1"),
             available=_packed_coefficients_available)
     coefficients = None
-    if use_folded:
+    if fuse_csg_into_coeff:
+        A, coefficients = fused_a, fused_coefficients
+    elif use_folded:
         A, coefficients = flashqla_cute.folded_coefficients(
-            q, k, beta, g_cum_32, cu32, chunk_indices, float(scale), precise_folded)
+            q, k, beta, g_cum_32, cu32, chunk_indices, float(scale),
+            precise_folded, not is_inference)
     elif packed_mode == 1:
         A, pg, ag, exp, rev = flashqla_cute._packed_coefficients_tc01(
             q, k, beta, g_cum_32, cu32, chunk_indices, H, float(scale))
@@ -813,20 +857,35 @@ def chunk_gated_delta_rule_fwd(
                     # CTAs from racing through the in-place serving state pool.
                     raw_state_input = torch.index_select(
                         initial_state, 0, initial_state_indices)
+            elif (use_folded and not precise_transitions and batch < cp_batch <= 2 * batch
+                  and (cp_batch == 2 * batch or H == 24)
+                  and (folded_max_local_chunks or 0) > 0
+                  and all((b - a + CHUNK_SIZE - 1) // CHUNK_SIZE <= 2 * folded_max_local_chunks
+                          for a, b in zip(raw_cu, raw_cu[1:]))
+                  and state_dtype == torch.float32
+                  and (initial_state is None or (not indexed_state and initial_state.dtype == torch.float32))
+                  and _cuda_device_properties(q.device.index) == (8, 9, 39)
+                  and os.environ.get("PLA_FOLDED_DISABLE_PAIR_SEED") != "1"):
+                cp_h0 = flashqla_cute._prepare_pair_seed_tc02(
+                    k, v, coefficients, cp_cu_i32,
+                    num_warmup.reshape(-1).contiguous(), H, Hg, batch,
+                    initial_state if (initial_state is not None and not indexed_state) else None,
+                    raw_to_cp=seq_map_r2c.to(torch.int32) if cp_batch != 2 * batch else None)
             else:
                 # The compact grid saves a prepare wave for this short single-
                 # sequence shape on the 39-CU M890P.
                 seed_first = (
-                    use_folded and batch == 1 and (H, Hg) == (24, 8)
-                    and 8192 <= valid_num_tokens <= 32768
-                    and torch.cuda.get_device_properties(q.device).multi_processor_count == 39
+                    use_folded and batch == 1 and cp_batch >= 2
+                    and state_dtype == torch.float32
+                    and (initial_state is None or initial_state.dtype == torch.float32)
+                    and (not precise_transitions or (indexed_state and (H, Hg) == (24, 8)))
+                    and _cuda_device_properties(q.device.index) == (8, 9, 39)
                 )
                 seeded_h0 = None
                 if seed_first:
                     seeded_h0 = torch.empty(
                         (cp_batch, H, DK, DV), dtype=torch.float32, device=q.device)
-                # Seeded prepare already computes the first continuation in
-                # FP32. Keep the later transitions in FP32 as well.
+                seed_indexed_24 = seed_first and indexed_state and (H, Hg) == (24, 8)
                 selected_correct = (
                     not use_folded and precision_flags is not None and batch == 64 and H == 8 and
                     Hg in (2, 4) and _cuda_device_properties(q.device.index) == (8, 9, 39))
@@ -835,10 +894,11 @@ def chunk_gated_delta_rule_fwd(
                     num_warmup.reshape(-1).contiguous(), H, Hg)
                 if use_folded:
                     ht_buf, mt_buf = flashqla_cute.prepare_h(
-                        *prepare_args, coefficients=coefficients, precise=precise_transitions or seed_first,
+                        *prepare_args, coefficients=coefficients,
+                        precise=precise_transitions or seed_indexed_24,
                         skip_last_segment=True, seeded_cp_h0=seeded_h0,
                         initial_pool=initial_state if seed_first else None,
-                        first_slot=initial_state_indices if seed_first else None)
+                        first_slot=initial_state_indices if (seed_first and indexed_state) else None)
                 elif selected_correct:
                     ht_buf, mt_buf = flashqla_cute._prepare_h_selected_t1_skip(
                         *prepare_args, precision_flags, seq_map_c2r.to(torch.int32),
@@ -865,9 +925,20 @@ def chunk_gated_delta_rule_fwd(
             cp_seq_map_i32 = seq_map_c2r.to(torch.int32)
             raw_cu_i32 = cu32
 
-    # The folded fast path only needs the guard mask when repair reads live state.
-    skip_folded_heads = use_folded and live_initial is not None
-    forward_flags = precision_flags if not use_folded or skip_folded_heads else None
+    # The folded fast path only needs the guard mask when repair reads live state
+    # or runs inline inside folded forward.
+    skip_folded_heads = use_folded and live_initial is not None and indexed_state
+    inline_folded_repair = (
+        use_folded and precision_inputs is not None and precision_flags is not None
+        and not indexed_state and not use_raw_gating and complete_layout
+        and not force_precision and not direct_precision
+        and state_dtype == torch.float32
+        and all(b > a for a, b in zip(raw_cu, raw_cu[1:]))
+        and os.environ.get("PLA_FOLDED_INLINE_REPAIR", "1") != "0"
+    )
+    forward_flags = precision_flags if not use_folded or skip_folded_heads or inline_folded_repair else None
+    inline_repair_g = precision_inputs[4] if inline_folded_repair else None
+    inline_repair_h0 = initial_state if (inline_folded_repair and initial_state is not None) else None
     # Step 4: fused forward — CP path (grid = cp_batch*H) or non-CP path.
     if cp_seq_map_i32 is not None:
         o, ht = flashqla_cute.fused_fwd(
@@ -878,7 +949,8 @@ def chunk_gated_delta_rule_fwd(
             output_final_state, state_dtype == torch.bfloat16,
             raw_state_input, num_warmup_flat, fallback_mask_flat,
             precision_flags=forward_flags, coefficients=coefficients,
-            skip_folded_repair_heads=skip_folded_heads)
+            skip_folded_repair_heads=skip_folded_heads,
+            repair_g=inline_repair_g, repair_h0=inline_repair_h0)
     else:
         h0 = (initial_state if initial_state is not None and not indexed_state
               else torch.empty(0, device=q.device))
@@ -895,9 +967,10 @@ def chunk_gated_delta_rule_fwd(
             initial_state_indices if indexed_state else None,
             output_final_state, state_dtype == torch.bfloat16,
             None, None, None, *packed_argument, precision_flags=forward_flags, coefficients=coefficients,
-            skip_folded_repair_heads=skip_folded_heads)
+            skip_folded_repair_heads=skip_folded_heads,
+            repair_g=inline_repair_g, repair_h0=inline_repair_h0)
 
-    if precision_inputs is not None:
+    if precision_inputs is not None and not inline_folded_repair:
         apply_precision(o, initial_state if indexed_state else (ht if output_final_state else None))
 
     if output_final_state:

@@ -156,6 +156,60 @@ __global__ void chunk_local_cumsum_cute_kernel(
     }
 }
 
+template <int CS>
+__global__ void chunk_local_cumsum_vec4_smem_kernel(
+    const float* __restrict__ g,
+    const int* __restrict__ cu_seqlens,
+    const int* __restrict__ chunk_indices,
+    float* __restrict__ g_cum,
+    int H
+) {
+    const int global_chunk = blockIdx.x;
+    const int b         = chunk_indices[global_chunk * 2];
+    const int chunk     = chunk_indices[global_chunk * 2 + 1];
+    const int seq_start = cu_seqlens[b];
+    const int seq_end   = cu_seqlens[b + 1];
+    const int c_start   = seq_start + chunk * CS;
+    if (c_start >= seq_end) return;
+    int count = seq_end - c_start;
+    if (count > CS) count = CS;
+
+    extern __shared__ float sg[];
+    const int h4 = H >> 2;
+    const int total4 = count * h4;
+    const float4* __restrict__ g4 =
+        reinterpret_cast<const float4*>(g + (int64_t)c_start * H);
+    float4* sg4 = reinterpret_cast<float4*>(sg);
+    for (int i = threadIdx.x; i < total4; i += blockDim.x) {
+        sg4[i] = g4[i];
+    }
+    __syncthreads();
+
+    if (threadIdx.x < H) {
+        const int h = threadIdx.x;
+        float acc = 0.0f;
+        if (count == CS) {
+            #pragma unroll
+            for (int r = 0; r < CS; ++r) {
+                acc += sg[r * H + h];
+                sg[r * H + h] = acc;
+            }
+        } else {
+            for (int r = 0; r < count; ++r) {
+                acc += sg[r * H + h];
+                sg[r * H + h] = acc;
+            }
+        }
+    }
+    __syncthreads();
+
+    float4* __restrict__ out4 =
+        reinterpret_cast<float4*>(g_cum + (int64_t)c_start * H);
+    for (int i = threadIdx.x; i < total4; i += blockDim.x) {
+        out4[i] = sg4[i];
+    }
+}
+
 template <int CS, typename Element, bool StageG = false, bool ParallelPrefix = false>
 __global__ void chunk_local_cumsum_qk_norm_cute_kernel(
     const float* __restrict__ g,
@@ -402,6 +456,15 @@ void launch_chunk_local_cumsum_cute(
 ) {
     constexpr int CS = 32;
     if (num_chunks < 1) return;
+    if (H > 0 && H <= 128 && (H & 3) == 0 &&
+        (((uintptr_t)g | (uintptr_t)g_cum) & 15) == 0) {
+        const int block_threads = H <= 16 ? 128 : 256;
+        const size_t smem_bytes = (size_t)CS * H * sizeof(float);
+        flashqla_cute::chunk_local_cumsum_vec4_smem_kernel<CS>
+            <<<num_chunks, block_threads, smem_bytes, stream>>>(
+                g, cu_seqlens, chunk_indices, g_cum, H);
+        return;
+    }
     dim3 grid(num_chunks);
     dim3 block(128);
     flashqla_cute::chunk_local_cumsum_cute_kernel<CS><<<grid, block, 0, stream>>>(
