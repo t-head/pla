@@ -1261,6 +1261,29 @@ class LifecycleTests(DeviceBase):
         t.testing.assert_close(self.cpu(state), expected, atol=1e-6, rtol=1e-6)
         self.bits(pool[[0, -1]], t.ones(2, dtype=t.float32))
 
+    def test_layered_commit_bf16_values_8byte_aligned(self):
+        # Contiguous BF16 old_u shifted by 4 elements is 8-byte aligned but not 16-byte aligned.
+        t, device = self.t, self.device
+        state = t.ones((1, 1, 1, 128, 128), dtype=t.bfloat16, device=device)
+        k = t.ones((1, 1, 2, 16, 1, 128), dtype=t.bfloat16, device=device)
+        k[..., 1::3] = 0
+        u_buf = t.full((2 * 16 * 128 + 8,), 7, dtype=t.bfloat16, device=device)
+        u_view = u_buf[4:-4].view(1, 1, 2, 16, 1, 128)
+        self.assertEqual(u_view.data_ptr() & 15, 8)
+        u_view.zero_()
+        u_view[..., 0, 0, ::2] = 1
+        gates = t.zeros((1, 1, 2, 1, 16), dtype=t.float32, device=device)
+        getattr(self.adapter, COMMIT)(
+            ssm_states=state, old_u=u_view, old_k=k, old_G=gates,
+            replay_work_items=t.tensor([[0, 0, 2, 0]], dtype=t.int32, device=device),
+            n_writes=t.tensor(1, dtype=t.int32, device=device), history_size=16)
+        expected = t.ones(state.shape, dtype=t.bfloat16)
+        expected[..., ::2, :] = 2
+        expected[..., 1::3] = 1
+        self.bits(state, expected)
+        self.bits(u_buf[:4], t.full((4,), 7, dtype=t.bfloat16))
+        self.bits(u_buf[-4:], t.full((4,), 7, dtype=t.bfloat16))
+
     def test_layered_descriptors_and_sliced_slot_views(self):
         self._layered_descriptors(CachedCase(B=2, H=1, HV=2))
 

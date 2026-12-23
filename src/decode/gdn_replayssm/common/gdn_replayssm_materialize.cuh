@@ -475,10 +475,10 @@ __global__ __launch_bounds__(128) void materialize_cached_bf16_fma_kernel(Materi
   constexpr int PASSES = (TILE_V / ROWS_PER_ITER) / PASS_ROWS;  // 2 passes
   const int tid = threadIdx.x;
   const int n_writes = *static_cast<const int32_t*>(p.n_items.data);
-  if (n_writes <= 0) return;
-  assert(n_writes <= p.batch);
+  assert(n_writes >= 0 && n_writes <= p.batch);
+  if (n_writes <= 0 || n_writes > p.batch) return;
   const unsigned heads = p.layers * p.value_heads;
-  const unsigned work = unsigned(n_writes <= p.batch ? n_writes : p.batch) * heads;
+  const unsigned work = unsigned(n_writes) * heads;
   if (work == 0) return;
 
   __shared__ __align__(16) float k_smem[T * K];
@@ -647,12 +647,15 @@ void launch_cached_tiles(const Materialize& p, unsigned heads, hggcStream_t stre
   if constexpr (!General && V == 32 && std::is_same_v<S, BF>) {
     if (packed_materialize_layout(p, 8)) {
       if (!is_890p) {
-        const unsigned fma_grid = heads < 1024u ? heads : 1024u;
-        materialize_cached_bf16_fma_kernel<<<fma_grid, 128, 0, stream>>>(p);
+        if ((reinterpret_cast<uintptr_t>(p.values.data) & 15u) == 0) {
+          const unsigned fma_grid = heads < 1024u ? heads : 1024u;
+          materialize_cached_bf16_fma_kernel<<<fma_grid, 128, 0, stream>>>(p);
+          return;
+        }
       } else {
         materialize_cached_kernel<S, V, General, true, 0, false><<<grid, 128, 0, stream>>>(p);
+        return;
       }
-      return;
     }
   }
   materialize_cached_kernel<S, V, General><<<grid, 128, 0, stream>>>(p);
