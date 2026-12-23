@@ -1425,7 +1425,7 @@ def folded_prefill_reference(q, k, v, g, beta, offsets, initial_state):
         for h, hg in sorted(SUPPORTED_HEAD_CONFIGS)
     ]
     + [
-        ((4096, 4096), 8192, False, True, h != hg, h, hg)
+        ((4096, 4096), 8192, False, True, True, h, hg)
         for h, hg in sorted(SUPPORTED_HEAD_CONFIGS)
     ]
     + [
@@ -1484,7 +1484,7 @@ def test_folded_prefill(
     calls = []
 
     def track(*args, **kwargs):
-        calls.append(args[-1])
+        calls.append(kwargs.get("precise", args[7] if len(args) > 7 else False))
         return prepare(*args, **kwargs)
 
     monkeypatch.setattr(_C, "folded_coefficients", track)
@@ -1563,7 +1563,11 @@ def test_folded_prefill(
         )
     assert bool(calls) == expect_folded
     if calls:
-        assert calls == [(heads, qk_heads) != (24, 8) or max(lengths) > 65536]
+        expect_precise = (
+            (len(lengths) == 1 and (heads, qk_heads) == (12, 4) and sum(lengths) >= 24576)
+            or max(lengths) > 65536
+        )
+        assert calls == [expect_precise]
     assert_folded_close(result[2][:, :valid], expected)
     assert_folded_close(pool[indices], expected_state.transpose(-1, -2))
     assert torch.equal(result[4], pool[indices])

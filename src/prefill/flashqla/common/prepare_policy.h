@@ -31,8 +31,8 @@ inline bool tc02_correct_pipeline_allowed(
     const bool established = raw_batch == 1 &&
         ((heads == 12 && segments == 6) || (heads == 6 && segments == 12));
     const bool single = raw_batch == 1 &&
-        (heads == 8 || heads == 16 || heads == 24) &&
-        segments >= 4 && segments <= 128;
+        (heads == 8 || heads == 16 || heads == 24 || heads == 32) &&
+        segments >= 2 && segments <= 128;
     const bool mixed = raw_batch == 16 && heads == 8 &&
         segments >= 19 && segments <= 64;
     const bool pair = raw_batch == 2 && heads == 8 &&

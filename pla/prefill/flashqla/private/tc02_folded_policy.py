@@ -51,14 +51,31 @@ def _preactivated_cap(heads, key_heads, chunks):
     batch = len(chunks)
     longest = max(chunks)
     total = sum(chunks)
-    if heads >= 32:
+    if heads >= 64:
         return 0
+    if heads == 48:
+        return -1 if batch <= 2 else 0
+    if heads >= 32:
+        return -1 if batch <= 2 else 0
     if heads == 24:
+        if (batch == 2 and longest >= 192
+                and 4 * longest >= 3 * total and 8 * longest < 7 * total):
+            return max(1, (longest + 1) // 2)
+        if batch == 2 and 8 * longest >= 7 * total and longest >= 256:
+            return max(1, (longest + 2) // 3)
+        if batch == 1 and longest >= 64:
+            return max(1, (longest + 2) // 3)
         return -1 if batch > 1 or longest <= 80 else 0
     if heads == 16:
+        if batch == 1 and longest >= 64:
+            return max(1, (longest + 3) // 4)
         # Smaller, balanced packs avoid paying for CP prepare and correct.
-        if batch == 2 and 4 * longest <= 3 * total:
-            return -1
+        if batch == 2:
+            if 4 * longest < 3 * total:
+                return max(1, (longest + 1) // 2) if longest >= 256 else -1
+            if 5 * longest <= 4 * total:
+                return max(16, total // 4)
+            return 0
         if batch == 3 and longest >= 160 and 20 * longest <= 11 * total:
             return -1
         if longest >= 256 and total >= 128 * batch:
@@ -77,13 +94,17 @@ def _preactivated_cap(heads, key_heads, chunks):
                 return 32
         return 0
     if heads == 8:
+        if batch == 2 and total > 256:
+            return max(1, total // 8)
         if longest <= 16:
             return -1
         # The small-batch serial path needs both short and balanced chains.
         if batch == 3:
             return -1 if longest <= 192 and 50 * longest <= 23 * total else 0
         if batch == 4:
-            return -1 if 50 * longest < 19 * total else 0
+            if 50 * longest < 19 * total:
+                return max(1, (longest + 1) // 2) if longest >= 256 else -1
+            return 0
         if batch >= 5 and 2 * longest <= total:
             return -1
         if key_heads == 2 and batch == 1 and 32 < longest <= 36:
@@ -120,7 +141,7 @@ def folded_schedule(heads, key_heads, offsets, raw_gating, auto_cp, calibrated):
     """Return a CP chunk cap for folded, or None for the established kernel."""
     batch = len(offsets) - 1
     tokens = offsets[-1]
-    if tokens < 24 or (heads == key_heads and batch != 1):
+    if tokens < 24:
         return None
     if (auto_cp and batch == 1 and tokens == 8192
             and (heads, key_heads) in ((6, 2), (12, 4))):
@@ -141,7 +162,7 @@ def folded_schedule(heads, key_heads, offsets, raw_gating, auto_cp, calibrated):
         longest = max(lengths)
         if longest < 16384 and tokens - longest <= 3 * (batch - 1):
             return None
-    if calibrated and heads >= 6 and heads != key_heads:
+    if calibrated and heads >= 6:
         return _preactivated_cap(heads, key_heads, tuple((length + 31) // 32 for length in lengths))
 
     # Padded and explicitly configured calls retain conservative admission.

@@ -861,7 +861,9 @@ class Tc02RealGatePlannerTest(unittest.TestCase):
                           for start, end in zip(offsets, offsets[1:])]
                 self.assertEqual(sum(chunks), 1024)
                 warmup, fallback = plan.warmup_metadata
-                self.assertEqual(warmup.tolist(), [[n] * heads for n in chunks])
+                self.assertEqual(
+                    warmup.tolist(),
+                    [[n] * heads for n in chunks[:-1]] + [[0] * heads])
                 self.assertEqual(fallback.tolist(), [[1] * heads] * len(chunks))
 
     def test_folded_h12_uses_full_history_long_cp_and_keeps_legacy_plan(self):
@@ -880,7 +882,9 @@ class Tc02RealGatePlannerTest(unittest.TestCase):
                           for start, end in zip(offsets, offsets[1:])]
                 self.assertEqual(sum(chunks), length // 32)
                 warmup, fallback = plan.warmup_metadata
-                self.assertEqual(warmup.tolist(), [[n] * 12 for n in chunks])
+                self.assertEqual(
+                    warmup.tolist(),
+                    [[n] * 12 for n in chunks[:-1]] + [[0] * 12])
                 self.assertEqual(fallback.tolist(), [[1] * 12] * len(chunks))
 
     def test_folded_h24_cp_keeps_full_segment_history(self):
@@ -898,7 +902,9 @@ class Tc02RealGatePlannerTest(unittest.TestCase):
                           for start, end in zip(offsets, offsets[1:])]
                 warmup, fallback = plan.warmup_metadata
                 self.assertEqual(sum(chunks), (length + 31) // 32)
-                self.assertEqual(warmup.tolist(), [[n] * 24 for n in chunks])
+                self.assertEqual(
+                    warmup.tolist(),
+                    [[n] * 24 for n in chunks[:-1]] + [[0] * 24])
                 self.assertEqual(fallback.tolist(), [[1] * 24] * len(chunks))
 
     def test_tc02_h6_target_full_history_cp12(self):
@@ -1609,6 +1615,58 @@ __global__ void FLA_JOIN_HEAD(chunk_kernel, 16)(float* x) {}
         ]
         self.assertEqual(self._one_image_only(lines), missing)
         self.assertEqual(self._launched_in_one_image_only(lines), missing)
+
+
+class Tc02FoldedPolicyTest(unittest.TestCase):
+    @staticmethod
+    def _load_policy():
+        repo_root = Path(__file__).resolve().parents[4]
+        module_path = (
+            repo_root / "pla" / "prefill" / "flashqla" / "private" /
+            "tc02_folded_policy.py"
+        )
+        spec = importlib.util.spec_from_file_location("_tc02_folded_policy_test", module_path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_preactivated_cap_rules(self):
+        policy = self._load_policy()
+        cap = policy._preactivated_cap
+        # H=64 keeps planner default; H=48 and H=32 run serial for batch <= 2.
+        self.assertEqual(cap(64, 16, (128, 128)), 0)
+        self.assertEqual(cap(48, 16, (192, 64)), -1)
+        self.assertEqual(cap(48, 16, (128, 128, 128)), 0)
+        self.assertEqual(cap(32, 16, (256,)), -1)
+        self.assertEqual(cap(32, 8, (896, 128)), -1)
+        self.assertEqual(cap(32, 16, (128, 128, 128)), 0)
+        # H=24: 3-way on single/7:1, 2-way on long 3:1 pairs.
+        self.assertEqual(cap(24, 8, (64,)), 22)
+        self.assertEqual(cap(24, 8, (192, 64)), 96)
+        self.assertEqual(cap(24, 8, (768, 256)), 384)
+        self.assertEqual(cap(24, 8, (896, 128)), 299)
+        # H=16: 4-way on single >= 64 chunks; balanced/3:1/7:1 pairs.
+        self.assertEqual(cap(16, 4, (64,)), 16)
+        self.assertEqual(cap(16, 16, (128, 128)), -1)
+        self.assertEqual(cap(16, 16, (512, 512)), 256)
+        self.assertEqual(cap(16, 4, (192, 64)), 64)
+        self.assertEqual(cap(16, 4, (896, 128)), 0)
+        # H=8: batch=2 long pack and batch=4 balanced pack.
+        self.assertEqual(cap(8, 2, (256, 256)), 64)
+        self.assertEqual(cap(8, 2, (256, 256, 256, 256)), 128)
+        self.assertEqual(cap(8, 2, (128, 128, 128, 128)), -1)
+
+    def test_folded_schedule_admits_equal_head_multi_sequence(self):
+        policy = self._load_policy()
+        # (H, Hg) = (16, 16) multi-seq is now admitted on the calibrated path.
+        self.assertEqual(
+            policy.folded_schedule(16, 16, (0, 4096, 8192), False, True, True),
+            -1,
+        )
+        self.assertEqual(
+            policy.folded_schedule(16, 16, (0, 16384, 32768), False, True, True),
+            256,
+        )
 
 
 if __name__ == "__main__":

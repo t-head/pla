@@ -137,6 +137,209 @@ __device__ __forceinline__ bool structural_pair(
     return __all_sync(0xffffffff, parallel);
 }
 
+
+// Vectorized 8-byte BF16 structural_pair for TC02 coalesced guard.
+template <typename E>
+__device__ __forceinline__ bool structural_pair_vec(
+    const E* k, int first, int second, int key_heads, int head, int lane) {
+    if constexpr (sizeof(E) == 2 && __is_same(E, __ppu_bfloat16)) {
+        if ((reinterpret_cast<uintptr_t>(k) & 7u) != 0)
+            return structural_pair(k, first, second, key_heads, head, lane);
+        const int64_t row0 = (int64_t(first) * key_heads + head) * 128 + lane * 4;
+        const int64_t row1 = (int64_t(second) * key_heads + head) * 128 + lane * 4;
+        const uint2 au = *reinterpret_cast<const uint2*>(k + row0);
+        const uint2 bu = *reinterpret_cast<const uint2*>(k + row1);
+        const auto* ap = reinterpret_cast<const __ppu_bfloat162*>(&au);
+        const auto* bp = reinterpret_cast<const __ppu_bfloat162*>(&bu);
+        const float2 a01 = PLA_BF1622FLOAT2(ap[0]), a23 = PLA_BF1622FLOAT2(ap[1]);
+        const float2 b01 = PLA_BF1622FLOAT2(bp[0]), b23 = PLA_BF1622FLOAT2(bp[1]);
+        float af[4] = {a01.x, a01.y, a23.x, a23.y};
+        float bf[4] = {b01.x, b01.y, b23.x, b23.y};
+        float dot32 = 0.f, absolute32 = 0.f;
+        bool exact_products = true;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float product = __fmul_rn(af[j], bf[j]);
+            const uint32_t am = __float_as_uint(af[j]) & 0x7fffffffu;
+            const uint32_t bm = __float_as_uint(bf[j]) & 0x7fffffffu;
+            const uint32_t pm = __float_as_uint(product) & 0x7fffffffu;
+            exact_products = exact_products && am < 0x7f800000u && bm < 0x7f800000u &&
+                ((am == 0 || bm == 0) || (pm >= 0x00800000u && pm < 0x7f800000u));
+            dot32 = __fadd_rn(dot32, product);
+            absolute32 = __fadd_rn(absolute32, __uint_as_float(pm));
+        }
+        bool nonparallel = false;
+        if (lane == 0) {
+            const float a0 = af[0], a1 = af[1], b0 = bf[0], b1 = bf[1];
+            const uint32_t a0m = __float_as_uint(a0) & 0x7fffffffu;
+            const uint32_t a1m = __float_as_uint(a1) & 0x7fffffffu;
+            const uint32_t b0m = __float_as_uint(b0) & 0x7fffffffu;
+            const uint32_t b1m = __float_as_uint(b1) & 0x7fffffffu;
+            const bool finite_inputs =
+                (a0m == 0 || (a0m >= 0x00800000u && a0m < 0x7f800000u)) &&
+                (a1m == 0 || (a1m >= 0x00800000u && a1m < 0x7f800000u)) &&
+                (b0m == 0 || (b0m >= 0x00800000u && b0m < 0x7f800000u)) &&
+                (b1m == 0 || (b1m >= 0x00800000u && b1m < 0x7f800000u));
+            const float p = __fmul_rn(a0, b1), q = __fmul_rn(a1, b0);
+            const uint32_t pm = __float_as_uint(p) & 0x7fffffffu;
+            const uint32_t qm = __float_as_uint(q) & 0x7fffffffu;
+            const bool exact_p = a0m == 0 || b1m == 0 || (pm >= 0x00800000u && pm < 0x7f800000u);
+            const bool exact_q = a1m == 0 || b0m == 0 || (qm >= 0x00800000u && qm < 0x7f800000u);
+            const bool overlap = (a0m != 0 && b0m != 0) || (a1m != 0 && b1m != 0);
+            nonparallel = finite_inputs && exact_p && exact_q && overlap && p != q;
+        }
+        nonparallel = __any_sync(0xffffffff, nonparallel);
+        exact_products = __all_sync(0xffffffff, exact_products);
+        #pragma unroll
+        for (int offset = 16; offset; offset >>= 1) {
+            dot32 = __fadd_rn(dot32, __shfl_xor_sync(0xffffffff, dot32, offset));
+            absolute32 = __fadd_rn(absolute32, __shfl_xor_sync(0xffffffff, absolute32, offset));
+        }
+        const float bound32 = __fadd_rn(__fmul_rn(absolute32, 0x1p-20f), 0x1p-119f);
+        const bool finite_sums = (__float_as_uint(dot32) & 0x7f800000u) != 0x7f800000u &&
+                                 (__float_as_uint(absolute32) & 0x7f800000u) != 0x7f800000u;
+        const bool reject = nonparallel && exact_products && finite_sums && fabsf(dot32) > bound32;
+        if (__all_sync(0xffffffff, reject)) return false;
+
+        double a[4], b[4];
+        bool finite = true, nonzero_a = false, nonzero_b = false, overlap = false;
+        int pivot = 128;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int dk = lane * 4 + j;
+            const float av = af[j], bv = bf[j];
+            a[j] = double(av); b[j] = double(bv);
+            finite = finite && (__float_as_uint(av) & 0x7f800000u) != 0x7f800000u
+                            && (__float_as_uint(bv) & 0x7f800000u) != 0x7f800000u;
+            nonzero_a = nonzero_a || a[j] != 0.;
+            nonzero_b = nonzero_b || b[j] != 0.;
+            overlap = overlap || (a[j] != 0. && b[j] != 0.);
+            if (a[j] != 0. && dk < pivot) pivot = dk;
+        }
+        if (__any_sync(0xffffffff, !finite) ||
+            !__any_sync(0xffffffff, nonzero_a) ||
+            !__any_sync(0xffffffff, nonzero_b)) return true;
+        if (!__any_sync(0xffffffff, overlap)) return true;
+        double dot64 = 0., absolute64 = 0.;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const double product = a[j] * b[j];
+            dot64 += product;
+            absolute64 += fabs(product);
+        }
+        dot64 = warp_sum(dot64);
+        absolute64 = warp_sum(absolute64);
+        if (__any_sync(0xffffffff, fabs(dot64) <= absolute64 * 0x1p-49)) return true;
+        #pragma unroll
+        for (int offset = 16; offset; offset >>= 1) {
+            const int other = __shfl_xor_sync(0xffffffff, pivot, offset);
+            pivot = pivot < other ? pivot : other;
+        }
+        double pa = 0., pb = 0.;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if ((pivot & 3) == j) { pa = a[j]; pb = b[j]; }
+        }
+        pa = __shfl_sync(0xffffffff, pa, pivot >> 2);
+        pb = __shfl_sync(0xffffffff, pb, pivot >> 2);
+        bool parallel = true;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            parallel = parallel && a[j] * pb == b[j] * pa;
+        return __all_sync(0xffffffff, parallel);
+    } else {
+        return structural_pair(k, first, second, key_heads, head, lane);
+    }
+}
+
+template <typename E>
+__global__ __launch_bounds__(128) void guard_coalesced_tc02_kernel(
+    const E* k, const int32_t* cu, int32_t* flags,
+    int tokens, int key_heads, int sequences, bool include_empty,
+    const float* beta, int heads) {
+    if (blockIdx.x == 0) {
+        if (threadIdx.x == 0 && cu[0] != 0) __trap();
+        for (int seq = threadIdx.x; seq < sequences; seq += 128) {
+            const int bos = cu[seq], eos = cu[seq + 1];
+            if (bos < 0 || eos < bos || eos > tokens) __trap();
+            const int len = eos - bos;
+            if (len <= 3 && (len > 0 || include_empty)) {
+                for (int kh = 0; kh < key_heads; ++kh)
+                    flags[int64_t(seq) * key_heads + kh] = 1;
+            }
+        }
+    }
+    const int64_t window = int64_t(blockIdx.x) * 32;
+    const int last = cu[sequences];
+    if (window >= tokens || window >= last) return;
+    const int64_t end = window + 32 < last ? window + 32 : last;
+    __shared__ int s_seq0;
+    if (threadIdx.x == 0) {
+        int lo = 0, hi = sequences;
+        while (lo < hi) {
+            const int mid = int((int64_t(lo) + hi + 1) / 2);
+            if (cu[mid] <= window) lo = mid; else hi = mid - 1;
+        }
+        s_seq0 = lo;
+    }
+    __syncthreads();
+    const int seq0 = s_seq0;
+
+    if (beta != nullptr && heads > 0) {
+        const int ratio = heads / key_heads;
+        if (cu[seq0 + 1] >= end) {
+            if (cu[seq0 + 1] - cu[seq0] > 3) {
+                const int64_t base = window * heads;
+                const int64_t count = (end - window) * heads;
+                if ((heads & 3) == 0 && !(reinterpret_cast<uintptr_t>(beta) & 15u)) {
+                    const float4* b4 = reinterpret_cast<const float4*>(beta + base);
+                    const int64_t count4 = count >> 2;
+                    for (int64_t i = threadIdx.x; i < count4; i += 128) {
+                        const float4 v = b4[i];
+                        if (v.x == 1.f || v.y == 1.f || v.z == 1.f || v.w == 1.f) {
+                            const int h0 = int((i << 2) % heads);
+                            if (v.x == 1.f) atomicOr(flags + int64_t(seq0) * key_heads + h0 / ratio, 1);
+                            if (v.y == 1.f) atomicOr(flags + int64_t(seq0) * key_heads + (h0 + 1) / ratio, 1);
+                            if (v.z == 1.f) atomicOr(flags + int64_t(seq0) * key_heads + (h0 + 2) / ratio, 1);
+                            if (v.w == 1.f) atomicOr(flags + int64_t(seq0) * key_heads + (h0 + 3) / ratio, 1);
+                        }
+                    }
+                } else {
+                    for (int64_t i = threadIdx.x; i < count; i += 128) {
+                        if (beta[base + i] == 1.f)
+                            atomicOr(flags + int64_t(seq0) * key_heads + int(i % heads) / ratio, 1);
+                    }
+                }
+            }
+        } else {
+            for (int seq = seq0; seq < sequences && cu[seq] < end; ++seq) {
+                const int bos = cu[seq], eos = cu[seq + 1];
+                if (eos - bos <= 3) continue;
+                const int64_t t0 = bos > window ? bos : window;
+                const int64_t t1 = eos < end ? eos : end;
+                const int64_t base = t0 * heads;
+                const int64_t count = (t1 - t0) * heads;
+                for (int64_t i = threadIdx.x; i < count; i += 128) {
+                    if (beta[base + i] == 1.f)
+                        atomicOr(flags + int64_t(seq) * key_heads + int(i % heads) / ratio, 1);
+                }
+            }
+        }
+    }
+
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    for (int seq = seq0; seq < sequences && cu[seq] < end; ++seq) {
+        const int bos = cu[seq], eos = cu[seq + 1];
+        if (eos - bos <= 3) continue;
+        const int64_t first = int64_t(bos) + ((window > bos ? window - bos : 0) + 31) / 32 * 32;
+        if (first >= eos || first >= end || first + 1 >= eos) continue;
+        for (int kh = warp; kh < key_heads; kh += 4) {
+            if (structural_pair_vec(k, int(first), int(first + 1), key_heads, kh, lane) && lane == 0)
+                atomicOr(flags + int64_t(seq) * key_heads + kh, 1);
+        }
+    }
+}
+
 // Isolated scheduling/data-movement variants; classifier and FP64 math unchanged.
 __global__ void guard_init_parallel_kernel(const int32_t* cu,int32_t* flags,
     int tokens,int key_heads,int sequences,bool include_empty) {
@@ -561,6 +764,12 @@ template <typename E, int Columns, bool FuseSuffix = false, bool LoadLiveInitial
 __global__ __launch_bounds__(128) void repair_staged_kernel(Arguments a) {
     using Accumulator = double;
     if constexpr (FuseSuffix) zero_suffix_inline<E>(a);
+    if (a.flags) {
+        int any = 0;
+        const int nflags = a.sequences * a.key_heads;
+        for (int i = threadIdx.x; i < nflags; i += 128) any |= a.flags[i];
+        if (__syncthreads_or(any) == 0) return;
+    }
     constexpr int Tile = 32, Width = 4 * Columns, Groups = 128 / Width;
     __shared__ E shared_q[Tile * 128], shared_k[Tile * 128];
     __shared__ E shared_v[Tile * Width], shared_out[Tile * Width];
@@ -747,6 +956,128 @@ void launch_guard(const void* k, const int32_t* cu, int32_t* flags,
         guard_kernel<<<tasks,128,0,stream>>>(static_cast<const __half*>(k),cu,flags,tokens,key_heads,include_empty,beta,heads);
     else
         guard_kernel<<<tasks,128,0,stream>>>(static_cast<const __ppu_bfloat16*>(k),cu,flags,tokens,key_heads,include_empty,beta,heads);
+}
+
+__global__ __launch_bounds__(256) void cumsum_and_guard_tc02_kernel(
+    const float* __restrict__ g,
+    const int32_t* __restrict__ cu_seqlens,
+    const int32_t* __restrict__ chunk_indices,
+    float* __restrict__ g_cum,
+    const __ppu_bfloat16* __restrict__ k,
+    const float* __restrict__ beta,
+    int32_t* __restrict__ flags,
+    int tokens, int heads, int key_heads, int sequences, bool include_empty) {
+    constexpr int CS = 32;
+    const int global_chunk = blockIdx.x;
+    const int seq = chunk_indices[global_chunk * 2];
+    const int local_chunk = chunk_indices[global_chunk * 2 + 1];
+    if (global_chunk == 0 && threadIdx.x == 0 && cu_seqlens[0] != 0) __trap();
+    const int seq_start = cu_seqlens[seq];
+    const int seq_end = cu_seqlens[seq + 1];
+    if (seq_start < 0 || seq_end < seq_start || seq_end > tokens) __trap();
+    const int c_start = seq_start + local_chunk * CS;
+    if (c_start >= seq_end) return;
+    int count = seq_end - c_start;
+    if (count > CS) count = CS;
+
+    // Phase 1: Bit-exact float4 SMEM chunk_local_cumsum
+    extern __shared__ float sg[];
+    const int h4 = heads >> 2;
+    const int total4 = count * h4;
+    const float4* __restrict__ g4 =
+        reinterpret_cast<const float4*>(g + (int64_t)c_start * heads);
+    float4* sg4 = reinterpret_cast<float4*>(sg);
+    for (int i = threadIdx.x; i < total4; i += 256) {
+        sg4[i] = g4[i];
+    }
+    __syncthreads();
+    if (threadIdx.x < heads) {
+        const int h = threadIdx.x;
+        float acc = 0.0f;
+        if (count == CS) {
+            #pragma unroll
+            for (int r = 0; r < CS; ++r) {
+                acc += sg[r * heads + h];
+                sg[r * heads + h] = acc;
+            }
+        } else {
+            for (int r = 0; r < count; ++r) {
+                acc += sg[r * heads + h];
+                sg[r * heads + h] = acc;
+            }
+        }
+    }
+    __syncthreads();
+    float4* __restrict__ out4 =
+        reinterpret_cast<float4*>(g_cum + (int64_t)c_start * heads);
+    for (int i = threadIdx.x; i < total4; i += 256) {
+        out4[i] = sg4[i];
+    }
+
+    // Phase 2: Short-sequence mark OR coalesced float4 beta == 1.0f scan
+    const int seq_len = seq_end - seq_start;
+    if (seq_len <= 3) {
+        if (local_chunk == 0 && (seq_len > 0 || include_empty) && threadIdx.x < key_heads) {
+            flags[int64_t(seq) * key_heads + threadIdx.x] = 1;
+        }
+        return;
+    }
+    const int ratio = heads / key_heads;
+    const float4* __restrict__ b4 =
+        reinterpret_cast<const float4*>(beta + (int64_t)c_start * heads);
+    for (int i = threadIdx.x; i < total4; i += 256) {
+        const float4 bv = b4[i];
+        if (bv.x == 1.f || bv.y == 1.f || bv.z == 1.f || bv.w == 1.f) {
+            const int base_h = (i * 4) % heads;
+            const int64_t row = int64_t(seq) * key_heads;
+            if (bv.x == 1.f) atomicOr(flags + row + (base_h + 0) / ratio, 1);
+            if (bv.y == 1.f) atomicOr(flags + row + (base_h + 1) / ratio, 1);
+            if (bv.z == 1.f) atomicOr(flags + row + (base_h + 2) / ratio, 1);
+            if (bv.w == 1.f) atomicOr(flags + row + (base_h + 3) / ratio, 1);
+        }
+    }
+
+    // Phase 3: Parallel structural_pair_vec across all 8 warps
+    if (c_start + 1 < seq_end) {
+        const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+        for (int kh = warp; kh < key_heads; kh += 8) {
+            if (structural_pair_vec(k, c_start, c_start + 1, key_heads, kh, lane) && lane == 0) {
+                atomicOr(flags + int64_t(seq) * key_heads + kh, 1);
+            }
+        }
+    }
+}
+
+void launch_cumsum_and_guard_tc02(
+    const float* g, const int32_t* cu, const int32_t* chunk_indices,
+    float* g_cum, const void* k, const float* beta, int32_t* flags,
+    int num_chunks, int tokens, int heads, int key_heads, int sequences,
+    bool include_empty, hggcStream_t stream) {
+    hggcMemsetAsync(flags, 0, sizeof(int32_t) * int64_t(sequences) * key_heads, stream);
+    if (num_chunks > 0) {
+        const size_t smem_bytes = size_t(32) * heads * sizeof(float);
+        cumsum_and_guard_tc02_kernel<<<num_chunks, 256, smem_bytes, stream>>>(
+            g, cu, chunk_indices, g_cum,
+            static_cast<const __ppu_bfloat16*>(k), beta, flags,
+            tokens, heads, key_heads, sequences, include_empty);
+    }
+}
+
+void launch_guard_coalesced_tc02(const void* k, const int32_t* cu, int32_t* flags,
+    int tokens, int key_heads, int sequences, int dtype_tag, bool include_empty,
+    hggcStream_t stream, const float* beta, int heads) {
+    const int64_t tasks = int64_t(sequences) * key_heads;
+    if (!tasks) return;
+    hggcMemsetAsync(flags, 0, sizeof(int32_t) * tasks, stream);
+    const int num_windows = tokens > 0 ? int((int64_t(tokens) + 31) / 32) : 1;
+    if (dtype_tag == 0)
+        guard_coalesced_tc02_kernel<<<num_windows, 128, 0, stream>>>(
+            static_cast<const __half*>(k), cu, flags, tokens, key_heads,
+            sequences, include_empty, beta, heads);
+    else
+        guard_coalesced_tc02_kernel<<<num_windows, 128, 0, stream>>>(
+            static_cast<const __ppu_bfloat16*>(k), cu, flags, tokens, key_heads,
+            sequences, include_empty, beta, heads);
 }
 
 void launch_repair(Arguments a, int dtype_tag, hggcStream_t stream, int block_cap) {

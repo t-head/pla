@@ -350,47 +350,131 @@ correct_h0_cute_kernel(
         }
     };
 
+    constexpr int first_iter = (Pipe && !std::is_void_v<FirstSegment>) ? 1 : 0;
     if constexpr (Pipe) {
         // Start the first transition and ht fetches before the raw-state load
         // so their latencies overlap; neither touches the output stage.
-        if (num_iters > 0) {
-            const int cp_idx = seq_start;
+        if (num_iters > first_iter) {
+            const int cp_idx = seq_start + first_iter;
             if (cp_idx >= 0 && cp_idx < cp_batch_size &&
                 fallback_mask[cp_idx * H + head_idx]) {
-                ch0_issue_mt(mt_buf, mt_buffer + (int64_t)cp_idx * H * CH0_DK * CH0_DK +
+                ch0_issue_mt(mt_buf + (first_iter & 1) * MT_ELEMS,
+                             mt_buffer + (int64_t)cp_idx * H * CH0_DK * CH0_DK +
                                          (int64_t)head_idx * CH0_DK * CH0_DK);
             }
-            load_ht(seq_start);
+            load_ht(cp_idx);
         }
-        if (has_raw) {
-            load_raw(raw_h0_indices != nullptr
-                ? raw_h0_indices[raw_batch_idx] : raw_batch_idx);
-            __syncthreads();
-            const int raw_ld = raw_h0_k_last ? CH0_RAW_T_LD : CH0_OUT_LD;
-            CUTE_UNROLL
-            for (int m = 0; m < cute::size<1>(tc); ++m) {
-              CUTE_UNROLL
-              for (int n = 0; n < cute::size<2>(tc); ++n) {
-                CUTE_UNROLL
-                for (int vv = 0; vv < cute::size<0>(tc); ++vv) {
-                  auto crd = tc(vv, m, n);
-                  rH(vv, m, n) =
-                      out_stage[cute::get<0>(crd) * raw_ld + cute::get<1>(crd)];
+        if constexpr (!std::is_void_v<FirstSegment>) {
+            // Seeded first segment already lives in cp_h0[seq_start + 1].
+            // Copy cp_h0[seq_start] directly via float4 without touching rH or out_stage.
+            if (seq_start >= 0 && seq_start < cp_batch_size) {
+                if (has_raw && !raw_h0_k_last && !raw_h0_is_bf16 && !cp_h0_is_bf16) {
+                    const int raw_state_idx = raw_h0_indices != nullptr
+                        ? raw_h0_indices[raw_batch_idx] : raw_batch_idx;
+                    const int64_t base =
+                        ((int64_t)raw_state_idx * H + head_idx) * CH0_DK * CH0_DV;
+                    CUTE_UNROLL
+                    for (int j = 0; j < OUT_VECS; ++j) {
+                        const int idx = tx + WG * j;
+                        const int row = idx / (CH0_DVT / 4);
+                        const int col = idx % (CH0_DVT / 4) * 4;
+                        const float4 v = *reinterpret_cast<const float4*>(
+                            reinterpret_cast<const float*>(raw_h0) + base +
+                            (int64_t)row * CH0_DV + dv_tile * CH0_DVT + col);
+                        const int64_t off = ch0_off(seq_start, head_idx, row, dv_tile, col, H);
+                        *reinterpret_cast<float4*>(reinterpret_cast<float*>(cp_h0) + off) = v;
+                    }
+                } else if (!has_raw && !cp_h0_is_bf16) {
+                    const float4 z4 = make_float4(0.f, 0.f, 0.f, 0.f);
+                    CUTE_UNROLL
+                    for (int j = 0; j < OUT_VECS; ++j) {
+                        const int idx = tx + WG * j;
+                        const int row = idx / (CH0_DVT / 4);
+                        const int col = idx % (CH0_DVT / 4) * 4;
+                        const int64_t off = ch0_off(seq_start, head_idx, row, dv_tile, col, H);
+                        *reinterpret_cast<float4*>(reinterpret_cast<float*>(cp_h0) + off) = z4;
+                    }
+                } else {
+                    if (has_raw) {
+                        load_raw(raw_h0_indices != nullptr
+                            ? raw_h0_indices[raw_batch_idx] : raw_batch_idx);
+                        __syncthreads();
+                        const int raw_ld = raw_h0_k_last ? CH0_RAW_T_LD : CH0_OUT_LD;
+                        CUTE_UNROLL
+                        for (int m = 0; m < cute::size<1>(tc); ++m)
+                          CUTE_UNROLL
+                          for (int n = 0; n < cute::size<2>(tc); ++n)
+                            CUTE_UNROLL
+                            for (int vv = 0; vv < cute::size<0>(tc); ++vv) {
+                              auto crd = tc(vv, m, n);
+                              rH(vv, m, n) = out_stage[cute::get<0>(crd) * raw_ld + cute::get<1>(crd)];
+                            }
+                        if (raw_h0_k_last) { __syncthreads(); stage_out(); __syncthreads(); }
+                    } else {
+                        stage_out();
+                        __syncthreads();
+                    }
+                    store_out(seq_start);
                 }
-              }
             }
-            if (raw_h0_k_last && seq_start >= 0 && seq_start < cp_batch_size) {
-                // Re-stage with the output pitch before the row-order store.
+        } else {
+            if (has_raw) {
+                load_raw(raw_h0_indices != nullptr
+                    ? raw_h0_indices[raw_batch_idx] : raw_batch_idx);
                 __syncthreads();
+                const int raw_ld = raw_h0_k_last ? CH0_RAW_T_LD : CH0_OUT_LD;
+                CUTE_UNROLL
+                for (int m = 0; m < cute::size<1>(tc); ++m) {
+                  CUTE_UNROLL
+                  for (int n = 0; n < cute::size<2>(tc); ++n) {
+                    CUTE_UNROLL
+                    for (int vv = 0; vv < cute::size<0>(tc); ++vv) {
+                      auto crd = tc(vv, m, n);
+                      rH(vv, m, n) =
+                          out_stage[cute::get<0>(crd) * raw_ld + cute::get<1>(crd)];
+                    }
+                  }
+                }
+                if (raw_h0_k_last && seq_start >= 0 && seq_start < cp_batch_size) {
+                    // Re-stage with the output pitch before the row-order store.
+                    __syncthreads();
+                    stage_out();
+                    __syncthreads();
+                }
+            } else {
                 stage_out();
                 __syncthreads();
             }
-        } else {
-            stage_out();
-            __syncthreads();
+            // The stage now holds the initial state in row order.
+            if (seq_start >= 0 && seq_start < cp_batch_size) store_out(seq_start);
         }
-        // The stage now holds the initial state in row order.
-        if (seq_start >= 0 && seq_start < cp_batch_size) store_out(seq_start);
+        if constexpr (!std::is_void_v<FirstSegment>) {
+            if (num_iters > 0 && seq_start + 1 >= 0 && seq_start + 1 < cp_batch_size) {
+                __syncthreads();
+                CUTE_UNROLL
+                for (int j = 0; j < OUT_VECS; ++j) {
+                    const int idx = tx + WG * j;
+                    const int row = idx / (CH0_DVT / 4);
+                    const int col = idx % (CH0_DVT / 4) * 4;
+                    const int64_t off = ch0_off(seq_start + 1, head_idx, row, dv_tile, col, H);
+                    *reinterpret_cast<float4*>(out_stage + row * CH0_OUT_LD + col) =
+                        *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(cp_h0) + off);
+                }
+                __syncthreads();
+                CUTE_UNROLL
+                for (int m = 0; m < cute::size<1>(tc); ++m) {
+                  CUTE_UNROLL
+                  for (int n = 0; n < cute::size<2>(tc); ++n) {
+                    CUTE_UNROLL
+                    for (int vv = 0; vv < cute::size<0>(tc); ++vv) {
+                      auto crd = tc(vv, m, n);
+                      rH(vv, m, n) =
+                          out_stage[cute::get<0>(crd) * CH0_OUT_LD + cute::get<1>(crd)];
+                    }
+                  }
+                }
+            }
+        }
     } else {
         if (has_raw) {
             const int raw_state_idx = raw_h0_indices != nullptr
@@ -437,7 +521,7 @@ correct_h0_cute_kernel(
     }
     if (num_iters <= 0) return;
 
-    for (int i_s = 0; i_s < num_iters; ++i_s) {
+    for (int i_s = first_iter; i_s < num_iters; ++i_s) {
         int cp_idx = seq_start + i_s;
         if constexpr (!std::is_void_v<FirstSegment>) {
             if (i_s == 0) {
