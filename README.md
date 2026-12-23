@@ -105,6 +105,14 @@ V, the output gate and the output have 128. Use `dt_bias[H,64]`,
 `[slots,H,128,64]`. Both raw gates also accept a leading singleton axis.
 The output shape is `[1,B,H,128]`. Activations may be BF16 or FP16.
 
+For separate projections, omit `x` and pass `x_qk=` and `x_v=` by keyword
+to the same function. Use `[B,2*H*64]` (all Q heads followed by all K heads)
+and `[B,H*128]` with the same device and activation dtype. Each input must
+have unit channel stride and a row stride at least its width. The two row
+strides can differ. Column slices are read directly without concatenation.
+Check `pla.decode.kda.KDA_MEGA_SUPPORTS_TC02_DK64_SPLIT` for availability.
+Weights, bias and convolution history retain their packed Q|K|V layout.
+
 Convert FP32 convolution weights once with
 `weight.reshape(256 * H, 4).T.contiguous()`. The convolution history
 uses `[slots,256*H,3]` with channel stride 1 and tap stride `256*H`.

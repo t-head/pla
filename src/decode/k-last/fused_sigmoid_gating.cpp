@@ -134,14 +134,15 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last_packed_tunable(
 // the environment variable KDA_DECODE_IMPL=ref routes to the ported NVIDIA
 // reference internally (the reference is not exposed to Python separately).
 void fused_kda_decode_mega_forward(
-    torch::Tensor const& x, torch::Tensor const& weight,
+    std::optional<torch::Tensor> x, torch::Tensor const& weight,
     std::optional<torch::Tensor> bias, torch::Tensor& conv_state,
     torch::Tensor const& raw_g, torch::Tensor const& raw_beta,
     torch::Tensor const& a_log, torch::Tensor const& dt_bias,
     torch::Tensor const& state_indices, torch::Tensor& state,
     torch::Tensor& out, std::optional<double> lower_bound,
     std::optional<torch::Tensor> output_gate,
-    std::optional<torch::Tensor> norm_weight, double norm_eps);
+    std::optional<torch::Tensor> norm_weight, double norm_eps,
+    std::optional<torch::Tensor> x_qk, std::optional<torch::Tensor> x_v);
 
 // Recurrent KDA from raw gate / beta inputs, signature-compatible with vLLM's
 // Triton fused_recurrent_kda plus a trailing is_sglang pad-slot switch.
@@ -239,13 +240,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fused_kda_decode_mega_forward", &fused_kda_decode_mega_forward,
           "Kimi K3 KDA decode fused kernel (vllm contract; PPU-native BF16/FP16 by "
           "default, KDA_DECODE_IMPL=ref switches to the reference internally)",
-          py::arg("x"), py::arg("weight"), py::arg("bias") = std::nullopt,
+          py::arg("x") = std::nullopt, py::arg("weight"), py::arg("bias") = std::nullopt,
           py::arg("conv_state"), py::arg("raw_g"), py::arg("raw_beta"),
           py::arg("a_log"), py::arg("dt_bias"), py::arg("state_indices"),
           py::arg("state"), py::arg("out"),
           py::arg("lower_bound") = std::nullopt,
           py::arg("output_gate") = std::nullopt,
-          py::arg("norm_weight") = std::nullopt, py::arg("norm_eps") = 1e-5);
+          py::arg("norm_weight") = std::nullopt, py::arg("norm_eps") = 1e-5,
+          py::kw_only(), py::arg("x_qk") = std::nullopt, py::arg("x_v") = std::nullopt);
     m.def("fused_recurrent_kda", &fused_recurrent_kda,
           "Recurrent KDA decode from raw gate/beta (vLLM fused_recurrent_kda "
           "contract; is_sglang selects the sglang pad-slot convention). "

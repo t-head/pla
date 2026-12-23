@@ -951,14 +951,17 @@ __global__ void decode_64(pla::k_last::Mega64Args a) {
   float* s = a.state + slot * a.state_slot + h * V * K;
   float4 row = *reinterpret_cast<const float4*>(s + first * K + col);
 
-  // Two Q warps, two K warps and four V warps. The physical projection
-  // stores all Q heads, then all K heads, then all V heads.
+  // Input channels are local to each projection. Weights and history
+  // still use the full Q|K|V channel index.
   const int width = a.heads * (2 * K + V);
-  const int ch = tid < 2 * K ? (tid / K * a.heads + h) * K + tid % K
-                             : 2 * a.heads * K + h * V + (tid - 2 * K);
+  const bool is_qk = tid < 2 * K;
+  const int input_ch = is_qk ? (tid / K * a.heads + h) * K + tid % K
+                             : h * V + (tid - 2 * K);
+  const int ch = is_qk ? input_ch : 2 * a.heads * K + input_ch;
   T* history = static_cast<T*>(a.conv) + slot * a.conv_slot + ch;
   const T t0 = history[0], t1 = history[width], t2 = history[2 * width];
-  const T x = static_cast<const T*>(a.x)[b * a.x_row + ch];
+  const T x = is_qk ? static_cast<const T*>(a.x_qk)[b * a.x_qk_row + input_ch]
+                    : static_cast<const T*>(a.x_v)[b * a.x_v_row + input_ch];
   float acc = a.bias ? a.bias[ch] : 0.f;
   acc += float(t0) * a.weight[ch];
   acc += float(t1) * a.weight[width + ch];

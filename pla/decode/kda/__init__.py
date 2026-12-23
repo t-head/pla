@@ -44,7 +44,9 @@ Both ops are implemented entirely in C++/CUDA (``src/decode``):
     Q|K|V order (64*H, 64*H, 128*H), FP32 weight as [4,256*H] tap-major,
     and conv_state as [slots,256*H,3] with channel stride 1. raw_g and
     dt_bias have 64 channels per head, output_gate and out have 128.
-    The DK128 weight format [3,4,128*H] is unchanged.
+    For DK64, omit x and pass x_qk=[B,128*H] and x_v=[B,128*H] by
+    keyword to read separate Q|K and V projections with independent row
+    strides. The DK128 weight format [3,4,128*H] is unchanged.
 """
 
 # MUST come before importing the extension: it links against libtorch/libc10 with
@@ -57,9 +59,11 @@ from .._C import fused_recurrent_kda
 from .._C import fused_kda_decode_mega_forward
 
 KDA_MEGA_SUPPORTS_TC02_DK64 = True
+KDA_MEGA_SUPPORTS_TC02_DK64_SPLIT = True
 
 __all__ = [
     'KDA_MEGA_SUPPORTS_TC02_DK64',
+    'KDA_MEGA_SUPPORTS_TC02_DK64_SPLIT',
     'fused_recurrent_kda',
     'fused_kda_decode_mega_forward',
 ]

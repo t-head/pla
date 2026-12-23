@@ -219,12 +219,28 @@ def check_dk64(h, bounded, dtype):
     # Value validation rejects positive out-of-range indices before dispatch.
     last = -1 if os.environ.get("PLA_SANITY_CHECK") == "1" else 2
     indices = torch.tensor([1, 0, -1, last], dtype=torch.int32, device="cuda")
-    ref.fused_kda_decode_ppu_forward(
-        x=x.cuda(), weight=w.cuda(), bias=bias.cuda(), conv_state=conv,
+    args = dict(
+        weight=w.cuda(), bias=bias.cuda(),
         raw_g=g.cuda(), raw_beta=beta.cuda(), a_log=alog.cuda(), dt_bias=dt_bias.cuda(),
-        state_indices=indices, state=pool, out=out, lower_bound=-5. if bounded else None,
+        state_indices=indices, lower_bound=-5. if bounded else None,
         output_gate=gate.cuda() if bounded else None, norm_weight=norm.cuda() if bounded else None,
         norm_eps=ref.NORM_EPS)
+
+    # Two independent projection views with different row pitches and offsets.
+    packed = x.cuda()
+    half = width // 2
+    x_qk = packed.new_full((packed.size(0), half + 17), float("nan"))[:, 3:3 + half]
+    x_v = packed.new_full((packed.size(0), half + 31), float("nan"))[:, 9:9 + half]
+    x_qk.copy_(packed[:, :half])
+    x_v.copy_(packed[:, half:])
+    split_pool, split_conv = pool.clone(), conv.clone()
+    split_out = torch.full_like(out, float("nan"))
+    ref.fused_kda_decode_ppu_forward(
+        x=packed, conv_state=conv, state=pool, out=out, **args)
+    ref.fused_kda_decode_ppu_forward(
+        x_qk=x_qk, x_v=x_v, conv_state=split_conv, state=split_pool, out=split_out, **args)
+    for actual, expected in ((split_out, out), (split_pool, pool), (split_conv, conv)):
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
     slots = [1, 0]
     taps = torch.cat((history[slots], x[:2, :, None]), -1)
@@ -311,7 +327,7 @@ def main():
 
     rectangular = []
     if torch.cuda.get_device_capability() == (8, 9):
-        rect_heads = (4, 8, 16, 32) if tuple(heads) == SUPPORTED_HEADS else heads
+        rect_heads = (4, 8, 16, 32, 64) if tuple(heads) == SUPPORTED_HEADS else heads
         rectangular = [(h, bounded) for h in rect_heads for bounded in (False, True)]
     rep = CaseReporter("kda_decode_mega", caselist_path, total=len(combos) + len(rectangular))
     rep.header()

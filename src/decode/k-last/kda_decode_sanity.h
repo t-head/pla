@@ -49,7 +49,8 @@ inline void check_kda_decode_inputs(
     const at::Tensor& state_indices, const at::Tensor& state,
     const at::Tensor& out, const std::optional<double>& lower_bound,
     const std::optional<at::Tensor>& output_gate,
-    const std::optional<at::Tensor>& norm_weight, double norm_eps) {
+    const std::optional<at::Tensor>& norm_weight, double norm_eps,
+    const at::Tensor* x_v = nullptr) {
   const pla::sanity::Context check("fused_kda_decode", x);
   if (!check) return;
   for (const auto& item : std::initializer_list<std::pair<const char*, at::Tensor>>{
@@ -59,6 +60,7 @@ inline void check_kda_decode_inputs(
            {"state", state}, {"out", out}})
     check.tensor(item.second, item.first);
   if (bias) check.tensor(*bias, "bias");
+  if (x_v) check.tensor(*x_v, "x_v");
   if (output_gate) check.tensor(*output_gate, "output_gate");
   if (norm_weight) check.tensor(*norm_weight, "norm_weight");
   check.check(x.size(0) <= std::numeric_limits<int>::max() &&
@@ -92,6 +94,7 @@ inline void check_kda_decode_inputs(
     if (slot == 0) continue;
     has_active_input = true;
     check.finite(x.select(0, n), "selected x");
+    if (x_v) check.finite(x_v->select(0, n), "selected x_v");
     check.finite(state.select(0, slot), "selected state");
     check.finite(conv_state.select(0, slot), "selected conv_state");
     if (output_gate)

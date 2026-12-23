@@ -57,14 +57,14 @@ enum class MegaDType : int {
 
 // TC02 rectangular heads. All strides below count elements, not bytes.
 struct Mega64Args {
-    const void *x, *g, *beta, *output_gate;
+    const void *x_qk, *x_v, *g, *beta, *output_gate;
     const float *weight, *bias, *a_log, *dt_bias, *norm_weight;
     const int32_t* indices;
     void *conv, *out;
     float* state;
     int heads;
     int64_t slots;  // Common addressable prefix of both pools.
-    int64_t x_row, g_row, beta_row, gate_row, conv_slot, state_slot;
+    int64_t x_qk_row, x_v_row, g_row, beta_row, gate_row, conv_slot, state_slot;
     float lower_bound, norm_eps;
     bool bounded;
 };

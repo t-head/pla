@@ -75,17 +75,22 @@ void fused_kda_decode_ref_forward(
 // float16 (chosen from x.scalar_type()); the ref path is bf16-only.
 // ----------------------------------------------------------------------------
 void fused_kda_decode_mega_forward(
-    at::Tensor const& x, at::Tensor const& weight,
+    std::optional<at::Tensor> packed_x, at::Tensor const& weight,
     std::optional<at::Tensor> bias, at::Tensor& conv_state,
     at::Tensor const& raw_g, at::Tensor const& raw_beta, at::Tensor const& a_log,
     at::Tensor const& dt_bias, at::Tensor const& state_indices,
     at::Tensor& state, at::Tensor& out, std::optional<double> lower_bound,
     std::optional<at::Tensor> output_gate, std::optional<at::Tensor> norm_weight,
-    double norm_eps) {
+    double norm_eps, std::optional<at::Tensor> x_qk, std::optional<at::Tensor> split_v) {
   constexpr int kHeadDim = 128;
   constexpr int kConvWidth = 4;
   const bool dk64 = state.dim() == 4 && state.size(3) == 64;
   const int key_dim = dk64 ? 64 : kHeadDim;
+  TORCH_CHECK(x_qk.has_value() == split_v.has_value() &&
+                  packed_x.has_value() != x_qk.has_value(),
+              "provide either packed x or both x_qk and x_v");
+  TORCH_CHECK(!split_v || dk64, "split x_qk and x_v require DK64");
+  const auto& x = packed_x ? *packed_x : *x_qk;
 
   if (pla::bypass::enabled()) {
     const int batch = x.dim() >= 1 ? x.size(0) : 0;
@@ -94,7 +99,8 @@ void fused_kda_decode_mega_forward(
                           get_dtype_string(x), true, nullptr,
                           static_cast<float>(lower_bound.value_or(-5.0)));
     if (pla::instrument::show_params()) pla::instrument::dump_metadata("fused_kda_decode_mega", {
-        {"x", &x}, {"weight", &weight}, {"bias", bias ? &*bias : nullptr},
+        {split_v ? "x_qk" : "x", &x}, {"x_v", split_v ? &*split_v : nullptr},
+        {"weight", &weight}, {"bias", bias ? &*bias : nullptr},
         {"conv_state", &conv_state}, {"raw_g", &raw_g}, {"raw_beta", &raw_beta},
         {"a_log", &a_log}, {"dt_bias", &dt_bias}, {"state_indices", &state_indices},
         {"state", &state}, {"out", &out},
@@ -142,7 +148,7 @@ void fused_kda_decode_mega_forward(
   TORCH_CHECK(state_indices.is_cuda() && state_indices.scalar_type() == at::kInt,
               "state_indices must be a CUDA int32 tensor");
 
-  TORCH_CHECK(x.dim() == 2, "x must contain packed [B, Q|K|V] rows");
+  TORCH_CHECK(x.dim() == 2, "x or x_qk must be a matrix");
   if (dk64) {
     auto const* props = at::cuda::getCurrentDeviceProperties();
     TORCH_CHECK(props->major == 8 && props->minor == 9, "DK64 KDA decode requires TC02");
@@ -162,10 +168,20 @@ void fused_kda_decode_mega_forward(
                 "DK64 requires nonempty pools and 16-byte aligned state rows");
   }
   int const batch_size = static_cast<int>(x.size(0));
-  int64_t const qkv_width = x.size(1);
-  int const num_heads = dk64 ? state.size(1) : qkv_width / (3 * kHeadDim);
-  TORCH_CHECK(qkv_width == int64_t(num_heads) * (2 * key_dim + kHeadDim),
-              "x must have width H * (2 * DK + 128)");
+  int const num_heads = dk64 ? state.size(1) : x.size(1) / (3 * kHeadDim);
+  int64_t const qkv_width = int64_t(num_heads) * (2 * key_dim + kHeadDim);
+  if (split_v) {
+    TORCH_CHECK(split_v->device() == x.device() && split_v->scalar_type() == act_dtype,
+                "x_qk and x_v must have the same device and dtype");
+    TORCH_CHECK(x.size(1) == 2 * num_heads * key_dim && split_v->dim() == 2 &&
+                    split_v->size(0) == batch_size && split_v->size(1) == num_heads * kHeadDim,
+                "expected x_qk[B,2*H*64] and x_v[B,H*128]");
+    TORCH_CHECK(x.stride(0) >= x.size(1) && split_v->stride(0) >= split_v->size(1) &&
+                    split_v->stride(1) == 1,
+                "split inputs require non-overlapping rows and unit channel stride");
+  } else {
+    TORCH_CHECK(x.size(1) == qkv_width, "x must have width H * (2 * DK + 128)");
+  }
   TORCH_CHECK(
       dk64 || num_heads == 4 || num_heads == 6 || num_heads == 8 || num_heads == 12 ||
           num_heads == 16 || num_heads == 24 || num_heads == 48 ||
@@ -269,16 +285,20 @@ void fused_kda_decode_mega_forward(
 
   check_kda_decode_inputs(x, weight, bias, conv_state, raw_g, raw_beta, a_log,
                           dt_bias, state_indices, state, out, lower_bound,
-                          output_gate, norm_weight, norm_eps);
+                          output_gate, norm_weight, norm_eps, split_v ? &*split_v : nullptr);
 
   if (dk64) {
     using namespace pla::k_last;
-    Mega64Args args{x.data_ptr(), raw_g.data_ptr(), raw_beta.data_ptr(), output_gate_ptr,
+    // Packed rows are two views with the same pitch. Split rows have independent pitches.
+    const void* v = split_v ? split_v->data_ptr()
+                            : static_cast<const char*>(x.data_ptr()) + 2 * dim * x.element_size();
+    Mega64Args args{x.data_ptr(), v, raw_g.data_ptr(), raw_beta.data_ptr(), output_gate_ptr,
                     weight.data_ptr<float>(), bias_q_ptr, a_log.data_ptr<float>(),
                     dt_bias.data_ptr<float>(), norm_weight_ptr, state_indices.data_ptr<int32_t>(),
                     conv_state.data_ptr(), out.data_ptr(), state.data_ptr<float>(), num_heads,
                     std::min(state.size(0), conv_state.size(0)),
-                    x.stride(0), raw_g.stride(-3), raw_beta.stride(-2), output_gate_row_stride,
+                    x.stride(0), split_v ? split_v->stride(0) : x.stride(0),
+                    raw_g.stride(-3), raw_beta.stride(-2), output_gate_row_stride,
                     conv_state.stride(0), state.stride(0), float(lower_bound.value_or(0.0)),
                     float(norm_eps), lower_bound.has_value()};
     launch_kda_decode_64(act_dtype == at::kBFloat16 ? MegaDType::kBFloat16 : MegaDType::kFloat16,
