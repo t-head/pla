@@ -866,7 +866,7 @@ void launch_materialize(const Materialize& p, hggcStream_t stream) {
       p.key_dim == 128 && p.value_dim == 128) {
     const unsigned heads = unsigned(p.batch) * p.layers * p.value_heads;
     if (p.state.dtype == BF16)
-      launch_cached_tiles<BF, 32>(p, heads, stream);
+      launch_cached_tiles<BF, 32>(p, heads, stream, is_890p());
     else if (heads <= 48)
       // Narrow FP32 tiles expose more parallelism on small grids.
       launch_cached_tiles<float, 16>(p, heads, stream);

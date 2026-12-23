@@ -471,9 +471,58 @@ void launch_sglang_conv_scatter_prep(const Cursors& p, ConvScatterOut conv, hggc
 bool try_finish_and_scatter_single(const Cursors& c, int state_slots, const ConvScatterParams& p,
                                    hggcStream_t stream) {
   const int64_t elems = int64_t(p.dim) * p.km1;
+  if (!p.has_track && c.flush.dtype == I8 && c.batch >= 1 && c.batch <= 1024 && p.batch == c.batch &&
+      p.layers > 0 && p.layers < 65535 && elems > 0) {
+    const int vec_bytes = conv_scatter_vec_bytes(p);
+    if (vec_bytes > 0) {
+      const int64_t vecs = (elems * p.elem_bytes) / vec_bytes;
+      int threads = 256;
+      dim3 grid = conv_scatter_vec_grid(p.batch, p.layers, vecs, threads);
+      if (c.batch > 256 && threads < 256) threads = 256;
+      grid.y = p.layers + 1;
+      if (vec_bytes == 16)
+        finish_and_scatter_notrack_vec_kernel<uint4><<<grid, threads, 0, stream>>>(c, state_slots, p, vecs);
+      else if (vec_bytes == 8)
+        finish_and_scatter_notrack_vec_kernel<uint2><<<grid, threads, 0, stream>>>(c, state_slots, p, vecs);
+      else
+        finish_and_scatter_notrack_vec_kernel<uint32_t><<<grid, threads, 0, stream>>>(c, state_slots, p, vecs);
+      return true;
+    }
+    int threads = elems <= 32 ? 32 : (elems <= 64 ? 64 : 256);
+    if (c.batch > 256 && threads < 256) threads = 256;
+    const int64_t blocks = (elems + threads - 1) / threads;
+    const dim3 grid(p.batch, p.layers + 1, static_cast<unsigned>(blocks > 65535 ? 65535 : blocks));
+    auto launch = [&](auto elem_tag) {
+      using ElemT = decltype(elem_tag);
+      if (p.km1 == 3)
+        finish_and_scatter_notrack_kernel<ElemT, 3><<<grid, threads, 0, stream>>>(c, state_slots, p);
+      else
+        finish_and_scatter_notrack_kernel<ElemT, 0><<<grid, threads, 0, stream>>>(c, state_slots, p);
+    };
+    if (p.elem_bytes == 2) launch(uint16_t{});
+    else if (p.elem_bytes == 4) launch(uint32_t{});
+    else if (p.elem_bytes == 1) launch(uint8_t{});
+    else if (p.elem_bytes == 8) launch(uint64_t{});
+    else return false;
+    return true;
+  }
   if (c.batch != 1 || c.flush.dtype != I8 || !p.has_track || p.km1 != 3 || p.layers >= 65535 ||
       p.dst_s1 != elems || p.dst_s0 / p.dst_req_size < elems)
     return false;
+  const int vec_bytes = conv_scatter_vec_bytes(p);
+  if (vec_bytes > 0 && (p.elem_bytes == 2 || p.elem_bytes == 4)) {
+    const int64_t vecs = (elems * p.elem_bytes) / vec_bytes;
+    int threads = 256;
+    dim3 grid = conv_scatter_vec_grid(1, p.layers, vecs, threads);
+    grid.y = p.layers + 1;
+    if (vec_bytes == 16)
+      finish_and_scatter_single_vec_kernel<uint4><<<grid, threads, 0, stream>>>(c, state_slots, p, vecs);
+    else if (vec_bytes == 8)
+      finish_and_scatter_single_vec_kernel<uint2><<<grid, threads, 0, stream>>>(c, state_slots, p, vecs);
+    else
+      finish_and_scatter_single_vec_kernel<uint32_t><<<grid, threads, 0, stream>>>(c, state_slots, p, vecs);
+    return true;
+  }
   const int threads = elems <= 32 ? 32 : (elems <= 64 ? 64 : 256);
   const int64_t blocks = (elems + threads - 1) / threads;
   const dim3 grid(1, p.layers + 1, static_cast<unsigned>(blocks > 65535 ? 65535 : blocks));
