@@ -350,6 +350,12 @@ raises on unsupported inputs. For FP16 checkpoints, set `dot_precision="bf16"`
 to opt into BF16 projection during Step Fold. The default preserves FP16
 precision. Both modes store the checkpoint in FP16.
 
+Accepted tokens remain in the replay ring until a later VERIFY folds them into
+the checkpoint. Before a request leaves decoding or its checkpoint is cached,
+materialize the pending prefix for all layers (an empty-window VERIFY can do
+this), and finish the corresponding cursor metadata so it is not folded twice.
+Only then clear its `pending_rows` entry to `-1` and release or reuse the ring.
+
 The HLM adapter exposes `fused_recurrent_gated_delta_rule_cached_replay_update`
 and `commit_gdn_cached_replay_history_layers` in
 `pla.decode.gdn_replayssm_hlm`. Cached verification takes Q/K in `[B, T, H, K]`,
