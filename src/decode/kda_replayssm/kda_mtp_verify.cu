@@ -870,7 +870,7 @@ __global__ __launch_bounds__(64) void verify64_steps(
     IndexArg slot_idx, IndexArg scratch_idx, IndexArg cu, int H, int L,
     float scale, float lower_bound, VerifyStrides strides,
     const float* __restrict__ h0, Norm... norm) {
-  constexpr int K = 64, V = 128, Ring = 16;
+  constexpr int K = 64, V = 128;
   static_assert(S >= 2 && S <= 10 && sizeof...(Norm) <= 1);
   using Layout = VerifySteps<S>;
   using Pair = __ppu_bfloat162;
@@ -911,9 +911,21 @@ __global__ __launch_bounds__(64) void verify64_steps(
   __shared__ __align__(16) float result[S][V];
   float q[S], k[S], d[S];
   float2 v[S];
-  const long record = ((long)ring * H + h) * Ring * K + tid;
-  const long x0 = (long)bos * pitch;
-  const long window = (long)scratch * S * 3 * pitch;
+  const long record = ((long)ring * H + h) * L * K + tid;
+  // Q/K and V may be slices of separate projections. Scratch capacity
+  // can also exceed this launch's step count.
+  ic_q += (long)scratch * strides.ic_q.row;
+  ic_k += (long)scratch * strides.ic_k.row;
+  ic_v += (long)scratch * strides.ic_v.row;
+  // Advance by the full 64-bit request offset once. Within the short
+  // window the dispatch check guarantees that each token offset fits.
+  const auto input = [bos](const BF16* ptr, long step) {
+    return ptr + (long)bos * step;
+  };
+  x_q = input(x_q, strides.x_q);
+  x_k = input(x_k, strides.x_k);
+  x_v = input(x_v, strides.x_v);
+  g_in = input(g_in, strides.g);
   const long history = (long)slot * 3 * pitch;
   float cq[3], ck[3];
   float2 cv[3];
@@ -932,11 +944,10 @@ __global__ __launch_bounds__(64) void verify64_steps(
   };
 #pragma unroll
   for (int t = 0; t < S; ++t) {
-    const long row = x0 + t * pitch;
-    const float qa = PLA_BF162FLOAT(x_q[row + kc]);
-    const float ka = PLA_BF162FLOAT(x_k[row + kc]);
-    const float2 va = load_pair(x_v + row + vc);
-    const float g = PLA_BF162FLOAT(g_in[(long)(bos + t) * strides.g + kc]);
+    const float qa = PLA_BF162FLOAT(x_q[t * static_cast<int>(strides.x_q) + kc]);
+    const float ka = PLA_BF162FLOAT(x_k[t * static_cast<int>(strides.x_k) + kc]);
+    const float2 va = load_pair(x_v + t * static_cast<int>(strides.x_v) + vc);
+    const float g = PLA_BF162FLOAT(g_in[t * static_cast<int>(strides.g) + kc]);
     const float gate = lower_bound * ppu_sigmoid(gate_product(alpha, g + bias));
     d[t] = __expf(gate);
     q[t] = conv(qa, cq[0], cq[1], cq[2], wq);
@@ -951,7 +962,7 @@ __global__ __launch_bounds__(64) void verify64_steps(
     store_pair(rawv + 2 * (record + t * K), v[t]);
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
-      const long p = window + (3 * t + j) * pitch;
+      const long p = (3 * t + j) * pitch;
       ic_q[p + kc] = PLA_FLOAT2BF16(cq[j]);
       ic_k[p + kc] = PLA_FLOAT2BF16(ck[j]);
       store_pair(ic_v + p + vc, cv[j]);
@@ -960,7 +971,7 @@ __global__ __launch_bounds__(64) void verify64_steps(
   if (tid < S) {
     const float beta = ppu_sigmoid(PLA_BF162FLOAT(beta_in[(long)(bos + tid) * strides.beta + h]));
     total[Layout::BETA_OFF + tid] = beta;
-    ring_beta[((long)ring * H + h) * Ring + tid] = beta;
+    ring_beta[((long)ring * H + h) * L + tid] = beta;
   }
 
   // Reduce the two norms and the K/K and K/Q triangles together.
@@ -2117,7 +2128,7 @@ bool verify_single_pass4_at(int H, int N, int device, bool norm) {
   return verify_tc01_64cu_at(device);
 }
 template <int DK = DIM>
-bool steps_packed(int H, int steps, const VerifyStrides& strides) {
+bool steps_packed(int H, int steps, const VerifyStrides& strides, int ring_len = 16) {
   const long channels = static_cast<long>(H) * DK;
   const long qkv = 2 * channels + static_cast<long>(H) * DIM;
   const long window = 3 * qkv;
@@ -2125,16 +2136,28 @@ bool steps_packed(int H, int steps, const VerifyStrides& strides) {
     return s.channel == 1 && s.window == qkv && s.slot == window;
   };
   const auto packed_scratch = [=](const auto& s) {
+    const long used = static_cast<long>(steps) * window;
     return s.channel == 1 && s.window == qkv && s.step == window &&
-           s.row == static_cast<long>(steps) * window;
+           (DK == 64 ? s.row >= used : s.row == used);
   };
-  if (strides.x_q != qkv || strides.x_k != qkv || strides.x_v != qkv ||
-      (DK == DIM && (strides.g != channels || strides.beta != H)) ||
-      !packed_conv(strides.cs_q) || !packed_conv(strides.cs_k) || !packed_conv(strides.cs_v) ||
+  if constexpr (DK == 64) {
+    // The verify host validates the minimum input widths. Every BF16
+    // pair access must stay aligned after stepping to the next row.
+    if ((strides.x_v | strides.ic_v.row) & 1L) return false;
+    // Each pitch also covers the channels of one token.
+    const long limit = INT32_MAX / steps;
+    if (strides.x_q > limit || strides.x_k > limit || strides.x_v > limit || strides.g > limit)
+      return false;
+  } else if (strides.x_q != qkv || strides.x_k != qkv || strides.x_v != qkv ||
+             strides.g != channels || strides.beta != H) {
+    return false;
+  }
+  const long ring_heads = static_cast<long>(ring_len) * H;
+  if (!packed_conv(strides.cs_q) || !packed_conv(strides.cs_k) || !packed_conv(strides.cs_v) ||
       !packed_scratch(strides.ic_q) || !packed_scratch(strides.ic_k) || !packed_scratch(strides.ic_v) ||
-      strides.replay.state.slot != channels * DIM || strides.replay.rawk.row != 16 * channels ||
-      strides.replay.rawv.row != 16L * H * DIM || strides.replay.gate.row != 16 * channels ||
-      strides.replay.beta.row != 16L * H) return false;
+      strides.replay.state.slot != channels * DIM || strides.replay.rawk.row != ring_heads * DK ||
+      strides.replay.rawv.row != ring_heads * DIM || strides.replay.gate.row != ring_heads * DK ||
+      strides.replay.beta.row != ring_heads) return false;
   return true;
 }
 bool plain_six_packed(int H, const VerifyStrides& strides) {
@@ -2185,8 +2208,8 @@ void launch_verify_typed(
       if (strides.replay.dense_rings && aligned_weights && strides.replay.state_aligned &&
           verify_fast_gate() >= 0 && (int64_t)H * N >= verify_fast_gate() &&
           t_loop >= 2 && t_loop <= 10 && current_device_is_ppu15()) {
-        const bool packed64 = ring_len == 16 && H <= INT32_MAX / (10 * 3 * 256) &&
-            steps_packed<64>(H, t_loop, strides) &&
+        const bool packed64 = ring_len >= t_loop && H <= INT32_MAX / (10 * 3 * 256) &&
+            steps_packed<64>(H, t_loop, strides, ring_len) &&
             ((reinterpret_cast<uintptr_t>(x_v) | reinterpret_cast<uintptr_t>(cs_v) |
               reinterpret_cast<uintptr_t>(ic_v) | reinterpret_cast<uintptr_t>(ring_rawv) |
               reinterpret_cast<uintptr_t>(out)) & 3u) == 0;

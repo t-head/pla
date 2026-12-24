@@ -164,18 +164,27 @@ def _judge_equal(rep, got, want, name, failures):
 # verify
 # ---------------------------------------------------------------------------
 def case_verify(rep, bs, heads, num_spec=NUM_SPEC, index_dtype=torch.int32,
-                onorm_eps=None, key_dim=128, packed=False):
+                onorm_eps=None, key_dim=128, layout=None):
+    split = layout == "split"
     cfg = Cfg(bs=bs, num_spec=num_spec, heads=heads, key_dim=key_dim, onorm=onorm_eps is not None,
-              ring_len=max(16, num_spec + 1))
+              ring_len=8 if split else max(16, num_spec + 1))
     vi = build_verify_inputs(cfg)
-    if packed:
+    if layout in ("packed", "split"):
         # Match the split QKV and width-major convolution views in SGLang.
         widths = [heads * d for d in (key_dim, key_dim, 128)]
-        qkv = torch.cat([vi["x_" + s].flatten(2) for s in "qkv"], -1)
-        for s, part in zip("qkv", qkv.split(widths, dim=-1)):
-            vi["x_" + s] = part.view(1, cfg.T, heads, -1)
+        if split:
+            qkg = torch.cat([vi[s].flatten(2) for s in ("x_q", "x_k", "g")], -1)
+            vi["x_q"], vi["x_k"], vi["g"] = qkg.view(1, cfg.T, 3, heads, key_dim).unbind(2)
+            cv = vi["x_v"].new_empty((1, cfg.T, widths[2] + 32))
+            vi["x_v"] = cv[..., 32:].view_as(vi["x_v"]).copy_(vi["x_v"])
+        else:
+            qkv = torch.cat([vi["x_" + s].flatten(2) for s in "qkv"], -1)
+            for s, part in zip("qkv", qkv.split(widths, dim=-1)):
+                vi["x_" + s] = part.view(1, cfg.T, heads, -1)
         for prefix in ("cs_", "intermediate_conv_"):
             pool = torch.cat([vi[prefix + s].transpose(-2, -1) for s in "qkv"], -1)
+            if split and prefix == "intermediate_conv_":
+                pool = torch.nn.functional.pad(pool, (0, 0, 0, 0, 0, 8 - cfg.draft_token_num))
             for s, part in zip("qkv", pool.split(widths, dim=-1)):
                 vi[prefix + s] = part.transpose(-2, -1)
     if onorm_eps is not None:
@@ -209,6 +218,12 @@ def case_verify(rep, bs, heads, num_spec=NUM_SPEC, index_dtype=torch.int32,
            "conv_win_k", ref.TOL_BF16, failures)
     _judge(rep, vi["intermediate_conv_v"][:n, :b], expect["ic_v"][:n, :b],
            "conv_win_v", ref.TOL_BF16, failures)
+
+    if split:
+        for key in ("intermediate_conv_q", "intermediate_conv_k", "intermediate_conv_v"):
+            tail = vi[key][:, b:]
+            if tail.numel():
+                _judge_equal(rep, tail, torch.zeros_like(tail), key + " unused steps", failures)
 
     # recurrent_state is read-only: the verify stage must never modify the checkpoint in place, otherwise commit's
     # exact-fold would replay from an already polluted starting point.
@@ -255,8 +270,8 @@ def case_verify_padding(rep, heads, num_spec=NUM_SPEC, index_dtype=torch.int32,
 # ---------------------------------------------------------------------------
 # fold (commit)
 # ---------------------------------------------------------------------------
-def case_fold(rep, bs, heads, layers, key_dim=128, num_spec=NUM_SPEC, strided_rings=False):
-    cfg = Cfg(bs=bs, num_spec=num_spec, heads=heads, layers=layers, key_dim=key_dim)
+def case_fold(rep, bs, heads, layers, key_dim=128, num_spec=NUM_SPEC, strided_rings=False, ring_len=16):
+    cfg = Cfg(bs=bs, num_spec=num_spec, heads=heads, layers=layers, key_dim=key_dim, ring_len=ring_len)
     ci = build_commit_inputs(cfg)
     if key_dim == 64:
         # Include both an empty prefix (no state or conv writes) and the full window.
@@ -551,7 +566,10 @@ def main():
             plan.append(("verify", f"verify_DK64_S{steps}", case_verify,
                          (2, 4, steps - 1, torch.int32, eps, 64)))
             plan.append(("verify", f"verify_packed_DK64_S{steps}", case_verify,
-                         (2, 4, steps - 1, torch.int64, eps, 64, True)))
+                         (2, 4, steps - 1, torch.int64, eps, 64, "packed")))
+        for steps in (2, 7, 8):
+            plan.append(("verify", f"verify_DK64_split_L8_S{steps}", case_verify,
+                         (3, 4, steps - 1, torch.int32, ONORM_EPS if steps == 7 else None, 64, "split")))
         plan.append(("verify", "verify_DK64_recurrent_onorm_S11", case_verify,
                      (2, 4, 10, torch.int32, ONORM_EPS, 64)))
         plan.append(("verify", "verify_DK64_padding", case_verify_padding,
@@ -586,6 +604,7 @@ def main():
         for steps in range(2, 11):
             plan.append(("fold", f"fold_DK64_S{steps}", case_fold,
                          (steps + 1, 4, 2, 64, steps - 1)))
+        plan.append(("fold", "fold_DK64_multilayer_L8", case_fold, (9, 4, 37, 64, 7, False, 8)))
         plan.append(("fold", "fold_DK64_full_head", case_fold, (16, 64, 1, 64, 7)))
         plan.append(("fold", "fold_DK64_strided_rings", case_fold, (9, 4, 1, 64, 7, True)))
         for heads in (6, 48, 96):

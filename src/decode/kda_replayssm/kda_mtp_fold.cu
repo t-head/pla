@@ -315,12 +315,11 @@ __device__ __forceinline__ void inline_rollback_row(Copy conv, int dst, int row)
     to[i] = from[i];
 }
 
-// Keep the launch and kernel in sync. A wide DK64 rollback block shares
+// Keep the launch and kernel in sync. A wide DK64 block shares
 // the key and decay vectors across all four 32-row value tiles.
-template <bool Staged, int Rows, int DK, typename... Copy>
+template <bool Staged, int Rows, int DK>
 struct FoldTile {
-  static constexpr bool wide = Staged && DK == 64 && Rows == 4 &&
-      (std::is_same_v<Copy, InlineRollback> || ...);
+  static constexpr bool wide = Staged && DK == 64 && Rows == 4;
   static constexpr int threads = wide ? 256 : Staged ? STAGE_LANES / Rows : KDA_FOLD_THREADS;
   // A narrow key has only DK/4 float4 vectors. Cover more value rows
   // when the configured non-staged mapping would exceed that limit.
@@ -331,7 +330,7 @@ struct FoldTile {
 template <bool STAGE_VALUES, int ROWS, bool NATIVE = false, bool GLOBAL_STORE = false,
           bool INPLACE = false, typename StateT = float, bool REVERSE = false,
           int DK = KDIM, typename... Rollback>
-__global__ __launch_bounds__((FoldTile<STAGE_VALUES, ROWS, DK, Rollback...>::threads))
+__global__ __launch_bounds__((FoldTile<STAGE_VALUES, ROWS, DK>::threads))
 void fold_kernel(
     StateT* __restrict__ h0, const BF16* __restrict__ rawv,
     const BF16* __restrict__ rawk, const float* __restrict__ gkc,
@@ -354,7 +353,7 @@ void fold_kernel(
   }
   constexpr bool PROTECT = NATIVE && GLOBAL_STORE && pla::kda_mtp::kNativeNumericalProtection;
   static_assert(STAGE_VALUES || ROWS == 1, "only the staged path blocks rows");
-  using Tile = FoldTile<STAGE_VALUES, ROWS, DK, Rollback...>;
+  using Tile = FoldTile<STAGE_VALUES, ROWS, DK>;
   constexpr bool wide = Tile::wide;
   constexpr int THREADS = Tile::threads;
   // The tc02 joint launch admits only requests without checkpoint tracking.
@@ -493,7 +492,8 @@ void fold_kernel(
   float* const s_kk = reinterpret_cast<float*>(smem_raw);
   float* const s_dc = s_kk + (long)L * DK;
 
-  const bool aligned_state = NATIVE || wide || replay.state_aligned;
+  // Wide tiles also serve multi-layer views with unaligned slot or layer pitches.
+  const bool aligned_state = NATIVE || INLINE_ROLLBACK || replay.state_aligned;
   float4 st[ROWS][F4_PER_THREAD];
   if constexpr (!STAGE_VALUES) {
 #pragma unroll
@@ -835,7 +835,7 @@ bool launch_fold_typed(
     auto launch = [&](auto row_count, auto... copy) {
       constexpr int rows = decltype(row_count)::value;
       constexpr bool staged = rows > 1;
-      using Tile = FoldTile<staged, rows, 64, decltype(copy)...>;
+      using Tile = FoldTile<staged, rows, 64>;
       constexpr int tile = Tile::values;
       constexpr int threads = Tile::threads;
       dim3 grid((V + tile - 1) / tile, staged ? HV * layers : B, staged ? B : HV * layers);
