@@ -164,17 +164,30 @@ def _judge_equal(rep, got, want, name, failures):
 # verify
 # ---------------------------------------------------------------------------
 def case_verify(rep, bs, heads, num_spec=NUM_SPEC, index_dtype=torch.int32,
-                onorm_eps=None, key_dim=128):
+                onorm_eps=None, key_dim=128, packed=False):
     cfg = Cfg(bs=bs, num_spec=num_spec, heads=heads, key_dim=key_dim, onorm=onorm_eps is not None,
               ring_len=max(16, num_spec + 1))
     vi = build_verify_inputs(cfg)
+    if packed:
+        # Match the split QKV and width-major convolution views in SGLang.
+        widths = [heads * d for d in (key_dim, key_dim, 128)]
+        qkv = torch.cat([vi["x_" + s].flatten(2) for s in "qkv"], -1)
+        for s, part in zip("qkv", qkv.split(widths, dim=-1)):
+            vi["x_" + s] = part.view(1, cfg.T, heads, -1)
+        for prefix in ("cs_", "intermediate_conv_"):
+            pool = torch.cat([vi[prefix + s].transpose(-2, -1) for s in "qkv"], -1)
+            for s, part in zip("qkv", pool.split(widths, dim=-1)):
+                vi[prefix + s] = part.transpose(-2, -1)
     if onorm_eps is not None:
         vi["onorm_eps"] = onorm_eps
     for key in ("ssm_state_indices", "intermediate_state_indices", "cu_seqlens"):
         vi[key] = vi[key].to(index_dtype)
+    rs = vi["recurrent_state"]
+    before = rs.clone()
+    conv_before = {key: vi[key].clone() for key in ("cs_q", "cs_k", "cs_v")}
+    expect = verify_reference(vi, cfg)
     out = ref.run_cuda(vi, cfg)
     torch.cuda.synchronize()
-    expect = verify_reference(vi, cfg)
     n, b = cfg.bs, cfg.draft_token_num
 
     rep.info(f"batch_size:{bs}, num_heads:{heads}, num_spec:{num_spec}, "
@@ -199,12 +212,12 @@ def case_verify(rep, bs, heads, num_spec=NUM_SPEC, index_dtype=torch.int32,
 
     # recurrent_state is read-only: the verify stage must never modify the checkpoint in place, otherwise commit's
     # exact-fold would replay from an already polluted starting point.
-    rs = vi["recurrent_state"]
-    before = rs.clone()
+    _judge_equal(rep, rs, before, "recurrent_state read-only", failures)
+    for key, saved in conv_before.items():
+        _judge_equal(rep, vi[key], saved, f"{key} read-only", failures)
     ref.run_cuda(vi, cfg)
     torch.cuda.synchronize()
-    _judge_equal(rep, rs, before, "recurrent_state read-only", failures)
-    conv_before = {key: vi[key].clone() for key in ("cs_q", "cs_k", "cs_v")}
+    _judge_equal(rep, rs, before, "repeated verify recurrent_state read-only", failures)
     graph_out = torch.empty_like(out)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -242,7 +255,7 @@ def case_verify_padding(rep, heads, num_spec=NUM_SPEC, index_dtype=torch.int32,
 # ---------------------------------------------------------------------------
 # fold (commit)
 # ---------------------------------------------------------------------------
-def case_fold(rep, bs, heads, layers, key_dim=128, num_spec=NUM_SPEC):
+def case_fold(rep, bs, heads, layers, key_dim=128, num_spec=NUM_SPEC, strided_rings=False):
     cfg = Cfg(bs=bs, num_spec=num_spec, heads=heads, layers=layers, key_dim=key_dim)
     ci = build_commit_inputs(cfg)
     if key_dim == 64:
@@ -250,6 +263,9 @@ def case_fold(rep, bs, heads, layers, key_dim=128, num_spec=NUM_SPEC):
         lengths = torch.arange(bs, device=cfg.device, dtype=torch.int32) % (cfg.draft_token_num + 1)
         ci["accept_lens"] = lengths
         ci["last_correct_step_indices"] = lengths.long() - 1
+    if strided_rings:
+        for key in ("rawk", "rawv", "gk", "beta"):
+            ci[key] = layout_copy(ci[key], "inner", stacked=True)[0]
     want = fold_reference(ci, cfg)
     conv_want = ref.conv_scatter_reference(ci)
     got = ref.run_commit(ci, ci["temporal"].clone())
@@ -534,6 +550,10 @@ def main():
             eps = ONORM_EPS if steps % 2 else None
             plan.append(("verify", f"verify_DK64_S{steps}", case_verify,
                          (2, 4, steps - 1, torch.int32, eps, 64)))
+            plan.append(("verify", f"verify_packed_DK64_S{steps}", case_verify,
+                         (2, 4, steps - 1, torch.int64, eps, 64, True)))
+        plan.append(("verify", "verify_DK64_recurrent_onorm_S11", case_verify,
+                     (2, 4, 10, torch.int32, ONORM_EPS, 64)))
         plan.append(("verify", "verify_DK64_padding", case_verify_padding,
                      (4, 1, torch.int64, 0.0, 64)))
         for num_spec in num_specs:
@@ -566,6 +586,8 @@ def main():
         for steps in range(2, 11):
             plan.append(("fold", f"fold_DK64_S{steps}", case_fold,
                          (steps + 1, 4, 2, 64, steps - 1)))
+        plan.append(("fold", "fold_DK64_full_head", case_fold, (16, 64, 1, 64, 7)))
+        plan.append(("fold", "fold_DK64_strided_rings", case_fold, (9, 4, 1, 64, 7, True)))
         for heads in (6, 48, 96):
             plan.append(("fold", f"joint_rollback_masks_H{heads}", case_layout,
                          ("joint_rollback", heads)))
