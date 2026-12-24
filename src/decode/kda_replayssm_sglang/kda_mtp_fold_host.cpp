@@ -96,7 +96,7 @@ static bool fold_all_layers(torch::Tensor h0, torch::Tensor rawv,
 
   const int layers = h0.size(0), HV = h0.size(2), V = h0.size(3),
             K = h0.size(4);
-  TORCH_CHECK(K == 128, "this kernel is specialised for K=128, got ", K);
+  TORCH_CHECK(K == 128 || (K == 64 && V == 128), "expected K=128 or K=64 with V=128");
   const int B = slot_idx.size(0), L = rawv.size(3);
   TORCH_CHECK(num_k_heads > 0 && HV % num_k_heads == 0 && V > 0 &&
               layers > 0 && HV > 0 && L >= 1 && L <= 32,
@@ -178,12 +178,14 @@ bool kda_try_fold_rollback(torch::Tensor h0, torch::Tensor rawv, torch::Tensor r
                            std::optional<torch::Tensor> source) {
   if (pla::bypass::enabled() || pla::sanity::enabled() ||
       !h0.is_cuda() || h0.dim() != 5 || h0.size(0) != 1 ||
+      (h0.size(4) != 64 && h0.size(4) != 128) || h0.size(3) != 128 ||
       h0.scalar_type() != torch::kFloat32 || slots.dim() != 1 || slots.numel() == 0 ||
       src.dim() != 5 || dst.dim() != 4 || src.size(0) != 1 || dst.size(0) != 1 ||
       src.device() != h0.device() || dst.device() != h0.device() ||
       src.scalar_type() != torch::kBFloat16 || dst.scalar_type() != torch::kBFloat16 ||
       dst.size(2) != src.size(3) || dst.size(3) != src.size(4) ||
-      heads <= 0 || heads > INT32_MAX || dst.size(2) != 3 * heads * 128 || dst.size(3) != 3 ||
+      heads <= 0 || heads > INT32_MAX ||
+      dst.size(2) != 2 * heads * h0.size(4) + h0.size(2) * 128 || dst.size(3) != 3 ||
       dst.stride(2) != src.stride(3) || dst.stride(3) != src.stride(4) ||
       !((dst.stride(2) == 1 && dst.stride(3) == dst.size(2)) ||
         (dst.stride(2) == 3 && dst.stride(3) == 1)) ||

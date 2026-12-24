@@ -102,14 +102,16 @@ void kda_verify_dspark(torch::Tensor x_q, torch::Tensor x_k, torch::Tensor x_v,
                               scale, lower_bound, onorm_gate, onorm_weight,
                               onorm_eps, ring_idx);
   // Layout constants shared with the device TU.
-  constexpr int DIM = 128;
+  constexpr int V = 128;
   constexpr int CONV_W = 4;
   constexpr int CONV_WIN = CONV_W - 1;
-  TORCH_CHECK(x_q.dim() == 4 && x_q.size(0) == 1, "x_q must be [1, T, H, 128]");
+  TORCH_CHECK(x_q.dim() == 4 && x_q.size(0) == 1, "x_q must be [1, T, H, K]");
   TORCH_CHECK(x_q.is_cuda(), "verify requires CUDA tensors");
   const c10::cuda::CUDAGuard device_guard(x_q.device());
   const int T = x_q.size(1), H = x_q.size(2);
-  TORCH_CHECK(x_q.size(3) == DIM, "specialised for head_dim 128");
+  TORCH_CHECK(x_q.size(3) == 64 || x_q.size(3) == 128, "verify requires K=64 or 128");
+  const int K = x_q.size(3);
+  TORCH_CHECK(x_v.sizes() == torch::IntArrayRef({1, T, H, V}), "x_v must be [1,T,H,128]");
   const int N = cu_seqlens.numel() - 1;
   TORCH_CHECK(N > 0 && T > 0 && H > 0 && T % N == 0,
               "dense 1 + num_spec tokens per request");
@@ -119,34 +121,40 @@ void kda_verify_dspark(torch::Tensor x_q, torch::Tensor x_k, torch::Tensor x_v,
   TORCH_CHECK(h0.dim() == 4, "state must have four dimensions");
   const int slots = h0.size(0);
   TORCH_CHECK(L >= T_LOOP, "ring shorter than the draft window");
+  TORCH_CHECK(K != 64 || L <= 32, "DK64 ring length exceeds commit capacity (32)");
   TORCH_CHECK(h0.scalar_type() == torch::kFloat32 || h0.scalar_type() == torch::kBFloat16,
               "recurrent state must be fp32/bf16");
   TORCH_CHECK(x_q.scalar_type() == torch::kBFloat16, "inputs must be bf16");
-  TORCH_CHECK(h0.sizes() == torch::IntArrayRef({slots, H, DIM, DIM}),
-              "state must be [slot, H, 128, 128]");
+  TORCH_CHECK(h0.sizes() == torch::IntArrayRef({slots, H, V, K}),
+              "state must be [slot, H, 128, K]");
   for (const auto& t : {x_k, x_v, g_in, beta_in, w_q, w_k, w_v,
                         cs_q, cs_k, cs_v, A_log, dt_bias, h0, out, ic_q, ic_k,
                         ic_v, ring_rawv, ring_rawk, ring_g, ring_beta,
                         slot_idx, scratch_idx, cu_seqlens})
     TORCH_CHECK(t.device() == x_q.device(), "verify tensors must share one device");
-  for (const auto& t : {ring_rawv, ring_rawk, ring_g})
-    TORCH_CHECK(t.sizes() == torch::IntArrayRef({ring_rows, H, L, DIM}),
+  for (const auto& t : {ring_rawk, ring_g})
+    TORCH_CHECK(t.sizes() == torch::IntArrayRef({ring_rows, H, L, K}),
                 "invalid verify ring shape");
-  TORCH_CHECK(ring_beta.sizes() == torch::IntArrayRef({ring_rows, H, L}) &&
+  TORCH_CHECK(ring_rawv.sizes() == torch::IntArrayRef({ring_rows, H, L, V}) &&
+              ring_beta.sizes() == torch::IntArrayRef({ring_rows, H, L}) &&
               ring_rawv.scalar_type() == torch::kBFloat16 &&
               ring_rawk.scalar_type() == torch::kBFloat16 &&
               ring_g.scalar_type() == torch::kFloat32 &&
               ring_beta.scalar_type() == torch::kFloat32, "invalid verify ring dtype/shape");
-  for (const auto& t : {w_q, w_k, w_v})
-    TORCH_CHECK(t.sizes() == torch::IntArrayRef({H * DIM, CONV_W}) &&
+  auto check_weight = [&](const torch::Tensor& t, int dim) {
+    TORCH_CHECK(t.sizes() == torch::IntArrayRef({H * dim, CONV_W}) &&
                 t.is_contiguous() && t.scalar_type() == torch::kFloat32,
-                "conv weights must be contiguous fp32 [H*128, 4]");
-  TORCH_CHECK(A_log.numel() == H && dt_bias.numel() == H * DIM &&
+                "conv weights must be contiguous fp32 [H*dim, 4]");
+  };
+  check_weight(w_q, K);
+  check_weight(w_k, K);
+  check_weight(w_v, V);
+  TORCH_CHECK(A_log.numel() == H && dt_bias.numel() == H * K &&
               A_log.is_contiguous() && dt_bias.is_contiguous() &&
               A_log.scalar_type() == torch::kFloat32 &&
               dt_bias.scalar_type() == torch::kFloat32, "invalid gate weights");
-  TORCH_CHECK(h0.stride(3) == 1 && h0.stride(2) == DIM &&
-              h0.stride(1) == DIM * DIM,
+  TORCH_CHECK(h0.stride(3) == 1 && h0.stride(2) == K &&
+              h0.stride(1) == V * K,
               "recurrent state inner dimensions must be contiguous");
   kda_positive_layout(h0, "h0");
   TORCH_CHECK(reinterpret_cast<uintptr_t>(h0.data_ptr()) % 16 == 0 &&
@@ -169,25 +177,25 @@ void kda_verify_dspark(torch::Tensor x_q, torch::Tensor x_k, torch::Tensor x_v,
   // Layout strides (in elements). The kernel addresses q/k/v, conv states and
   // scratch windows purely through these, so native sglang split/transpose
   // views are consumed without a contiguity copy.
-  auto input_stride = [&](const torch::Tensor& x) -> int64_t {
-    TORCH_CHECK(x.sizes() == x_q.sizes() && x.scalar_type() == torch::kBFloat16,
-                "Q/K/V and g must be bf16 [1, T, H, 128]");
-    TORCH_CHECK(x.stride(3) == 1 && x.stride(2) == DIM && x.stride(1) >= H * DIM,
+  auto input_stride = [&](const torch::Tensor& x, int dim) -> int64_t {
+    TORCH_CHECK(x.sizes() == torch::IntArrayRef({1, T, H, dim}) && x.scalar_type() == torch::kBFloat16,
+                "Q/K/V and g must be bf16 [1, T, H, dim]");
+    TORCH_CHECK(x.stride(3) == 1 && x.stride(2) == dim && x.stride(1) >= H * dim,
                 "Q/K/V and g must have contiguous head/channel dimensions");
     return x.stride(1);
   };
-  auto conv_strides = [&](const torch::Tensor& x) -> pla::kda_mtp::ConvStrides {
-    TORCH_CHECK(x.dim() == 3 && x.size(0) == slots && x.size(1) == H * DIM &&
+  auto conv_strides = [&](const torch::Tensor& x, int dim) -> pla::kda_mtp::ConvStrides {
+    TORCH_CHECK(x.dim() == 3 && x.size(0) == slots && x.size(1) == H * dim &&
                 x.size(2) == CONV_WIN && x.scalar_type() == torch::kBFloat16,
-                "conv states must be bf16 [slot, H*128, 3]");
+                "conv states must be bf16 [slot, H*dim, 3]");
     TORCH_CHECK(x.stride(0) > 0 && x.stride(1) > 0 && x.stride(2) > 0,
                 "conv state strides must be positive");
     return {x.stride(0), x.stride(1), x.stride(2)};
   };
-  auto window_strides = [&](const torch::Tensor& x) -> pla::kda_mtp::WindowStrides {
-    TORCH_CHECK(x.dim() == 4 && x.size(1) >= T_LOOP && x.size(2) == H * DIM &&
+  auto window_strides = [&](const torch::Tensor& x, int dim) -> pla::kda_mtp::WindowStrides {
+    TORCH_CHECK(x.dim() == 4 && x.size(1) >= T_LOOP && x.size(2) == H * dim &&
                 x.size(3) == CONV_WIN && x.scalar_type() == torch::kBFloat16,
-                "conv windows must be bf16 [scratch, step, H*128, 3]");
+                "conv windows must be bf16 [scratch, step, H*dim, 3]");
     TORCH_CHECK(x.stride(0) > 0 && x.stride(1) > 0 && x.stride(2) > 0 &&
                 x.stride(3) > 0,
                 "conv window strides must be positive");
@@ -198,7 +206,7 @@ void kda_verify_dspark(torch::Tensor x_q, torch::Tensor x_k, torch::Tensor x_v,
               beta_in.scalar_type() == torch::kBFloat16 &&
               beta_in.stride(2) == 1 && beta_in.stride(1) >= H,
               "beta must be bf16 [1, T, H] with contiguous heads");
-  TORCH_CHECK(out.sizes() == x_q.sizes() && out.is_contiguous() &&
+  TORCH_CHECK(out.sizes() == x_v.sizes() && out.is_contiguous() &&
               out.scalar_type() == torch::kBFloat16,
               "output must be contiguous bf16");
   for (const auto& t : {cs_q, cs_k, cs_v, ic_q, ic_k, ic_v})
@@ -206,10 +214,10 @@ void kda_verify_dspark(torch::Tensor x_q, torch::Tensor x_k, torch::Tensor x_v,
   TORCH_CHECK(ic_q.size(0) == ic_k.size(0) && ic_q.size(0) == ic_v.size(0),
               "verify scratch capacities must match");
   const pla::kda_mtp::VerifyStrides strides{
-      input_stride(x_q), input_stride(x_k), input_stride(x_v),
-      input_stride(g_in), beta_in.stride(1),
-      conv_strides(cs_q), conv_strides(cs_k), conv_strides(cs_v),
-      window_strides(ic_q), window_strides(ic_k), window_strides(ic_v),
+      input_stride(x_q, K), input_stride(x_k, K), input_stride(x_v, V),
+      input_stride(g_in, K), beta_in.stride(1),
+      conv_strides(cs_q, K), conv_strides(cs_k, K), conv_strides(cs_v, V),
+      window_strides(ic_q, K), window_strides(ic_k, K), window_strides(ic_v, V),
       kda_replay_io(h0, ring_rawv, ring_rawk, ring_g, ring_beta, false,
                     slot_idx, ring_idx, ic_q.size(0), T)};
 
@@ -220,20 +228,20 @@ void kda_verify_dspark(torch::Tensor x_q, torch::Tensor x_k, torch::Tensor x_v,
     const auto& weight = *onorm_weight;
     TORCH_CHECK(gate.device() == x_q.device() && weight.device() == x_q.device(),
                 "output-norm tensors must share the verify device");
-    TORCH_CHECK(gate.sizes() == x_q.sizes() && gate.scalar_type() == torch::kBFloat16 &&
-                    gate.stride(3) == 1 && gate.stride(2) == DIM &&
-                    gate.stride(1) >= H * DIM,
+    TORCH_CHECK(gate.sizes() == x_v.sizes() && gate.scalar_type() == torch::kBFloat16 &&
+                    gate.stride(3) == 1 && gate.stride(2) == V &&
+                    gate.stride(1) >= H * V,
                 "output-norm gate must be bf16 [1, T, H, 128] with contiguous "
                 "head/channel dimensions");
-    TORCH_CHECK(weight.dim() == 1 && weight.size(0) == DIM && weight.is_contiguous() &&
+    TORCH_CHECK(weight.dim() == 1 && weight.size(0) == V && weight.is_contiguous() &&
                     weight.scalar_type() == torch::kFloat32,
                 "output-norm weight must be contiguous fp32 [128]");
     TORCH_CHECK(std::isfinite(*onorm_eps) && *onorm_eps >= 0.0,
                 "output-norm eps must be finite and non-negative");
-    // Only launches that split the value rows of a head read this.
-    onorm_staging = torch::empty({T, H, DIM}, x_q.options().dtype(torch::kFloat32));
+    if (K == 128)
+      onorm_staging = torch::empty({T, H, V}, x_q.options().dtype(torch::kFloat32));
     onorm = {gate.data_ptr(), weight.data_ptr<float>(),
-             onorm_staging.data_ptr<float>(), gate.stride(1),
+             K == 128 ? onorm_staging.data_ptr<float>() : nullptr, gate.stride(1),
              static_cast<float>(*onorm_eps)};
   }
 

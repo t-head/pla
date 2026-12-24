@@ -126,6 +126,7 @@ struct ReplayIO {
   IndexArg rings{nullptr, false, 1};
   int state_slots = 0, ring_rows = 0, scratch_rows = 0, tokens = 0;
   bool state_aligned = true, dense_rings = true;
+  int key_dim = 128;
 };
 
 struct VerifyStrides {

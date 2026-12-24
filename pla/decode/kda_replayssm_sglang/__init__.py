@@ -68,7 +68,7 @@ __all__ = [
     "commit_kda_replayssm_after_verify",
 ]
 
-TILE_K = 128
+TILE_K = 128  # Legacy default. Verify uses the actual Q width for its scale.
 
 
 def fused_kda_decode_mtp_dspark(
@@ -119,8 +119,10 @@ def fused_kda_decode_mtp_dspark(
     allowed) and ``onorm_weight`` contiguous fp32 ``[128]``.
 
     Q/K/V and gate inputs may have a token stride (for split mixed-QKV views),
-    with contiguous head/channel dimensions. Conv states ``[slot, H*128, 3]``
-    and windows ``[scratch, step, H*128, 3]`` accept strided views, including
+    with contiguous head/channel dimensions. Q, K, decay and raw K use
+    DK=64 or 128. V, raw V and output use DV=128. Conv states
+    ``[slot, H*D, 3]`` and windows ``[scratch, step, H*D, 3]`` use the
+    respective projection width and accept strided views, including
     sglang's split/transposed conv pool and dense scratch. FP32/BF16 state
     accepts aligned slot pitches with contiguous inner dimensions; rings accept
     positive nonoverlapping strides. Output remains contiguous. Persistent
@@ -139,7 +141,9 @@ def fused_kda_decode_mtp_dspark(
             "fused output norm requires onorm_gate, onorm_weight, and onorm_eps")
 
     if scale is None:
-        scale = TILE_K ** -0.5
+        if x_q.ndim != 4 or x_q.shape[-1] not in (64, 128):
+            raise ValueError("expected x_q[1,T,H,K] with K=64 or 128")
+        scale = x_q.shape[-1] ** -0.5
     if out is None:
         out = torch.empty_like(x_v, memory_format=torch.contiguous_format)
 

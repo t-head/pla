@@ -104,6 +104,7 @@ inline pla::kda_mtp::ReplayIO kda_replay_io(
   io.beta = kda_ring_strides(beta, stacked, true);
   if (ring_indices && !ring_indices->is_same(slot_idx)) io.rings = kda_index(*ring_indices);
   io.state_slots = h0.size(row);
+  io.key_dim = h0.size(-1);
   io.ring_rows = rawv.size(row);
   io.scratch_rows = scratch_rows;
   io.tokens = tokens;

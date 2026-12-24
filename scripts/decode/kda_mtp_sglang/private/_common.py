@@ -30,10 +30,9 @@
 
 """Shared input builders for the H20 KDA ReplaySSM port.
 
-Shapes follow the K3 dspark contract enforced by fused_kda_decode_mtp_dspark's
-wrapper and _can_run_dspark_cutedsl_mtp's gate:
+Shapes follow the PLA fused_kda_decode_mtp_dspark contract.
 
-  head_q_dim == head_k_dim == head_v_dim == 128
+  head_q_dim == head_k_dim in (64, 128), head_v_dim == 128
   num_q_heads == num_k_heads == num_v_heads == H
   conv kernel width 4  ->  conv state window 3
   every request contributes exactly draft_token_num = 1 + num_spec tokens
@@ -66,6 +65,7 @@ class Cfg:
     checkpoint_dtype: torch.dtype = torch.float32
     ring_pool: int = 0
     scratch_pool: int = 0
+    key_dim: int = HEAD_DIM
 
     @property
     def ring_rows(self) -> int:
@@ -102,34 +102,36 @@ def build_verify_inputs(cfg: Cfg) -> dict:
     d, H, T = cfg.device, cfg.heads, cfg.T
     g_ = torch.Generator(device=d).manual_seed(cfg.seed)
     dim, slots, L = cfg.dim, cfg.slots, cfg.ring_len
+    dk = H * cfg.key_dim
+    widths = (dk, dk, dim)
     dtn = cfg.draft_token_num
 
     # bounded inputs: the recurrence runs silu/sigmoid/exp chains, and wild
     # magnitudes make the fp32-vs-fp64 comparison meaningless rather than wrong.
-    x_q = _bf16(1, T, H, HEAD_DIM, gen=g_, device=d, scale=0.5)
-    x_k = _bf16(1, T, H, HEAD_DIM, gen=g_, device=d, scale=0.5)
+    x_q = _bf16(1, T, H, cfg.key_dim, gen=g_, device=d, scale=0.5)
+    x_k = _bf16(1, T, H, cfg.key_dim, gen=g_, device=d, scale=0.5)
     x_v = _bf16(1, T, H, HEAD_DIM, gen=g_, device=d, scale=0.5)
-    a = _bf16(1, T, H, HEAD_DIM, gen=g_, device=d, scale=0.5)     # g / gate pre-act
+    a = _bf16(1, T, H, cfg.key_dim, gen=g_, device=d, scale=0.5)     # g / gate pre-act
     b = _bf16(1, T, H, gen=g_, device=d, scale=1.0)               # beta pre-sigmoid
 
-    conv_w = (torch.randn(3 * dim, CONV_W, generator=g_, device=d,
+    conv_w = (torch.randn(sum(widths), CONV_W, generator=g_, device=d,
                           dtype=torch.float32) * 0.3)
-    w_q, w_k, w_v = conv_w.split([dim, dim, dim], dim=0)
+    w_q, w_k, w_v = conv_w.split(widths, dim=0)
 
-    # conv pool is [slots, WIN, 3*dim]; the caller splits on -1 then transposes.
-    conv_states = (torch.randn(slots, CONV_WIN, 3 * dim, generator=g_, device=d,
+    # Conv pool is [slots, WIN, H*(2*DK+DV)], split on -1 then transposed.
+    conv_states = (torch.randn(slots, CONV_WIN, sum(widths), generator=g_, device=d,
                                dtype=torch.float32) * 0.3).to(torch.bfloat16)
     cs_q, cs_k, cs_v = (t.transpose(-1, -2).contiguous()
-                        for t in conv_states.split([dim, dim, dim], dim=-1))
+                        for t in conv_states.split(widths, dim=-1))
 
     A_log = torch.rand(H, generator=g_, device=d, dtype=torch.float32) * 0.5 + 0.5
-    dt_bias = torch.randn(dim, generator=g_, device=d, dtype=torch.float32) * 0.1
+    dt_bias = torch.randn(dk, generator=g_, device=d, dtype=torch.float32) * 0.1
 
-    recurrent_state = (torch.randn(slots, H, HEAD_DIM, HEAD_DIM, generator=g_,
+    recurrent_state = (torch.randn(slots, H, HEAD_DIM, cfg.key_dim, generator=g_,
                                    device=d, dtype=torch.float32) * 0.1).to(cfg.checkpoint_dtype)
 
-    ic = torch.zeros(cfg.scratch_rows, dtn, 3 * dim, CONV_WIN, device=d, dtype=torch.bfloat16)
-    ic_q, ic_k, ic_v = (t.contiguous() for t in ic.split([dim, dim, dim], dim=-2))
+    ic = torch.zeros(cfg.scratch_rows, dtn, sum(widths), CONV_WIN, device=d, dtype=torch.bfloat16)
+    ic_q, ic_k, ic_v = (t.contiguous() for t in ic.split(widths, dim=-2))
 
     # slot i for request i; the kernel treats slot < 0 as CUDA-graph padding.
     ssm_state_indices = torch.arange(cfg.bs, device=d, dtype=torch.int32)
@@ -138,8 +140,8 @@ def build_verify_inputs(cfg: Cfg) -> dict:
 
     rings = dict(
         replayssm_rawv=torch.zeros(cfg.ring_rows, H, L, HEAD_DIM, device=d, dtype=torch.bfloat16),
-        replayssm_rawk=torch.zeros(cfg.ring_rows, H, L, HEAD_DIM, device=d, dtype=torch.bfloat16),
-        replayssm_g=torch.zeros(cfg.ring_rows, H, L, HEAD_DIM, device=d, dtype=torch.float32),
+        replayssm_rawk=torch.zeros(cfg.ring_rows, H, L, cfg.key_dim, device=d, dtype=torch.bfloat16),
+        replayssm_g=torch.zeros(cfg.ring_rows, H, L, cfg.key_dim, device=d, dtype=torch.float32),
         replayssm_beta=torch.zeros(cfg.ring_rows, H, L, device=d, dtype=torch.float32),
     )
 
@@ -164,7 +166,7 @@ def build_verify_inputs(cfg: Cfg) -> dict:
         ssm_state_indices=ssm_state_indices,
         cu_seqlens=cu_seqlens,
         lower_bound=cfg.lower_bound,
-        scale=HEAD_DIM ** -0.5,
+        scale=cfg.key_dim ** -0.5,
         **rings, **onorm,
     )
 
@@ -174,13 +176,15 @@ def build_commit_inputs(cfg: Cfg, accept_lens=None) -> dict:
     d, H, L = cfg.device, cfg.heads, cfg.ring_len
     g_ = torch.Generator(device=d).manual_seed(cfg.seed + 7)
     nl, slots, dim, dtn = cfg.layers, cfg.slots, cfg.dim, cfg.draft_token_num
+    if cfg.key_dim == 64:
+        dim += 2 * H * cfg.key_dim  # full Q|K|V rollback for rectangular heads
 
-    temporal = (torch.randn(nl, slots, H, HEAD_DIM, HEAD_DIM, generator=g_,
+    temporal = (torch.randn(nl, slots, H, HEAD_DIM, cfg.key_dim, generator=g_,
                             device=d, dtype=torch.float32) * 0.1).to(cfg.checkpoint_dtype)
     rawv = _bf16(nl, cfg.ring_rows, H, L, HEAD_DIM, gen=g_, device=d, scale=0.5)
-    rawk = _bf16(nl, cfg.ring_rows, H, L, HEAD_DIM, gen=g_, device=d, scale=0.5)
+    rawk = _bf16(nl, cfg.ring_rows, H, L, cfg.key_dim, gen=g_, device=d, scale=0.5)
     # gk is a log-decay: strictly negative, so exp(gk) contracts the state.
-    gk = -torch.rand(nl, cfg.ring_rows, H, L, HEAD_DIM, generator=g_, device=d,
+    gk = -torch.rand(nl, cfg.ring_rows, H, L, cfg.key_dim, generator=g_, device=d,
                      dtype=torch.float32) * 0.5
     beta = torch.rand(nl, cfg.ring_rows, H, L, generator=g_, device=d, dtype=torch.float32)
 

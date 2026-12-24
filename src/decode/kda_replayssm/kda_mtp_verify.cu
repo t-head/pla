@@ -126,8 +126,6 @@ __device__ __forceinline__ bool precision_risk(float residual, float terms) {
 constexpr int THREADS = KDA_V_THREADS;
 constexpr int KGRPS = KDA_V_KGRPS;
 constexpr int VROWS = THREADS / KGRPS;
-constexpr int K_PER_THREAD = DIM / KGRPS;
-constexpr int F4_PER_THREAD = K_PER_THREAD / 4;
 constexpr int VPASSES = DIM / VROWS;
 
 // PPU1.5 structural knob: at low batch the verify grid (H x N) is far under one
@@ -196,15 +194,8 @@ __device__ __forceinline__ float onorm_value(const OnormArgs& onorm, long tok,
   return o * rms * onorm.weight[v] * ppu_sigmoid(gate);
 }
 
-// One warp per (token, head) row of the fp32 output staged by a split launch.
-constexpr int ONORM_ROWS_PER_CTA = 8;
-__global__ __launch_bounds__(32 * ONORM_ROWS_PER_CTA) void onorm_kernel(
-    BF16* __restrict__ out, OnormArgs onorm, int rows, int H) {
-  const int row = blockIdx.x * ONORM_ROWS_PER_CTA + (threadIdx.x >> 5);
-  if (row >= rows) return;
-  const int lane = threadIdx.x & 31;
-  const float4 o = reinterpret_cast<const float4*>(onorm.staging)[
-      (long)row * (DIM / 4) + lane];
+__device__ __forceinline__ void onorm_row(BF16* out, const OnormArgs& onorm,
+                                          long row, int H, float4 o, int lane) {
   const float rms = rsqrtf(
       bfly_add(o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w, 32) *
           (1.0f / DIM) + onorm.eps);
@@ -215,6 +206,18 @@ __global__ __launch_bounds__(32 * ONORM_ROWS_PER_CTA) void onorm_kernel(
   dst[1] = PLA_FLOAT2BF16(onorm_value(onorm, tok, channel + 1, lane * 4 + 1, o.y, rms));
   dst[2] = PLA_FLOAT2BF16(onorm_value(onorm, tok, channel + 2, lane * 4 + 2, o.z, rms));
   dst[3] = PLA_FLOAT2BF16(onorm_value(onorm, tok, channel + 3, lane * 4 + 3, o.w, rms));
+}
+
+// One warp per (token, head) row of the fp32 output staged by a split launch.
+constexpr int ONORM_ROWS_PER_CTA = 8;
+__global__ __launch_bounds__(32 * ONORM_ROWS_PER_CTA) void onorm_kernel(
+    BF16* __restrict__ out, OnormArgs onorm, int rows, int H) {
+  const int row = blockIdx.x * ONORM_ROWS_PER_CTA + (threadIdx.x >> 5);
+  if (row >= rows) return;
+  const int lane = threadIdx.x & 31;
+  const float4 o = reinterpret_cast<const float4*>(onorm.staging)[
+      (long)row * (DIM / 4) + lane];
+  onorm_row(out, onorm, row, H, o, lane);
 }
 
 template <int PITCH>
@@ -244,7 +247,7 @@ using pla::kda_mtp::ConvStrides;
 using pla::kda_mtp::WindowStrides;
 using pla::kda_mtp::VerifyStrides;
 
-template <int VS, Out MODE, bool NATIVE = false, typename StateT = float, typename... Args>
+template <int VS, Out MODE, bool NATIVE = false, typename StateT = float, int DK = DIM, typename... Args>
 __global__ __launch_bounds__(THREADS) void verify_kernel(
     const BF16* __restrict__ x_q, const BF16* __restrict__ x_k,
     const BF16* __restrict__ x_v, const BF16* __restrict__ g_in,
@@ -260,14 +263,22 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
     IndexArg slot_idx, IndexArg scratch_idx,
     IndexArg cu_seqlens, int H, int T_LOOP, int L, float scale,
     float lower_bound, VerifyStrides strides, Args... args) {
-  static_assert(MODE != Out::kNorm && MODE != Out::kNormPrefetch4,
-                "the generic kernel stages a normed output");
+  static_assert(MODE != Out::kNormPrefetch4 &&
+                (MODE != Out::kNorm || (DK == 64 && VS == 1)));
   static_assert(!NATIVE || MODE == Out::kPlain, "native replay emits plain output");
   static_assert(sizeof...(Args) == (NATIVE || MODE != Out::kPlain ? 1 : 0),
                 "verify takes only the argument for its active layout or epilogue");
   const auto native = verify_arg<NativeVerify, NATIVE>(args...);
   [[maybe_unused]] const auto onorm = verify_arg<OnormArgs, MODE != Out::kPlain>(args...);
   constexpr bool PROTECT = NATIVE && pla::kda_mtp::kNativeNumericalProtection;
+  static_assert(DK == DIM || (DK == 64 && !NATIVE && MODE != Out::kStageWindow16));
+  // A lane owns at least one float4. A 32-lane DK128 mapping therefore
+  // becomes two independent 16-lane DK64 rows per warp.
+  constexpr int KGRPS = KDA_V_KGRPS > DK / 4 ? DK / 4 : KDA_V_KGRPS;
+  constexpr int VROWS = THREADS / KGRPS;
+  constexpr int VPASSES = DIM / VROWS;
+  static_assert(DIM % VROWS == 0 && DK % (4 * KGRPS) == 0);
+  constexpr int KeyVectors = DK / (4 * KGRPS);
   const int i_hv = blockIdx.x;
   const int i_n = blockIdx.y;
   const int i_vs = VS == 1 ? 0 : int(blockIdx.z);  // v-split index (0..VS-1)
@@ -327,6 +338,7 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
   auto* prepared = reinterpret_cast<PreparedToken*>(smem_raw);
   // Used only by the native instantiation. Each warp covers 32/KGRPS rows.
   __shared__ float condition[PROTECT ? 4 : 1][PROTECT ? 4 : 1][PROTECT ? KGRPS : 1];
+  __shared__ float4 norm_row[MODE == Out::kNorm ? DIM / 4 : 1];
 
   const int v_local = tid / KGRPS;
   const int k_grp = tid % KGRPS;
@@ -440,7 +452,64 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
     }
   };
 
-  if constexpr (BUFFERED) {
+  // For 64/128 one block covers all 64 Q, 64 K and 128 V channels.
+  // Each worker carries its own three-tap history across the draft window.
+  constexpr int Parts = (2 * DK + DIM + THREADS - 1) / THREADS;
+  float taps[Parts][CONV_WIN], coeff[Parts][CONV_W];
+  auto projection = [&](int ch, int t) {
+    const bool v = ch >= 2 * DK, k = ch >= DK && !v;
+    const int channel = v ? ch - 2 * DK : ch % DK;
+    const long off = long(i_hv) * (v ? DIM : DK) + channel;
+    const int p = ch / THREADS;
+    if (t < 0) {
+      const auto& pitch = v ? strides.cs_v : k ? strides.cs_k : strides.cs_q;
+      const BF16* history = v ? cs_v : k ? cs_k : cs_q;
+      const float* weight = v ? w_v : k ? w_k : w_q;
+#pragma unroll
+      for (int j = 0; j < CONV_WIN; ++j)
+        taps[p][j] = PLA_BF162FLOAT(history[slot * pitch.slot + off * pitch.channel + j * pitch.window]);
+#pragma unroll
+      for (int j = 0; j < CONV_W; ++j) coeff[p][j] = weight[off * CONV_W + j];
+      return;
+    }
+    const long tok = bos + t;
+    const BF16* input = v ? x_v : k ? x_k : x_q;
+    const long row = v ? strides.x_v : k ? strides.x_k : strides.x_q;
+    const float x = PLA_BF162FLOAT(input[tok * row + off]);
+    float sum = x * coeff[p][3];
+#pragma unroll
+    for (int j = 0; j < CONV_WIN; ++j) sum += taps[p][j] * coeff[p][j];
+    const float y = ppu_silu(sum);
+    if (v) {
+      sh.v[channel] = y;
+      if (ring_writer) ring_rawv[ring_offset(replay.rawv, 0, ring_row, i_hv, t, channel)] = PLA_FLOAT2BF16(y);
+    } else if (k) {
+      sh.k[channel] = y;
+      const float z = PLA_BF162FLOAT(g_in[tok * strides.g + off]) + dt_bias[off];
+      const float g = lower_bound * ppu_sigmoid(gate_product(exp_A, z));
+      sh.decay[channel] = __expf(g);
+      if (ring_writer) {
+        ring_rawk[ring_offset(replay.rawk, 0, ring_row, i_hv, t, channel)] = PLA_FLOAT2BF16(y);
+        ring_g[ring_offset(replay.gate, 0, ring_row, i_hv, t, channel)] = g;
+      }
+    } else {
+      sh.q[channel] = y;
+    }
+    taps[p][0] = taps[p][1];
+    taps[p][1] = taps[p][2];
+    taps[p][2] = x;
+    if (ring_writer) {
+      const auto& pitch = v ? strides.ic_v : k ? strides.ic_k : strides.ic_q;
+      BF16* dst = (v ? ic_v : k ? ic_k : ic_q) +
+                  srow * pitch.row + t * pitch.step + off * pitch.channel;
+#pragma unroll
+      for (int j = 0; j < CONV_WIN; ++j) dst[j * pitch.window] = PLA_FLOAT2BF16(taps[p][j]);
+    }
+  };
+  if constexpr (DK == 64) {
+#pragma unroll
+    for (int j = tid; j < 2 * DK + DIM; j += THREADS) projection(j, -1);
+  } else if constexpr (BUFFERED) {
     // Each half CTA prepares eight consecutive tokens. The later half reconstructs
     // its initial causal window from three tokens in this request.
     const int channel = tid % DIM;
@@ -456,15 +525,15 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
     for (int j = tid; j < DIM; j += THREADS) init_conv(sh.conv, j, j, 0);
   }
 
-  float4 st[PASSES_PB][F4_PER_THREAD];
+  float4 st[PASSES_PB][KeyVectors];
 #pragma unroll
   for (int p = 0; p < PASSES_PB; ++p) {
     const int v = v_local + (i_vs * PASSES_PB + p) * VROWS;
     const StateT* row = h0 + (long)slot *
         (NATIVE ? native.state_slot_stride : replay.state.slot) +
-        ((long)i_hv * DIM + v) * DIM;
+        ((long)i_hv * DIM + v) * DK;
 #pragma unroll
-    for (int i = 0; i < F4_PER_THREAD; ++i)
+    for (int i = 0; i < KeyVectors; ++i)
       st[p][i] = state_load4(row + 4 * (k_grp + KGRPS * i));
   }
 
@@ -476,7 +545,7 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
     for (int t = tid >> 5; t < 16; t += THREADS / 32) {
       float lq = 0.f, lk = 0.f;
 #pragma unroll
-      for (int m = 0; m < DIM / 32; ++m) {
+      for (int m = 0; m < DK / 32; ++m) {
         const float q = prepared[t].q[lane + m * 32];
         const float k = prepared[t].k[lane + m * 32];
         lq = __fmaf_rn(q, q, lq);
@@ -492,7 +561,7 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
       nq = __shfl_sync(0xffffffffu, nq, 0, 32);
       nk = __shfl_sync(0xffffffffu, nk, 0, 32);
 #pragma unroll
-      for (int m = 0; m < DIM / 32; ++m) {
+      for (int m = 0; m < DK / 32; ++m) {
         prepared[t].q[lane + m * 32] *= nq;
         prepared[t].k[lane + m * 32] *= nk;
       }
@@ -503,8 +572,12 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
   for (int t = 0; t < (NATIVE ? n_tok : T_LOOP); ++t) {
     if constexpr (!BUFFERED) {
       const int tok = bos + (t < n_tok ? t : n_tok - 1);
-      for (int j = tid; j < DIM; j += THREADS)
-        prepare_channel(sh.conv, j, j, t, tok, sh);
+      if constexpr (DK == 64) {
+#pragma unroll
+        for (int j = tid; j < 2 * DK + DIM; j += THREADS) projection(j, t);
+      } else {
+        for (int j = tid; j < DIM; j += THREADS) prepare_channel(sh.conv, j, j, t, tok, sh);
+      }
       if (tid == 0) prepare_beta(sh.beta, t, tok);
       __syncthreads();
     }
@@ -523,7 +596,7 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
     if constexpr (VS >= 2) {
       float lq = 0.f, lk = 0.f;
 #pragma unroll
-      for (int m = 0; m < DIM / 32; ++m) {
+      for (int m = 0; m < DK / 32; ++m) {
         const float qq = query[lane + m * 32];
         const float kk = key[lane + m * 32];
         lq += qq * qq;
@@ -543,7 +616,7 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
       if (wid == 0) {
         float lq = 0.f, lk = 0.f;
 #pragma unroll
-        for (int m = 0; m < DIM / 32; ++m) {
+        for (int m = 0; m < DK / 32; ++m) {
           const float qq = query[lane + m * 32];
           const float kk = key[lane + m * 32];
           lq += qq * qq;
@@ -566,7 +639,7 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
     // original in-place normalize pass -- measured faster there, since the extra
     // live scalars cost occupancy where syncs are already hidden by many warps.
     if constexpr (VS < 2 && !BUFFERED) {
-      for (int j = tid; j < DIM; j += THREADS) {
+      for (int j = tid; j < DK; j += THREADS) {
         sh.q[j] *= nq;
         sh.k[j] *= nk;
       }
@@ -585,7 +658,7 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
       const int v = v_local + (i_vs * PASSES_PB + p) * VROWS;
       float shk = 0.f;
 #pragma unroll
-      for (int i = 0; i < F4_PER_THREAD; ++i) {
+      for (int i = 0; i < KeyVectors; ++i) {
         const int f4 = k_grp + KGRPS * i;
         const float4 d4 = sd4[f4], kk = sk4[f4];
         st[p][i].x *= d4.x; st[p][i].y *= d4.y;
@@ -610,7 +683,7 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
       float shq = 0.f;
       float state_residual = 0.f, state_terms = 0.f, projection_terms = 0.f;
 #pragma unroll
-      for (int i = 0; i < F4_PER_THREAD; ++i) {
+      for (int i = 0; i < KeyVectors; ++i) {
         const int f4 = k_grp + KGRPS * i;
         const float4 kk = sk4[f4], qq = sq4[f4];
         if constexpr (PROTECT) {
@@ -663,11 +736,19 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
       if (k_grp == 0 && t < n_tok) {
         if constexpr (MODE == Out::kStage || MODE == Out::kStageWindow16)
           onorm.staging[(long)(bos + t) * H * DIM + head_off + v] = shq;
+        else if constexpr (MODE == Out::kNorm)
+          reinterpret_cast<float*>(norm_row)[v] = shq;
         else
           out[(long)(bos + t) * H * DIM + head_off + v] = PLA_FLOAT2BF16(shq);
       }
     }
     if constexpr (!BUFFERED) __syncthreads();
+    if constexpr (MODE == Out::kNorm) {
+      // The block owns the entire row. Invalid and padding rows have already
+      // returned, and the next token's preparation barrier protects reuse.
+      if (tid < 32)
+        onorm_row(out, onorm, (long)(bos + t) * H + i_hv, H, norm_row[tid], tid);
+    }
     if constexpr (PROTECT) {
       if (native.precision_flags && tid < 4) {
         float sr = 0.f, sb = 0.f, qr = 0.f, qb = 0.f;
@@ -770,8 +851,256 @@ struct VerifySteps {
   }
 };
 
+// A packed rectangular head has 64 key channels and 128 value channels.
+// Assign one key and an adjacent pair of values to each thread. Both warps
+// contribute to the same triangular solve as verify_steps_kernel. The initial
+// checkpoint is read only for the final projection.
+template <int S, typename... Norm>
+__global__ __launch_bounds__(64) void verify64_steps(
+    const BF16* __restrict__ x_q, const BF16* __restrict__ x_k,
+    const BF16* __restrict__ x_v, const BF16* __restrict__ g_in,
+    const BF16* __restrict__ beta_in, const float* __restrict__ w_q,
+    const float* __restrict__ w_k, const float* __restrict__ w_v,
+    const BF16* __restrict__ cs_q, const BF16* __restrict__ cs_k,
+    const BF16* __restrict__ cs_v, const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias, BF16* __restrict__ out,
+    BF16* __restrict__ ic_q, BF16* __restrict__ ic_k,
+    BF16* __restrict__ ic_v, BF16* __restrict__ rawv, BF16* __restrict__ rawk,
+    float* __restrict__ ring_g, float* __restrict__ ring_beta,
+    IndexArg slot_idx, IndexArg scratch_idx, IndexArg cu, int H, int L,
+    float scale, float lower_bound, VerifyStrides strides,
+    const float* __restrict__ h0, Norm... norm) {
+  constexpr int K = 64, V = 128;
+  static_assert(S >= 2 && S <= 10 && sizeof...(Norm) <= 1);
+  using Layout = VerifySteps<S>;
+  using Pair = __ppu_bfloat162;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int h = blockIdx.x, n = blockIdx.y;
+  const int kc = h * K + tid, vc = 2 * kc, pitch = H * (2 * K + V);
+  const auto load_pair = [](const BF16* p) {
+    return PLA_BF1622FLOAT2(*reinterpret_cast<const Pair*>(p));
+  };
+  const auto store_pair = [](BF16* p, float2 x) {
+    *reinterpret_cast<Pair*>(p) = PLA_FLOAT22BF162_RN(x);
+  };
+  const float4 wq = reinterpret_cast<const float4*>(w_q)[kc];
+  const float4 wk = reinterpret_cast<const float4*>(w_k)[kc];
+  const float4 w0 = reinterpret_cast<const float4*>(w_v)[vc];
+  const float4 w1 = reinterpret_cast<const float4*>(w_v)[vc + 1];
+  const float bias = dt_bias[kc], alpha = __expf(a_log[h]);
+  const int slot = pla::kda_mtp::checked_index(slot_idx, n);
+  const int scratch = pla::kda_mtp::checked_index(scratch_idx, n);
+  const int bos = pla::kda_mtp::checked_index(cu, n);
+  const int eos = pla::kda_mtp::checked_index(cu, n + 1);
+  const auto& replay = strides.replay;
+  const int ring = replay.rings.data ? pla::kda_mtp::checked_index(replay.rings, n) : slot;
+  if (bos < 0 || eos < bos || eos > replay.tokens || eos - bos != S ||
+      slot >= replay.state_slots) return;
+  if (slot < 0) {
+#pragma unroll
+    for (int t = 0; t < S; ++t)
+      store_pair(out + (long)(bos + t) * H * V + vc, make_float2(0.f, 0.f));
+    return;
+  }
+  if (ring < 0 || ring >= replay.ring_rows ||
+      scratch < 0 || scratch >= replay.scratch_rows) return;
+
+  __shared__ float partial[2][Layout::SUMS], total[Layout::TOTAL];
+  __shared__ __align__(16) float qeff[S][K];
+  __shared__ __align__(16) float value_bias[S][V];
+  __shared__ __align__(16) float result[S][V];
+  float q[S], k[S], d[S];
+  float2 v[S];
+  const long record = ((long)ring * H + h) * L * K + tid;
+  // Q/K and V may be slices of separate projections. Scratch capacity
+  // can also exceed this launch's step count.
+  ic_q += (long)scratch * strides.ic_q.row;
+  ic_k += (long)scratch * strides.ic_k.row;
+  ic_v += (long)scratch * strides.ic_v.row;
+  // Advance by the full 64-bit request offset once. Within the short
+  // window the dispatch check guarantees that each token offset fits.
+  const auto input = [bos](const BF16* ptr, long step) {
+    return ptr + (long)bos * step;
+  };
+  x_q = input(x_q, strides.x_q);
+  x_k = input(x_k, strides.x_k);
+  x_v = input(x_v, strides.x_v);
+  g_in = input(g_in, strides.g);
+  const long history = (long)slot * 3 * pitch;
+  float cq[3], ck[3];
+  float2 cv[3];
+#pragma unroll
+  for (int j = 0; j < 3; ++j) {
+    cq[j] = PLA_BF162FLOAT(cs_q[history + j * pitch + kc]);
+    ck[j] = PLA_BF162FLOAT(cs_k[history + j * pitch + kc]);
+    cv[j] = load_pair(cs_v + history + j * pitch + vc);
+  }
+  const auto conv = [](float x, float a, float b, float c, float4 w) {
+    float y = x * w.w;
+    y += a * w.x;
+    y += b * w.y;
+    y += c * w.z;
+    return ppu_silu(y);
+  };
+#pragma unroll
+  for (int t = 0; t < S; ++t) {
+    const float qa = PLA_BF162FLOAT(x_q[t * static_cast<int>(strides.x_q) + kc]);
+    const float ka = PLA_BF162FLOAT(x_k[t * static_cast<int>(strides.x_k) + kc]);
+    const float2 va = load_pair(x_v + t * static_cast<int>(strides.x_v) + vc);
+    const float g = PLA_BF162FLOAT(g_in[t * static_cast<int>(strides.g) + kc]);
+    const float gate = lower_bound * ppu_sigmoid(gate_product(alpha, g + bias));
+    d[t] = __expf(gate);
+    q[t] = conv(qa, cq[0], cq[1], cq[2], wq);
+    k[t] = conv(ka, ck[0], ck[1], ck[2], wk);
+    v[t] = make_float2(conv(va.x, cv[0].x, cv[1].x, cv[2].x, w0),
+                       conv(va.y, cv[0].y, cv[1].y, cv[2].y, w1));
+    cq[0] = cq[1]; cq[1] = cq[2]; cq[2] = qa;
+    ck[0] = ck[1]; ck[1] = ck[2]; ck[2] = ka;
+    cv[0] = cv[1]; cv[1] = cv[2]; cv[2] = va;
+    rawk[record + t * K] = PLA_FLOAT2BF16(k[t]);
+    ring_g[record + t * K] = gate;
+    store_pair(rawv + 2 * (record + t * K), v[t]);
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+      const long p = (3 * t + j) * pitch;
+      ic_q[p + kc] = PLA_FLOAT2BF16(cq[j]);
+      ic_k[p + kc] = PLA_FLOAT2BF16(ck[j]);
+      store_pair(ic_v + p + vc, cv[j]);
+    }
+  }
+  if (tid < S) {
+    const float beta = ppu_sigmoid(PLA_BF162FLOAT(beta_in[(long)(bos + tid) * strides.beta + h]));
+    total[Layout::BETA_OFF + tid] = beta;
+    ring_beta[((long)ring * H + h) * L + tid] = beta;
+  }
+
+  // Reduce the two norms and the K/K and K/Q triangles together.
+  float terms[Layout::SUMS];
+#pragma unroll
+  for (int t = 0; t < S; ++t) {
+    terms[t] = q[t] * q[t];
+    terms[S + t] = k[t] * k[t];
+    float decay = 1.f;
+#pragma unroll
+    for (int p = t; p >= 0; --p) {
+      if (p < t) decay *= d[p + 1];
+      const float kd = k[p] * decay;
+      if (p < t) terms[Layout::kk(t, p)] = kd * k[t];
+      terms[Layout::kq(t, p)] = kd * q[t];
+    }
+  }
+  group_sums<Layout::SUMS, 32>(terms, lane, [&](int i, float x) { partial[warp][i] = x; });
+  __syncthreads();
+
+  // Each warp holds both sets of norms. Round up the loop bound so all
+  // lanes participate in every shuffle, including the last partial group.
+  const float inv = lane < 2 * S ? rsqrtf(partial[0][lane] + partial[1][lane] + L2_EPS)
+                                     * (lane < S ? scale : 1.f) : 0.f;
+#pragma unroll
+  for (int idx = tid; idx < (Layout::SUMS + 63) / 64 * 64; idx += 64) {
+    const bool is_q = idx >= Layout::KQ_OFF;
+    const int i = idx - (is_q ? Layout::KQ_OFF : Layout::KK_OFF);
+    const int row = (i >= 1) + (i >= 3) + (i >= 6) + (i >= 10) + (i >= 15) +
+                    (i >= 21) + (i >= 28) + (i >= 36) + (i >= 45);
+    const int col = i < 0 ? 0 : i - row * (row + 1) / 2;
+    const float kp = __shfl_sync(0xffffffffu, inv, (S + col) & 31, 32);
+    const float qt = __shfl_sync(0xffffffffu, inv, is_q ? row : S + row + 1, 32);
+    if (idx < Layout::SUMS)
+      total[idx] = idx < 2 * S ? inv : (partial[0][idx] + partial[1][idx]) * kp * qt;
+  }
+  __syncthreads();
+
+  // Once the triangles are complete k and v can hold the solved updates.
+  float cum = 1.f;
+#pragma unroll
+  for (int t = 0; t < S; ++t) {
+    cum *= d[t];
+    float uk = cum * k[t] * total[S + t];
+    float2 uv = v[t];
+#pragma unroll
+    for (int p = 0; p < t; ++p) {
+      const float l = total[Layout::kk(t, p)];
+      uk = fmaf(-l, k[p], uk);
+      uv.x = fmaf(-l, v[p].x, uv.x);
+      uv.y = fmaf(-l, v[p].y, uv.y);
+    }
+    const float beta = total[Layout::BETA_OFF + t];
+    k[t] = uk * beta;
+    v[t] = make_float2(uv.x * beta, uv.y * beta);
+    float pq = cum * q[t] * total[t];
+    float2 pv = make_float2(0.f, 0.f);
+#pragma unroll
+    for (int p = 0; p <= t; ++p) {
+      const float r = total[Layout::kq(t, p)];
+      pq = fmaf(-r, k[p], pq);
+      pv.x = fmaf(r, v[p].x, pv.x);
+      pv.y = fmaf(r, v[p].y, pv.y);
+    }
+    qeff[t][tid] = pq;
+    reinterpret_cast<float2*>(value_bias[t])[tid] = pv;
+  }
+  __syncthreads();
+
+  // Eight lanes cover a 64-element state row in two float4 loads each.
+  // Project four rows at a time to reuse the query vectors across rows.
+  constexpr int Group = 8, Rows = 4, RowStep = 64 / Group, Vec = K / (4 * Group);
+  const int kg = tid % Group;
+  const float4* state = reinterpret_cast<const float4*>(h0 + ((long)slot * H + h) * K * V);
+#pragma unroll
+  for (int row = tid / Group; row < V; row += Rows * RowStep) {
+    float4 sv[Rows][Vec];
+#pragma unroll
+    for (int p = 0; p < Rows; ++p)
+#pragma unroll
+      for (int i = 0; i < Vec; ++i)
+        sv[p][i] = state[(row + p * RowStep) * (K / 4) + kg + i * Group];
+    float dot[Rows][S] = {};
+#pragma unroll
+    for (int i = 0; i < Vec; ++i)
+#pragma unroll
+      for (int t = 0; t < S; ++t) {
+        const float4 u = reinterpret_cast<const float4*>(qeff[t])[kg + i * Group];
+#pragma unroll
+        for (int p = 0; p < Rows; ++p) {
+          const float4 f = sv[p][i];
+          dot[p][t] = fmaf(f.w, u.w, fmaf(f.z, u.z,
+                      fmaf(f.y, u.y, fmaf(f.x, u.x, dot[p][t]))));
+        }
+      }
+#pragma unroll
+    for (int p = 0; p < Rows; ++p)
+      group_sums<S, Group>(dot[p], lane, [&](int t, float x) {
+        const int j = row + p * RowStep;
+        result[t][j] = x + value_bias[t][j];
+      });
+  }
+  __syncthreads();
+  if constexpr (sizeof...(Norm)) {
+    // Each warp normalizes a different token. Both indices are already
+    // known, so the output path needs no row division or remainder.
+    const auto& onorm = (norm, ...);
+    const int i = lane * 4, ch = h * V + i;
+#pragma unroll
+    for (int t = warp; t < S; t += 2) {
+      const long tok = bos + t;
+      const float4 o = reinterpret_cast<const float4*>(result[t])[lane];
+      const float rms = rsqrtf(bfly_add(o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w, 32) *
+                               (1.f / V) + onorm.eps);
+      BF16* dst = out + tok * H * V + ch;
+      store_pair(dst, make_float2(onorm_value(onorm, tok, ch, i, o.x, rms),
+                                  onorm_value(onorm, tok, ch + 1, i + 1, o.y, rms)));
+      store_pair(dst + 2, make_float2(onorm_value(onorm, tok, ch + 2, i + 2, o.z, rms),
+                                      onorm_value(onorm, tok, ch + 3, i + 3, o.w, rms)));
+    }
+  } else {
+#pragma unroll
+    for (int t = 0; t < S; ++t)
+      store_pair(out + (long)(bos + t) * H * V + vc, reinterpret_cast<const float2*>(result[t])[tid]);
+  }
+}
+
 template <int STEPS, int VS, bool EAGER, Out MODE, bool NATIVE = false,
-          typename StateT = float, typename... Args>
+          typename StateT = float, int DK = DIM, typename... Args>
 __global__ __launch_bounds__((MODE == Out::kNormWide256 || MODE == Out::kNormWide256Prefetch4) ? 256 : 128) void verify_steps_kernel(
     const BF16* __restrict__ x_q, const BF16* __restrict__ x_k,
     const BF16* __restrict__ x_v, const BF16* __restrict__ g_in,
@@ -833,10 +1162,15 @@ __global__ __launch_bounds__((MODE == Out::kNormWide256 || MODE == Out::kNormWid
   using Layout = VerifySteps<STEPS>;
   static_assert(!PROTECT || Layout::SUMS >= 4 * STEPS + 1,
                 "native final conditioning must fit the shared reduction table");
-  constexpr int WARPS = 128 / 32;
+  // Only the DK key channels participate in the triangular reductions.
+  // All DIM value channels still contribute to the output.
+  static_assert(DK == DIM || (DK == 64 && !NATIVE && VS == 1 &&
+                             (MODE == Out::kPlain || MODE == Out::kNorm)));
+  static_assert(Layout::SUMS <= 128, "one reduction result per worker");
+  constexpr int WARPS = DK / 32;
   constexpr int ROWS = DIM / VS;  // value rows projected by this CTA
-  constexpr int GROUPS = 8;       // threads per state row
-  constexpr int VECTORS = DIM / 4 / GROUPS;
+  constexpr int GROUPS = DK / 16;  // 16 state elements per thread
+  constexpr int VECTORS = DK / 4 / GROUPS;
   constexpr bool WIDE = MODE == Out::kNormWide256 || MODE == Out::kNormWide256Prefetch4;
   static_assert(!WIDE || (STEPS == 2 && VS == 1 && !EAGER && !NATIVE &&
                           sizeof(StateT) == sizeof(float)), "two-step fused FP32 projection");
@@ -878,14 +1212,16 @@ __global__ __launch_bounds__((MODE == Out::kNormWide256 || MODE == Out::kNormWid
   const bool channel_worker = !WIDE || tid < DIM;
   const int channel = tid;
   const long ch = h * DIM + channel;
+  const bool key_worker = DK == DIM || channel < DK;
+  const long kc = h * DK + channel;
   float4 wq, wk, wv;
   float a_h, bias;
   const auto load_weights = [&]() {
-    wq = reinterpret_cast<const float4*>(w_q)[ch];
-    wk = reinterpret_cast<const float4*>(w_k)[ch];
+    wq = key_worker ? reinterpret_cast<const float4*>(w_q)[kc] : float4{};
+    wk = key_worker ? reinterpret_cast<const float4*>(w_k)[kc] : float4{};
     wv = reinterpret_cast<const float4*>(w_v)[ch];
     a_h = a_log[h];
-    bias = dt_bias[ch];
+    bias = key_worker ? dt_bias[kc] : 0.f;
   };
   // Weight addresses are request-independent; load before bounds checks to hide index latency.
   // Native, tc02_s4, and tc02_s2 defer weights until after index validation to reduce vregs.
@@ -955,13 +1291,13 @@ __global__ __launch_bounds__((MODE == Out::kNormWide256 || MODE == Out::kNormWid
   }
   const int kg = tid % GROUPS, rlocal = tid / GROUPS;
   const long state_stride = NATIVE ? native.state_slot_stride : replay.state.slot;
-  const StateT* state = h0 + (long)slot * state_stride + ((long)h * DIM + row0) * DIM;
+  const StateT* state = h0 + (long)slot * state_stride + ((long)h * DIM + row0) * DK;
   float4 early[EARLY > 0 ? EARLY : 1][VECTORS];
 #pragma unroll
   for (int p = 0; p < EARLY; ++p)
 #pragma unroll
     for (int i = 0; i < VECTORS; ++i)
-      early[p][i] = state_load4(state + (rlocal + p * PASS_ROWS) * DIM + 4 * (kg + GROUPS * i));
+      early[p][i] = state_load4(state + (rlocal + p * PASS_ROWS) * DK + 4 * (kg + GROUPS * i));
 
   __shared__ float partial[WARPS][Layout::SUMS];
   __shared__ float total[Layout::TOTAL];
@@ -978,10 +1314,10 @@ __global__ __launch_bounds__((MODE == Out::kNormWide256 || MODE == Out::kNormWid
     float cq[3], ck[3], cv[3];
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
-      cq[j] = PLA_BF162FLOAT(cs_q[slot * strides.cs_q.slot +
-          ch * strides.cs_q.channel + j * strides.cs_q.window]);
-      ck[j] = PLA_BF162FLOAT(cs_k[slot * strides.cs_k.slot +
-          ch * strides.cs_k.channel + j * strides.cs_k.window]);
+      cq[j] = key_worker ? PLA_BF162FLOAT(cs_q[slot * strides.cs_q.slot +
+          kc * strides.cs_q.channel + j * strides.cs_q.window]) : 0.f;
+      ck[j] = key_worker ? PLA_BF162FLOAT(cs_k[slot * strides.cs_k.slot +
+          kc * strides.cs_k.channel + j * strides.cs_k.window]) : 0.f;
       cv[j] = PLA_BF162FLOAT(cs_v[slot * strides.cs_v.slot +
           ch * strides.cs_v.channel + j * strides.cs_v.window]);
     }
@@ -997,10 +1333,10 @@ __global__ __launch_bounds__((MODE == Out::kNormWide256 || MODE == Out::kNormWid
         }
       }
       const int tok = bos + (step < n_tok ? step : n_tok - 1);
-      const float xq = PLA_BF162FLOAT(x_q[tok * strides.x_q + ch]);
-      const float xk = PLA_BF162FLOAT(x_k[tok * strides.x_k + ch]);
+      const float xq = key_worker ? PLA_BF162FLOAT(x_q[tok * strides.x_q + kc]) : 0.f;
+      const float xk = key_worker ? PLA_BF162FLOAT(x_k[tok * strides.x_k + kc]) : 0.f;
       const float xv = PLA_BF162FLOAT(x_v[tok * strides.x_v + ch]);
-      const float gate_input = PLA_BF162FLOAT(g_in[tok * strides.g + ch]);
+      const float gate_input = key_worker ? PLA_BF162FLOAT(g_in[tok * strides.g + kc]) : 0.f;
       const float beta_input = PLA_BF162FLOAT(beta_in[tok * strides.beta + h]);
       float cq_t = xq * wq.w, ck_t = xk * wk.w, cv_t = xv * wv.w;
       cq_t += cq[0] * wq.x; cq_t += cq[1] * wq.y; cq_t += cq[2] * wq.z;
@@ -1026,18 +1362,23 @@ __global__ __launch_bounds__((MODE == Out::kNormWide256 || MODE == Out::kNormWid
           rawv[rbase] = PLA_FLOAT2BF16(v[step]);
           ring_g[rbase] = g;
         } else {
-          rawk[NATIVE ? ri : (long)ring_row * replay.rawk.row + inner] = PLA_FLOAT2BF16(k[step]);
+          if (key_worker) {
+            const long key_inner = ((long)h * L + step) * DK + channel;
+            rawk[NATIVE ? ri : (long)ring_row * replay.rawk.row + key_inner] = PLA_FLOAT2BF16(k[step]);
+            ring_g[NATIVE ? ri : (long)ring_row * replay.gate.row + key_inner] = g;
+          }
           rawv[NATIVE ? ri : (long)ring_row * replay.rawv.row + inner] = PLA_FLOAT2BF16(v[step]);
-          ring_g[NATIVE ? ri : (long)ring_row * replay.gate.row + inner] = g;
         }
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
-          ic_q[srow * strides.ic_q.row + step * strides.ic_q.step +
-              ch * strides.ic_q.channel + j * strides.ic_q.window] =
-              PLA_FLOAT2BF16(cq[j]);
-          ic_k[srow * strides.ic_k.row + step * strides.ic_k.step +
-              ch * strides.ic_k.channel + j * strides.ic_k.window] =
-              PLA_FLOAT2BF16(ck[j]);
+          if (key_worker) {
+            ic_q[srow * strides.ic_q.row + step * strides.ic_q.step +
+                kc * strides.ic_q.channel + j * strides.ic_q.window] =
+                PLA_FLOAT2BF16(cq[j]);
+            ic_k[srow * strides.ic_k.row + step * strides.ic_k.step +
+                kc * strides.ic_k.channel + j * strides.ic_k.window] =
+                PLA_FLOAT2BF16(ck[j]);
+          }
           ic_v[srow * strides.ic_v.row + step * strides.ic_v.step +
               ch * strides.ic_v.channel + j * strides.ic_v.window] =
               PLA_FLOAT2BF16(cv[j]);
@@ -1048,7 +1389,7 @@ __global__ __launch_bounds__((MODE == Out::kNormWide256 || MODE == Out::kNormWid
       }
     }
   }
-  if (channel_worker) {
+  if (channel_worker && key_worker) {
     float terms[Layout::SUMS];
 #pragma unroll
     for (int t = 0; t < STEPS; ++t) {
@@ -1215,7 +1556,7 @@ __global__ __launch_bounds__((MODE == Out::kNormWide256 || MODE == Out::kNormWid
         for (int r = 0; r < ROW_TILE; ++r) {
           const int pass = base + r;
           slice[bank][r] = pass < EARLY ? early[pass < EARLY ? pass : 0][i] :
-              state_load4(state + (rlocal + pass * PASS_ROWS) * DIM + 4 * (kg + GROUPS * i));
+              state_load4(state + (rlocal + pass * PASS_ROWS) * DK + 4 * (kg + GROUPS * i));
         }
       };
       load_slice(0, 0);
@@ -1255,7 +1596,7 @@ __global__ __launch_bounds__((MODE == Out::kNormWide256 || MODE == Out::kNormWid
       for (int i = 0; i < VECTORS; ++i) {
         loaded[pair][i] = p < EARLY
             ? early[p < EARLY ? p : 0][i]
-            : state_load4(state + (rlocal + p * PASS_ROWS) * DIM + 4 * (kg + GROUPS * i));
+            : state_load4(state + (rlocal + p * PASS_ROWS) * DK + 4 * (kg + GROUPS * i));
         if constexpr (PROTECT) {
           if (native.precision_flags) {
             const float4 s = loaded[pair][i];
@@ -1610,7 +1951,7 @@ __global__ __launch_bounds__(128) void verify_precise_native(
 namespace pla {
 namespace kda_mtp {
 namespace {
-template <typename StateT, int VS, Out MODE>
+template <typename StateT, int VS, Out MODE, int DK = DIM>
 void launch_verify_vsplit(
     const void* x_q, const void* x_k, const void* x_v,
     const void* g_in, const void* beta_in,
@@ -1638,32 +1979,33 @@ void launch_verify_vsplit(
       H, t_loop, ring_len, scale, lower_bound, strides
   if constexpr (MODE == Out::kPlain) {
     if (smem > 48 * 1024) {
-      hggcFuncSetAttribute(verify_kernel<VS, MODE, false, StateT>,
+      hggcFuncSetAttribute(verify_kernel<VS, MODE, false, StateT, DK>,
                            hggcFuncAttributeMaxDynamicSharedMemorySize, smem);
     }
-    verify_kernel<VS, MODE, false, StateT><<<grid, THREADS, smem, stream>>>(PLA_VERIFY_GENERIC_ARGS);
+    verify_kernel<VS, MODE, false, StateT, DK><<<grid, THREADS, smem, stream>>>(PLA_VERIFY_GENERIC_ARGS);
   } else {
     if (smem > 48 * 1024) {
-      hggcFuncSetAttribute(verify_kernel<VS, MODE, false, StateT, OnormArgs>,
+      hggcFuncSetAttribute(verify_kernel<VS, MODE, false, StateT, DK, OnormArgs>,
                            hggcFuncAttributeMaxDynamicSharedMemorySize, smem);
     }
-    verify_kernel<VS, MODE, false, StateT, OnormArgs><<<grid, THREADS, smem, stream>>>(
+    verify_kernel<VS, MODE, false, StateT, DK, OnormArgs><<<grid, THREADS, smem, stream>>>(
         PLA_VERIFY_GENERIC_ARGS, onorm);
   }
 #undef PLA_VERIFY_GENERIC_ARGS
 }
 
-// The plain output keeps its original instantiation; a normed output is staged
-// in fp32 for onorm_kernel.
-template <typename StateT, int VS, bool WINDOW16 = false, typename... Args>
+// DK64 processes a complete value row and can normalize it in the same block.
+template <typename StateT, int VS, bool WINDOW16 = false, int DK = DIM, typename... Args>
 void launch_verify_generic(const OnormArgs& onorm, hggcStream_t stream,
                            Args... args) {
   if constexpr (WINDOW16)
-    launch_verify_vsplit<StateT, VS, Out::kStageWindow16>(args..., onorm, stream);
+    launch_verify_vsplit<StateT, VS, Out::kStageWindow16, DK>(args..., onorm, stream);
   else if (onorm.gate == nullptr)
-    launch_verify_vsplit<StateT, VS, Out::kPlain>(args..., onorm, stream);
+    launch_verify_vsplit<StateT, VS, Out::kPlain, DK>(args..., onorm, stream);
+  else if constexpr (DK == 64)
+    launch_verify_vsplit<StateT, VS, Out::kNorm, DK>(args..., onorm, stream);
   else
-    launch_verify_vsplit<StateT, VS, Out::kStage>(args..., onorm, stream);
+    launch_verify_vsplit<StateT, VS, Out::kStage, DK>(args..., onorm, stream);
 }
 
 void launch_onorm(void* out, const OnormArgs& onorm, int rows, int H,
@@ -1785,24 +2127,37 @@ bool verify_single_pass4_at(int H, int N, int device, bool norm) {
   if ((ctas <= 1536 || ctas > 1728) && (!norm || ctas <= 2304 || ctas > 2400)) return false;
   return verify_tc01_64cu_at(device);
 }
-bool steps_packed(int H, int steps, const VerifyStrides& strides) {
-  const long channels = static_cast<long>(H) * DIM;
-  const long qkv = 3 * channels;
+template <int DK = DIM>
+bool steps_packed(int H, int steps, const VerifyStrides& strides, int ring_len = 16) {
+  const long channels = static_cast<long>(H) * DK;
+  const long qkv = 2 * channels + static_cast<long>(H) * DIM;
   const long window = 3 * qkv;
   const auto packed_conv = [=](const auto& s) {
     return s.channel == 1 && s.window == qkv && s.slot == window;
   };
   const auto packed_scratch = [=](const auto& s) {
+    const long used = static_cast<long>(steps) * window;
     return s.channel == 1 && s.window == qkv && s.step == window &&
-           s.row == static_cast<long>(steps) * window;
+           (DK == 64 ? s.row >= used : s.row == used);
   };
-  if (strides.x_q != qkv || strides.x_k != qkv || strides.x_v != qkv ||
-      strides.g != channels || strides.beta != H ||
-      !packed_conv(strides.cs_q) || !packed_conv(strides.cs_k) || !packed_conv(strides.cs_v) ||
+  if constexpr (DK == 64) {
+    // The verify host validates the minimum input widths. Every BF16
+    // pair access must stay aligned after stepping to the next row.
+    if ((strides.x_v | strides.ic_v.row) & 1L) return false;
+    // Each pitch also covers the channels of one token.
+    const long limit = INT32_MAX / steps;
+    if (strides.x_q > limit || strides.x_k > limit || strides.x_v > limit || strides.g > limit)
+      return false;
+  } else if (strides.x_q != qkv || strides.x_k != qkv || strides.x_v != qkv ||
+             strides.g != channels || strides.beta != H) {
+    return false;
+  }
+  const long ring_heads = static_cast<long>(ring_len) * H;
+  if (!packed_conv(strides.cs_q) || !packed_conv(strides.cs_k) || !packed_conv(strides.cs_v) ||
       !packed_scratch(strides.ic_q) || !packed_scratch(strides.ic_k) || !packed_scratch(strides.ic_v) ||
-      strides.replay.state.slot != channels * DIM || strides.replay.rawk.row != 16 * channels ||
-      strides.replay.rawv.row != 16 * channels || strides.replay.gate.row != 16 * channels ||
-      strides.replay.beta.row != 16L * H) return false;
+      strides.replay.state.slot != channels * DIM || strides.replay.rawk.row != ring_heads * DK ||
+      strides.replay.rawv.row != ring_heads * DIM || strides.replay.gate.row != ring_heads * DK ||
+      strides.replay.beta.row != ring_heads) return false;
   return true;
 }
 bool plain_six_packed(int H, const VerifyStrides& strides) {
@@ -1827,11 +2182,73 @@ void launch_verify_typed(
   const bool norm = onorm.gate != nullptr;
   const int rows = N * t_loop * H;
   int device = -1;
-  if (strides.replay.dense_rings && use_verify_fast(H, N, t_loop) &&
-      hggcGetDevice(&device) == hggcSuccess &&
-      reinterpret_cast<uintptr_t>(w_q) % 16 == 0 &&
+#define PLA_VERIFY_ARGS                                                        \
+  onorm, stream, x_q, x_k, x_v, g_in, beta_in, w_q, w_k, w_v, cs_q, cs_k,    \
+      cs_v, a_log, dt_bias, h0, out, ic_q, ic_k, ic_v, ring_rawv, ring_rawk,   \
+      ring_g, ring_beta, slot_idx, scratch_idx, cu_seqlens, H, N, t_loop,      \
+      ring_len, scale, lower_bound, strides
+#define PLA_VERIFY_STEPS_ARGS                                                  \
+      static_cast<const BF16*>(x_q), static_cast<const BF16*>(x_k),            \
+      static_cast<const BF16*>(x_v), static_cast<const BF16*>(g_in),           \
+      static_cast<const BF16*>(beta_in), w_q, w_k, w_v,                        \
+      static_cast<const BF16*>(cs_q), static_cast<const BF16*>(cs_k),          \
+      static_cast<const BF16*>(cs_v), a_log, dt_bias,                          \
+      static_cast<BF16*>(out), static_cast<BF16*>(ic_q),                       \
+      static_cast<BF16*>(ic_k), static_cast<BF16*>(ic_v),                      \
+      static_cast<BF16*>(ring_rawv), static_cast<BF16*>(ring_rawk),            \
+      ring_g, ring_beta, slot_idx, scratch_idx, cu_seqlens,                    \
+      H, ring_len, scale, lower_bound, strides, static_cast<const StateT*>(h0)
+  const bool aligned_weights = reinterpret_cast<uintptr_t>(w_q) % 16 == 0 &&
       reinterpret_cast<uintptr_t>(w_k) % 16 == 0 &&
-      reinterpret_cast<uintptr_t>(w_v) % 16 == 0) {
+      reinterpret_cast<uintptr_t>(w_v) % 16 == 0;
+  if (strides.replay.key_dim == 64) {
+    // Dense rectangular windows use the same projected-state algorithm.
+    // Keep the recurrent kernel for non-dense rings and general windows.
+    if constexpr (std::is_same_v<StateT, float>) {
+      if (strides.replay.dense_rings && aligned_weights && strides.replay.state_aligned &&
+          verify_fast_gate() >= 0 && (int64_t)H * N >= verify_fast_gate() &&
+          t_loop >= 2 && t_loop <= 10 && current_device_is_ppu15()) {
+        const bool packed64 = ring_len >= t_loop && H <= INT32_MAX / (10 * 3 * 256) &&
+            steps_packed<64>(H, t_loop, strides, ring_len) &&
+            ((reinterpret_cast<uintptr_t>(x_v) | reinterpret_cast<uintptr_t>(cs_v) |
+              reinterpret_cast<uintptr_t>(ic_v) | reinterpret_cast<uintptr_t>(ring_rawv) |
+              reinterpret_cast<uintptr_t>(out)) & 3u) == 0;
+        const auto launch = [&](auto steps) {
+          constexpr int count = decltype(steps)::value;
+          if (packed64) {
+            if (norm)
+              verify64_steps<count, OnormArgs>
+                  <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
+            else
+              verify64_steps<count>
+                  <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);
+            return;
+          }
+          if (norm)
+            verify_steps_kernel<count, 1, false, Out::kNorm, false, StateT, 64, OnormArgs>
+                <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
+          else
+            verify_steps_kernel<count, 1, false, Out::kPlain, false, StateT, 64>
+                <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);
+        };
+        switch (t_loop) {
+          case 2: launch(std::integral_constant<int, 2>{}); return;
+          case 3: launch(std::integral_constant<int, 3>{}); return;
+          case 4: launch(std::integral_constant<int, 4>{}); return;
+          case 5: launch(std::integral_constant<int, 5>{}); return;
+          case 6: launch(std::integral_constant<int, 6>{}); return;
+          case 7: launch(std::integral_constant<int, 7>{}); return;
+          case 8: launch(std::integral_constant<int, 8>{}); return;
+          case 9: launch(std::integral_constant<int, 9>{}); return;
+          case 10: launch(std::integral_constant<int, 10>{}); return;
+        }
+      }
+    }
+    launch_verify_generic<StateT, 1, false, 64>(PLA_VERIFY_ARGS);
+    return;
+  }
+  if (strides.replay.dense_rings && use_verify_fast(H, N, t_loop) &&
+      hggcGetDevice(&device) == hggcSuccess && aligned_weights) {
     int split = norm ? verify_steps_split_norm(H, N, t_loop)
                      : verify_steps_split(H, N, t_loop);
     const bool tc02_39cu = verify_tc02_39cu_at(device);
@@ -1863,21 +2280,10 @@ void launch_verify_typed(
         }
       }
     }
-#define PLA_VERIFY_STEPS_ARGS                                                  \
-      static_cast<const BF16*>(x_q), static_cast<const BF16*>(x_k),            \
-      static_cast<const BF16*>(x_v), static_cast<const BF16*>(g_in),           \
-      static_cast<const BF16*>(beta_in), w_q, w_k, w_v,                        \
-      static_cast<const BF16*>(cs_q), static_cast<const BF16*>(cs_k),          \
-      static_cast<const BF16*>(cs_v), a_log, dt_bias,                          \
-      static_cast<BF16*>(out), static_cast<BF16*>(ic_q),                       \
-      static_cast<BF16*>(ic_k), static_cast<BF16*>(ic_v),                      \
-      static_cast<BF16*>(ring_rawv), static_cast<BF16*>(ring_rawk),            \
-      ring_g, ring_beta, slot_idx, scratch_idx, cu_seqlens,                    \
-      H, ring_len, scale, lower_bound, strides, static_cast<const StateT*>(h0)
 #define PLA_VERIFY_STEPS_MODES(STEPS, VS, EAGER, NORM_MODE)                    \
   {                                                                            \
     if (norm)                                                                  \
-      verify_steps_kernel<STEPS, VS, EAGER, NORM_MODE, false, StateT, OnormArgs> \
+      verify_steps_kernel<STEPS, VS, EAGER, NORM_MODE, false, StateT, DIM, OnormArgs> \
           <<<dim3(H, N, VS), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);  \
     else                                                                       \
       verify_steps_kernel<STEPS, VS, EAGER, Out::kPlain, false, StateT>          \
@@ -1907,12 +2313,12 @@ void launch_verify_typed(
               verify_split_override() == 0 && verify_eager_override() == 0 &&
               tc02_39cu) {
             if (steps_packed(H, 2, strides) && onorm.gate_stride == static_cast<long>(H) * DIM) {
-              verify_steps_kernel<2, 1, false, Out::kNormTc02S2, false, StateT, OnormArgs>
+              verify_steps_kernel<2, 1, false, Out::kNormTc02S2, false, StateT, DIM, OnormArgs>
                   <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
               break;
             }
             if (ctas <= 16 * 39) {
-              verify_steps_kernel<2, 1, false, Out::kNorm, false, StateT, OnormArgs>
+              verify_steps_kernel<2, 1, false, Out::kNorm, false, StateT, DIM, OnormArgs>
                   <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
               break;
             }
@@ -1923,14 +2329,14 @@ void launch_verify_typed(
               verify_split_override() == 0 && verify_eager_override() == 0 &&
               verify_norm_wide256_at(H, N, device) &&
               !verify_steps_eager_at<2>(static_cast<int64_t>(H) * N, device)) {
-            verify_steps_kernel<2, 1, false, Out::kNormWide256, false, StateT, OnormArgs>
+            verify_steps_kernel<2, 1, false, Out::kNormWide256, false, StateT, DIM, OnormArgs>
                 <<<dim3(H, N), 256, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
             break;
           }
           if (norm && split == 1 && strides.replay.state_aligned && ring_len == 16 &&
               verify_split_override() == 0 && verify_eager_override() == 0 &&
               verify_norm_prefetch4_at(H, N, device)) {
-            verify_steps_kernel<2, 1, false, Out::kNormWide256Prefetch4, false, StateT, OnormArgs>
+            verify_steps_kernel<2, 1, false, Out::kNormWide256Prefetch4, false, StateT, DIM, OnormArgs>
                 <<<dim3(H, N), 256, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
             break;
           }
@@ -1957,7 +2363,7 @@ void launch_verify_typed(
               (norm ? ctas >= 200 : ctas > 468) &&
               !verify_steps_eager_tc02<4>(ctas, norm, device, tc02_39cu, float_aligned_l16)) {
             if (norm)
-              verify_steps_kernel<4, 1, false, Out::kNormTc02S4, false, StateT, OnormArgs>
+              verify_steps_kernel<4, 1, false, Out::kNormTc02S4, false, StateT, DIM, OnormArgs>
                   <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
             else
               verify_steps_kernel<4, 1, false, Out::kPlainTc02S4, false, StateT>
@@ -1969,7 +2375,7 @@ void launch_verify_typed(
               verify_single_pass4_at(H, N, device, norm) &&
               !verify_steps_eager_at<4>(ctas, device)) {
             if (norm)
-              verify_steps_kernel<4, 1, false, Out::kNormSinglePass4, false, StateT, OnormArgs>
+              verify_steps_kernel<4, 1, false, Out::kNormSinglePass4, false, StateT, DIM, OnormArgs>
                   <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
             else
               verify_steps_kernel<4, 1, false, Out::kPlainSinglePass4, false, StateT>
@@ -2019,14 +2425,14 @@ void launch_verify_typed(
           if (tc02_39cu && norm && split == 8 && float_aligned_l16 &&
               verify_split_override() == 0 && verify_eager_override() == 0 &&
               steps_packed(H, 8, strides)) {
-            verify_steps_kernel<8, 8, false, Out::kStageTc02S8, false, StateT, OnormArgs>
+            verify_steps_kernel<8, 8, false, Out::kStageTc02S8, false, StateT, DIM, OnormArgs>
                 <<<dim3(H, N, 8), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
             break;
           }
           if (tc02_39cu && norm && split == 1 && float_aligned_l16 &&
               steps_packed(H, 8, strides) && onorm.gate_stride == static_cast<long>(H) * DIM &&
               verify_steps_eager_tc02<8>(ctas, norm, device, tc02_39cu, float_aligned_l16)) {
-            verify_steps_kernel<8, 1, true, Out::kNormTc02S8Eager, false, StateT, OnormArgs>
+            verify_steps_kernel<8, 1, true, Out::kNormTc02S8Eager, false, StateT, DIM, OnormArgs>
                 <<<dim3(H, N), 128, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
             break;
           }
@@ -2042,11 +2448,6 @@ void launch_verify_typed(
       return;
     }
   }
-#define PLA_VERIFY_ARGS                                                        \
-  onorm, stream, x_q, x_k, x_v, g_in, beta_in, w_q, w_k, w_v, cs_q, cs_k,    \
-      cs_v, a_log, dt_bias, h0, out, ic_q, ic_k, ic_v, ring_rawv, ring_rawk,   \
-      ring_g, ring_beta, slot_idx, scratch_idx, cu_seqlens, H, N, t_loop,      \
-      ring_len, scale, lower_bound, strides
   if constexpr (std::is_same_v<StateT, float> && THREADS == 2 * DIM && KGRPS == 4) {
     const int64_t heads = static_cast<int64_t>(H) * N;
     if (VSPLIT_FORCE == 0 && norm && t_loop == 16 && ring_len == 16 &&
