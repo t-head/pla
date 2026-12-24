@@ -57,7 +57,7 @@ decode KDA caselist to reflect the real serving distribution:
     and bs+2 fp32 state slots (H*128*128*4 bytes/slot) at once, and the fp64 oracle is a per-step
     python loop, so bs in the hundreds would both OOM and never finish.
   * head -- take the caselist ``num_heads_qk`` (heads per card) and add the typical K3 dspark value
-    12. The MTP kernel only constrains head_dim==128 (kda_mtp_verify.cu); H is not limited by an instantiation set,
+    12. The MTP kernel supports DK=64/128 and DV=128; H is not limited by an instantiation set,
     so the real caselist values can be used directly, unlike mega fusion which has to pick from its supported set.
   * layer -- an axis only on the fold side, taken from ``--layers`` (default 2,4); production has 69 layers, but fold
     correctness does not depend on the layer count (each layer replays independently); it only affects how many layers one launch covers.
@@ -164,8 +164,8 @@ def _judge_equal(rep, got, want, name, failures):
 # verify
 # ---------------------------------------------------------------------------
 def case_verify(rep, bs, heads, num_spec=NUM_SPEC, index_dtype=torch.int32,
-                onorm_eps=None):
-    cfg = Cfg(bs=bs, num_spec=num_spec, heads=heads, onorm=onorm_eps is not None,
+                onorm_eps=None, key_dim=128):
+    cfg = Cfg(bs=bs, num_spec=num_spec, heads=heads, key_dim=key_dim, onorm=onorm_eps is not None,
               ring_len=max(16, num_spec + 1))
     vi = build_verify_inputs(cfg)
     if onorm_eps is not None:
@@ -219,9 +219,9 @@ def case_verify(rep, bs, heads, num_spec=NUM_SPEC, index_dtype=torch.int32,
 
 
 def case_verify_padding(rep, heads, num_spec=NUM_SPEC, index_dtype=torch.int32,
-                        onorm_eps=None):
+                        onorm_eps=None, key_dim=128):
     """Padding requests with slot=-1: their rows must be all zero and must not read/write wild addresses."""
-    cfg = Cfg(bs=4, num_spec=num_spec, heads=heads, onorm=onorm_eps is not None,
+    cfg = Cfg(bs=4, num_spec=num_spec, heads=heads, key_dim=key_dim, onorm=onorm_eps is not None,
               ring_len=max(16, num_spec + 1))
     vi = build_verify_inputs(cfg)
     if onorm_eps is not None:
@@ -242,15 +242,20 @@ def case_verify_padding(rep, heads, num_spec=NUM_SPEC, index_dtype=torch.int32,
 # ---------------------------------------------------------------------------
 # fold (commit)
 # ---------------------------------------------------------------------------
-def case_fold(rep, bs, heads, layers):
-    cfg = Cfg(bs=bs, num_spec=NUM_SPEC, heads=heads, layers=layers)
+def case_fold(rep, bs, heads, layers, key_dim=128, num_spec=NUM_SPEC):
+    cfg = Cfg(bs=bs, num_spec=num_spec, heads=heads, layers=layers, key_dim=key_dim)
     ci = build_commit_inputs(cfg)
+    if key_dim == 64:
+        # Include both an empty prefix (no state or conv writes) and the full window.
+        lengths = torch.arange(bs, device=cfg.device, dtype=torch.int32) % (cfg.draft_token_num + 1)
+        ci["accept_lens"] = lengths
+        ci["last_correct_step_indices"] = lengths.long() - 1
     want = fold_reference(ci, cfg)
     conv_want = ref.conv_scatter_reference(ci)
     got = ref.run_commit(ci, ci["temporal"].clone())
 
     rep.info(f"batch_size:{bs}, num_heads:{heads}, layers:{layers}, "
-             f"num_spec:{NUM_SPEC}")
+             f"num_spec:{num_spec}, key_dim:{key_dim}")
     failures = []
     _judge(rep, got.temporal, want, f"fold bs={bs} L={layers}",
            ref.TOL_FP32, failures)
@@ -307,14 +312,14 @@ def case_layout(rep, stage, *args):
     return []
 
 
-def case_compatibility(rep):
+def case_compatibility(rep, key_dim=128):
     from pla.decode import kda_mtp_sglang as old, kda_replayssm_sglang as new
     assert old._C is new._C
     assert old.fused_kda_decode_mtp_dspark is new.fused_kda_decode_mtp_dspark
-    cfg = Cfg(bs=2, heads=2, num_spec=3, onorm=False)
+    cfg = Cfg(bs=2, heads=2, num_spec=3, onorm=False, key_dim=key_dim)
     vi = build_verify_inputs(cfg)
     expected = old.fused_kda_decode_mtp_dspark(**vi)
-    actual = new.fused_kda_decode_mtp_dspark(**vi, replayssm_ring_indices=None)
+    actual = new.fused_kda_decode_mtp_dspark(**dict(vi, scale=None), replayssm_ring_indices=None)
     assert torch.equal(actual, expected), "explicit None verify compatibility"
     raw_out = torch.empty_like(actual)
     args = [vi[k] for k in ("x_q", "x_k", "x_v", "g", "beta", "w_q", "w_k",
@@ -357,14 +362,17 @@ def case_compatibility(rep):
     return []
 
 
-def case_lifecycle(rep, dtype, ring_layout="independent"):
+def case_lifecycle(rep, dtype, ring_layout="independent", key_dim=128):
     from pla.decode.kda_replayssm_sglang import commit_kda_replayssm_after_verify
     cfg = Cfg(bs=2, pool=8, ring_pool=4, scratch_pool=7, heads=2, layers=2,
-              num_spec=3, ring_len=8, checkpoint_dtype=dtype, onorm=False)
+              num_spec=3, ring_len=8, checkpoint_dtype=dtype, onorm=False, key_dim=key_dim)
     ci = build_commit_inputs(cfg)
-    ci["conv"] = [ci["conv"][0].clone() for _ in "qkv"]
-    ci["intermediate_conv_window"] = [ci["intermediate_conv_window"][0].clone()
-                                        for _ in "qkv"]
+    for key in ("conv", "intermediate_conv_window"):
+        if key_dim == 64:
+            widths = [cfg.heads * d for d in (64, 64, 128)]
+            ci[key] = list(ci[key][0].split(widths, dim=-2))
+        else:
+            ci[key] = [ci[key][0].clone() for _ in "qkv"]
     ci["temporal"], state_storage, state_mask = layout_copy(ci["temporal"], "envelope", True)
     state_storage_before = state_storage.clone()
     if ring_layout == "independent":
@@ -522,6 +530,12 @@ def main():
     # List all cases first so the reporter can print the correct i/N
     plan = []
     if args.phase in ("all", "verify"):
+        for steps in range(2, 11):
+            eps = ONORM_EPS if steps % 2 else None
+            plan.append(("verify", f"verify_DK64_S{steps}", case_verify,
+                         (2, 4, steps - 1, torch.int32, eps, 64)))
+        plan.append(("verify", "verify_DK64_padding", case_verify_padding,
+                     (4, 1, torch.int64, 0.0, 64)))
         for num_spec in num_specs:
             for dtype_name in dtype_names:
                 dtype = getattr(torch, dtype_name)
@@ -549,6 +563,9 @@ def main():
                          case_verify_padding,
                          (K3_TYPICAL_HEADS, num_spec, torch.int32, ONORM_EPS)))
     if args.phase in ("all", "fold"):
+        for steps in range(2, 11):
+            plan.append(("fold", f"fold_DK64_S{steps}", case_fold,
+                         (steps + 1, 4, 2, 64, steps - 1)))
         for heads in (6, 48, 96):
             plan.append(("fold", f"joint_rollback_masks_H{heads}", case_layout,
                          ("joint_rollback", heads)))
@@ -566,6 +583,7 @@ def main():
 
     if args.phase in ("all", "verify"):
         plan.append(("verify", "legacy_bindings_and_None", case_compatibility, ()))
+        plan.append(("verify", "legacy_bindings_DK64", case_compatibility, (64,)))
         for dtype in (torch.float32, torch.bfloat16):
             for steps in (*range(1, 9), 9, 16, 32):
                 for norm in (False, True):
@@ -579,6 +597,8 @@ def main():
                          (torch.float32, layout)))
         for dtype in (torch.float32, torch.bfloat16):
             plan.append(("fold", f"ReplaySSM_lifecycle_{dtype}", case_lifecycle, (dtype,)))
+            plan.append(("fold", f"ReplaySSM_DK64_lifecycle_{dtype}", case_lifecycle,
+                         (dtype, "independent", 64)))
             for layout in ("pitched", "envelope", "unaligned"):
                 plan.append(("fold", f"typed_fold_{dtype}_{layout}", case_layout,
                              ("fold", dtype, layout)))

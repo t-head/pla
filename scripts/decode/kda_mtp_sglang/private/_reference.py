@@ -124,11 +124,13 @@ def verify_reference(vi: dict, cfg, dtype=torch.float64) -> dict:
     ring_shape = (cfg.slots, H, L, HEAD_DIM)
     window_shape = (cfg.slots, dtn, H * HEAD_DIM, CONV_WIN)
     ring_rawv = snapshot("replayssm_rawv", ring_shape)
-    ring_rawk = snapshot("replayssm_rawk", ring_shape)
-    ring_gk = snapshot("replayssm_g", ring_shape)
+    key_shape = (cfg.slots, H, L, x_k.size(-1))
+    ring_rawk = snapshot("replayssm_rawk", key_shape)
+    ring_gk = snapshot("replayssm_g", key_shape)
     ring_beta = snapshot("replayssm_beta", (cfg.slots, H, L))
-    ic_q = snapshot("intermediate_conv_q", window_shape)
-    ic_k = snapshot("intermediate_conv_k", window_shape)
+    key_window = (cfg.slots, dtn, H * x_k.size(-1), CONV_WIN)
+    ic_q = snapshot("intermediate_conv_q", key_window)
+    ic_k = snapshot("intermediate_conv_k", key_window)
     ic_v = snapshot("intermediate_conv_v", window_shape)
 
     for n in range(cfg.bs):
@@ -138,14 +140,14 @@ def verify_reference(vi: dict, cfg, dtype=torch.float64) -> dict:
         bos, eos = cu[n], cu[n + 1]
         n_tok = eos - bos
         for h in range(H):
-            off = h * HEAD_DIM
-            sl = slice(off, off + HEAD_DIM)
+            sl = slice(h * x_k.size(-1), (h + 1) * x_k.size(-1))
+            sv = slice(h * x_v.size(-1), (h + 1) * x_v.size(-1))
             wq = vi["w_q"][sl].to(dtype)
             wk = vi["w_k"][sl].to(dtype)
-            wv = vi["w_v"][sl].to(dtype)
+            wv = vi["w_v"][sv].to(dtype)
             csq = vi["cs_q"][slot, sl].to(dtype)
             csk = vi["cs_k"][slot, sl].to(dtype)
-            csv = vi["cs_v"][slot, sl].to(dtype)
+            csv = vi["cs_v"][slot, sv].to(dtype)
 
             q_c, q_w = _causal_conv_silu(x_q[bos:eos, h], csq, wq)
             k_c, k_w = _causal_conv_silu(x_k[bos:eos, h], csk, wk)
@@ -153,7 +155,7 @@ def verify_reference(vi: dict, cfg, dtype=torch.float64) -> dict:
 
             ic_q[srow, :n_tok, sl] = q_w
             ic_k[srow, :n_tok, sl] = k_w
-            ic_v[srow, :n_tok, sl] = v_w
+            ic_v[srow, :n_tok, sv] = v_w
             ring_rawk[ring, h, :n_tok] = k_c      # post-conv, PRE-L2norm
             ring_rawv[ring, h, :n_tok] = v_c
 
