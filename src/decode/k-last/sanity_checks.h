@@ -170,21 +170,23 @@ inline void sanity_k_last_inputs(
             "q/k/v token shapes must match");
     const int64_t tokens = q.size(0) * q.size(1);
     const int64_t H = q.size(2), HV = v.size(2), K = q.size(3), V = v.size(3);
-    c.check(H > 0 && HV >= H && HV % H == 0 && K == 128 && V == 128,
-            "requires K=V=128 and HV a positive multiple of H");
+    c.check(H > 0 && HV >= H && HV % H == 0 && (K == 128 || (is_kda && K == 64)) && V == 128,
+            "requires V=128 and K=128 or KDA K=64, HV a positive multiple of H");
     c.check(a.dim() >= 2 && b.dim() >= 2, "a/b require a token and gate dimension");
     sanity_token_rows(c, q, "q", 1, H*K, tokens);
     sanity_token_rows(c, k, "k", 1, H*K, tokens);
     sanity_token_rows(c, v, "v", 1, HV*V, tokens);
-    for (const auto* t : {&q, &k, &v})
-        c.check(reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 == 0 &&
-                (t->stride(1)*t->element_size()) % 16 == 0,
-                "q/k/v bases and token strides require 16-byte alignment");
+    if (K == 128) {
+        for (const auto* t : {&q, &k, &v})
+            c.check(reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 == 0 &&
+                    (t->stride(1)*t->element_size()) % 16 == 0,
+                    "q/k/v bases and token strides require 16-byte alignment");
+    }
     const int a_axis = a.dim() == 4 ? 1 :
         (is_kda && a.dim() == 3 && a.size(1) == HV && a.size(2) == K ? 0 : a.dim()-2);
     sanity_token_rows(c, a, "a", a_axis, HV*(is_kda ? K : 1), tokens);
     sanity_token_rows(c, b, "b", b.dim()-2, HV, tokens);
-    if (is_kda)
+    if (is_kda && K == 128)
         c.check(reinterpret_cast<uintptr_t>(a.data_ptr()) % 8 == 0 &&
                 (a.stride(a_axis)*a.element_size()) % 8 == 0 &&
                 reinterpret_cast<uintptr_t>(dt_bias.data_ptr()) % 8 == 0,
@@ -279,15 +281,18 @@ inline void sanity_k_last_inputs(
                 "initial_state_source and intermediate_states_buffer must have the same dtype");
     }
     if (cache_payload_used) {
-        c.check(cache->dim() >= 4 && cache->is_contiguous(),
+        // DK64 validates each slot and step pitch in check_pool before launch.
+        const bool pitched = K == 64 && (cache->dim() == 3 || cache->dim() == 5);
+        c.check(pitched || (cache->dim() >= 4 && (K == 64 || cache->is_contiguous())),
                 "intermediate cache must have a contiguous state layout");
         c.check(reinterpret_cast<uintptr_t>(cache->data_ptr()) % state_vector_alignment == 0,
                 "intermediate cache base requires ", state_vector_alignment, "-byte vector alignment");
-        if (cache->dim() >= 5) cache_pitch = cache->size(1);
+        if (pitched || cache->dim() >= 5) cache_pitch = cache->size(1);
+        if (K == 64 && !cache_pitch) cache_pitch = capacity;
         c.check(cache_pitch >= capacity && cache_pitch > 0 &&
-                cache->numel() % (cache_pitch*state_width) == 0,
+                (pitched || cache->numel() % (cache_pitch*state_width) == 0),
                 "intermediate cache allocated step capacity must cover all tokens");
-        cache_requests = cache->numel() / (cache_pitch*state_width);
+        cache_requests = pitched ? cache->size(0) : cache->numel() / (cache_pitch*state_width);
     }
     if (parent) {
         c.tensor(*parent, "retrieve_parent_token");
@@ -490,17 +495,18 @@ inline void sanity_recurrent_kda_inputs(
                  {"ssm_state_indices", ssm_state_indices}})
             sanity.tensor(item.second, item.first);
         sanity.check(q.dim() == 4 && q.size(0) == 1 && q.size(1) > 0 &&
-                         q.size(2) > 0 && q.size(3) == 128,
-                     "q must have positive [1, T, H, 128] shape");
+                         q.size(2) > 0 && (q.size(3) == 64 || q.size(3) == 128),
+                     "q must have positive [1, T, H, DK] shape");
         sanity.check(q.scalar_type() == torch::kHalf ||
                          q.scalar_type() == torch::kBFloat16,
                      "q must be fp16 or bf16");
-        sanity.check(k.sizes() == q.sizes() && v.sizes() == q.sizes() &&
+        sanity.check(k.sizes() == q.sizes() &&
+                         v.sizes() == torch::IntArrayRef({1, q.size(1), q.size(2), 128}) &&
                          k.scalar_type() == q.scalar_type() &&
                          v.scalar_type() == q.scalar_type(),
-                     "q/k/v must have matching shapes and dtypes");
+                     "q/k/v must have matching token/head counts and dtypes with V=128");
         sanity.check(raw_g.sizes() == q.sizes() && raw_g.is_floating_point(),
-                     "raw_g must be floating [1, T, H, 128]");
+                     "raw_g must be floating [1, T, H, DK]");
         sanity.check(raw_beta.sizes() == torch::IntArrayRef({1, q.size(1), q.size(2)}) &&
                          raw_beta.is_floating_point(),
                      "raw_beta must be floating [1, T, H]");
@@ -510,8 +516,8 @@ inline void sanity_recurrent_kda_inputs(
                           A_log.scalar_type() == torch::kBFloat16),
                      "A_log must contain H fp32/fp16/bf16 values");
         sanity.check(initial_state.dim() == 4 && initial_state.size(1) == q.size(2) &&
-                         initial_state.size(2) == 128 && initial_state.size(3) == 128,
-                     "initial_state must be [slots, H, 128, 128]");
+                         initial_state.size(2) == 128 && initial_state.size(3) == q.size(3),
+                     "initial_state must be [slots, H, 128, DK]");
         sanity.check(cu_seqlens.dim() == 1 && cu_seqlens.numel() >= 2,
                      "cu_seqlens must be a vector with at least two elements");
         sanity.check(ssm_state_indices.dim() == 1 || ssm_state_indices.dim() == 2,
@@ -520,8 +526,8 @@ inline void sanity_recurrent_kda_inputs(
                      "cu_seqlens and state indices must describe the same requests");
         if (dt_bias) {
             sanity.tensor(*dt_bias, "dt_bias");
-            sanity.check(dt_bias->numel() == q.size(2) * 128,
-                         "dt_bias must contain H * 128 values");
+            sanity.check(dt_bias->numel() == q.size(2) * q.size(3),
+                         "dt_bias must contain H * DK values");
         }
         if (num_accepted_tokens) {
             sanity.tensor(*num_accepted_tokens, "num_accepted_tokens");
