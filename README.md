@@ -95,6 +95,33 @@ single-sequence 8K CP kernels for 6 and 12 value heads. Folded prefill uses
 FP32 coefficient preparation and CP transitions for long weak-decay
 recurrences. CP retains the full prefix history across segments.
 
+### TC02 KDA Mega Fusion decode with DK=64 and DV=128
+
+`pla.decode.kda.fused_kda_decode_mega_forward` consumes one token per
+request. Pack all Q heads, all K heads and all V heads in that order into
+`x[B,256*H]`. Q, K and the raw decay gate have 64 channels per head.
+V, the output gate and the output have 128. Use `dt_bias[H,64]`,
+`raw_g[B,H,64]`, `raw_beta[B,H]` and an FP32 state pool of shape
+`[slots,H,128,64]`. Both raw gates also accept a leading singleton axis.
+The output shape is `[1,B,H,128]`. Activations may be BF16 or FP16.
+
+For separate projections, omit `x` and pass `x_qk=` and `x_v=` by keyword
+to the same function. Use `[B,2*H*64]` (all Q heads followed by all K heads)
+and `[B,H*128]` with the same device and activation dtype. Each input must
+have unit channel stride and a row stride at least its width. The two row
+strides can differ. Column slices are read directly without concatenation.
+Check `pla.decode.kda.KDA_MEGA_SUPPORTS_TC02_DK64_SPLIT` for availability.
+Weights, bias and convolution history retain their packed Q|K|V layout.
+
+Convert FP32 convolution weights once with
+`weight.reshape(256 * H, 4).T.contiguous()`. The convolution history
+uses `[slots,256*H,3]` with channel stride 1 and tap stride `256*H`.
+Use distinct slots for active requests. Negative IDs and indices outside
+either pool yield zero output and leave both pools untouched. Diagnostics
+can reject invalid IDs before launch. Supply both `output_gate` and
+`norm_weight` to fuse gated RMSNorm. The optional `KDA_DECODE_IMPL=ref`
+supports DK128 only. See `tests/test_kda_decode_mega.py` for regression cases.
+
 ### KDA prefill state precision
 
 TC02 KDA prefill retains an FP32 master state. BF16 inputs and BF16 MMA operands
