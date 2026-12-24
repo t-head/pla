@@ -311,12 +311,18 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
             // local kernel runs, without another classification launch.
             if constexpr (!Track && !LocalRepair)
                 if (a.repair.defer_repair) return;
-            // Valid mandatory short repairs are handled by recurrence() from
-            // the producer's prepared tokens. Other selected requests retain
-            // the same standalone precision arithmetic, without a second cache.
             const int first_row = value_slice * Rows;
-            for (int row = first_row + warp; row < first_row + Rows; row += Workers + 2)
-                conditioned::repair_value<float, Track>(a.repair, seq, head, row, lane, nullptr, track);
+            if constexpr (Track || LocalRepair) {
+                for (int row = first_row + warp; row < first_row + Rows; row += Workers + 2)
+                    conditioned::repair_value<float, Track>(a.repair, seq, head, row, lane, nullptr, track);
+            } else {
+                // Each lane holds four state elements per value row.
+                constexpr int Values = 8;
+                static_assert(Rows % Values == 0);
+                for (int group = warp; group < Rows / Values; group += Workers + 2)
+                    conditioned::repair_raw_values<Values>(
+                        a.repair, seq, head, first_row + group * Values, lane);
+            }
             return;
         }
     }

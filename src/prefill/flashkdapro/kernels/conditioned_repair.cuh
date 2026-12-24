@@ -174,7 +174,7 @@ __device__ __forceinline__ void store_repair_state(
     }
 }
 
-template <bool FloatState, bool Cached = false>
+template <bool FloatState>
 __device__ __forceinline__ void repair_update(
     const ConditionedArguments& a,
     typename std::conditional<FloatState, float, double>::type (&state)[4],
@@ -190,8 +190,8 @@ __device__ __forceinline__ void repair_update(
         else prediction = fma(state[j], k[j], prediction);
     }
     prediction = warp_sum(prediction);
-    const Acc b = Acc((Cached || input) ? input->beta : activated_beta32(a, token, head));
-    const Acc value = Acc(float((Cached || input) ? input->v[dv]
+    const Acc b = Acc(input ? input->beta : activated_beta32(a, token, head));
+    const Acc value = Acc(float(input ? input->v[dv]
         : static_cast<const BF16*>(a.v)[input_activation(a.v_stride, token, head, dv)]));
     const Acc delta = b * (value - prediction);
     Acc output = Acc(0);
@@ -208,7 +208,25 @@ __device__ __forceinline__ void repair_update(
     output = warp_sum(output);
     if (lane == 0) static_cast<BF16*>(a.out)[activation(a, token, head, dv)] =
         BF16(float(output * a.scale));
+}
 
+template <class Acc>
+__device__ __forceinline__ void load_raw_repair_inputs(
+    const ConditionedArguments& a, int token, int head, int lane, float a_exp32,
+    Acc (&q)[4], Acc (&k)[4], Acc (&decay)[4]) {
+    float qnorm, knorm;
+    repair_norm(a, token, head, lane, qnorm, knorm);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int dk = lane + 32*j;
+        const float qv = float(static_cast<const BF16*>(a.q)[input_activation(a.q_stride, token, head, dk)]);
+        const float kv = float(static_cast<const BF16*>(a.k)[input_activation(a.k_stride, token, head, dk)]);
+        q[j] = Acc(float(repair_component(qv, qnorm, a.fla_normalization)));
+        k[j] = Acc(float(repair_component(kv, knorm, a.fla_normalization)));
+        const float activated = activated_gate32(a, token, head, dk, a_exp32);
+        if constexpr (std::is_same<Acc, float>::value) decay[j] = decay32(a, activated);
+        else decay[j] = repair_decay(a, activated);
+    }
 }
 
 template <bool FloatState>
@@ -217,33 +235,24 @@ __device__ __forceinline__ void repair_step(
     typename std::conditional<FloatState, float, double>::type (&state)[4],
     const RepairToken* input, int token, int head, int dv, int lane, float a_exp32) {
     using Acc = typename std::conditional<FloatState, float, double>::type;
-    float qnorm = 0.f, knorm = 0.f;
-    if (!input) repair_norm(a, token, head, lane, qnorm, knorm);
     Acc q[4], k[4];
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int dk = lane + 32*j;
-        if (input) {
-            const auto& load = *input;
-            q[j] = Acc(float(load.q[dk]));
-            k[j] = Acc(float(load.k[dk]));
-            state[j] *= load.decay[dk];
-        } else {
-            const float qv = float(static_cast<const BF16*>(a.q)[input_activation(a.q_stride, token, head, dk)]);
-            const float kv = float(static_cast<const BF16*>(a.k)[input_activation(a.k_stride, token, head, dk)]);
-            q[j] = Acc(float(repair_component(qv, qnorm, a.fla_normalization)));
-            k[j] = Acc(float(repair_component(kv, knorm, a.fla_normalization)));
-            const float activated = activated_gate32(a, token, head, dk, a_exp32);
-            if constexpr (FloatState) state[j] *= decay32(a, activated);
-            else state[j] *= repair_decay(a, activated);
+    if (input) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int dk = lane + 32*j;
+            q[j] = Acc(float(input->q[dk]));
+            k[j] = Acc(float(input->k[dk]));
+            state[j] *= input->decay[dk];
         }
+    } else {
+        Acc decay[4];
+        load_raw_repair_inputs(a, token, head, lane, a_exp32, q, k, decay);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) state[j] *= decay[j];
     }
     repair_update<FloatState>(a, state, q, k, input, token, head, dv, lane);
-
 }
 
-// One warp owns one value row; all arithmetic is shared with the
-// standalone precision kernel, including its FP32 activation boundaries.
 // A positive index denotes a strictly interior, sequence-local 64-token boundary.
 __device__ __forceinline__ int track_token(const TrackState& track, int seq, int length) {
     const int64_t chunk = track.int64 ? static_cast<const int64_t*>(track.chunk_idx)[seq]
@@ -251,6 +260,7 @@ __device__ __forceinline__ int track_token(const TrackState& track, int seq, int
     return chunk > 0 && chunk <= (length - 1) / 64 ? int(chunk * 64) : -1;
 }
 
+// One warp steps one value row, optionally saving the interior checkpoint.
 template <class Acc = double, bool Track = false>
 __device__ __forceinline__ void repair_value(
     const ConditionedArguments& a, int seq, int head, int dv, int lane,
@@ -349,17 +359,16 @@ __device__ __forceinline__ void copy_empty_values(
     }
 }
 
-// Independent value rows share cached inputs while retaining each row's
-// exact operation order. Batch state I/O before stepping the rows to expose
-// independent memory and arithmetic work in short precision requests.
 template <class Acc>
 __device__ __forceinline__ Acc repair_accumulate(Acc x, Acc y, Acc sum) {
     if constexpr (std::is_same<Acc, float>::value) return fmaf(x, y, sum);
     else return fma(x, y, sum);
 }
 
-template <int Values, class Acc = double>
-__device__ __forceinline__ void repair_cached_values(
+// One warp advances Values independent rows. Short sequences provide
+// prepared tokens. Otherwise normalize Q/K and compute gates once per token.
+template <int Values, class Acc, bool Cached>
+__device__ __forceinline__ void repair_values_impl(
     const ConditionedArguments& a, int seq, int head, int first_value,
     int lane, const RepairToken* prepared) {
     const int bos = a.cu ? a.cu[seq] : 0;
@@ -374,19 +383,24 @@ __device__ __forceinline__ void repair_cached_values(
     #pragma unroll
     for (int r = 0; r < Values; ++r)
         load_repair_state(a, state[r], seq, head, first_value + r, lane, nullptr);
+    const float a_exp32 = Cached ? 0.f : expf(a.a_log[head]);
     for (int token = bos; token < eos; ++token) {
-        const auto& input = prepared[token - bos];
+        const auto* input = Cached ? prepared + (token - bos) : nullptr;
         Acc q[4], k[4], decay[4];
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int dk = lane + 32*j;
-            q[j] = Acc(float(input.q[dk]));
-            k[j] = Acc(float(input.k[dk]));
-            decay[j] = Acc(input.decay[dk]);
+        if constexpr (Cached) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int dk = lane + 32*j;
+                q[j] = Acc(float(input->q[dk]));
+                k[j] = Acc(float(input->k[dk]));
+                decay[j] = Acc(input->decay[dk]);
+            }
+        } else {
+            load_raw_repair_inputs(a, token, head, lane, a_exp32, q, k, decay);
         }
-        // Independent value rows share the same inputs. Interleave each
-        // reduction level across rows to expose independent instruction work;
-        // every row retains the original FMA and XOR-reduction order.
+        const Acc beta = Acc(Cached ? input->beta : activated_beta32(a, token, head));
+        // Interleave rows at each reduction level to preserve the FMA and
+        // XOR order within a row.
         Acc work[Values], projected[Values];
         #pragma unroll
         for (int r = 0; r < Values; ++r) {
@@ -405,8 +419,10 @@ __device__ __forceinline__ void repair_cached_values(
         }
         #pragma unroll
         for (int r = 0; r < Values; ++r) {
-            const Acc value = Acc(float(input.v[first_value + r]));
-            work[r] = Acc(input.beta) * (value - work[r]);
+            const int dv = first_value + r;
+            const BF16 value = Cached ? input->v[dv]
+                : static_cast<const BF16*>(a.v)[input_activation(a.v_stride, token, head, dv)];
+            work[r] = beta * (Acc(float(value)) - work[r]);
             projected[r] = 0.;
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -422,14 +438,31 @@ __device__ __forceinline__ void repair_cached_values(
         }
         if (lane == 0) {
             #pragma unroll
-            for (int r = 0; r < Values; ++r)
-                static_cast<BF16*>(a.out)[activation(a, token, head, first_value + r)] =
-                    BF16(float(projected[r] * Acc(a.scale)));
+            for (int r = 0; r < Values; ++r) {
+                // Prepared tokens use the accumulator scale. Raw inputs use
+                // the double scale directly, as in repair_update.
+                const float scaled = Cached ? float(projected[r] * Acc(a.scale))
+                                            : float(projected[r] * a.scale);
+                static_cast<BF16*>(a.out)[activation(a, token, head, first_value + r)] = BF16(scaled);
+            }
         }
     }
     #pragma unroll
     for (int r = 0; r < Values; ++r)
         store_repair_state(a, state[r], seq, head, first_value + r, lane);
+}
+
+template <int Values, class Acc = double>
+__device__ __forceinline__ void repair_cached_values(
+    const ConditionedArguments& a, int seq, int head, int first_value,
+    int lane, const RepairToken* prepared) {
+    repair_values_impl<Values, Acc, true>(a, seq, head, first_value, lane, prepared);
+}
+
+template <int Values>
+__device__ __forceinline__ void repair_raw_values(
+    const ConditionedArguments& a, int seq, int head, int first_value, int lane) {
+    repair_values_impl<Values, float, false>(a, seq, head, first_value, lane, nullptr);
 }
 
 } // namespace conditioned
