@@ -953,6 +953,11 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
       const int count = max(do_fold ? n : 0, do_track_mm ? nt : 0);
       if (count == 0) break;
 
+      S* const state_tile = reinterpret_cast<S*>(smem.std_mem.buf);
+      if constexpr (REUSE_STATE) {
+        sglang_prefetch_checkpoint<K, STATE_PITCH, STATE_VECTORS>(state_tile, state_src_base + vbase * K, tid);
+      }
+
       // Both phases consume prefixes of the same ring. Stage raw BF16 bits
       // before key loading, but apply each phase's weight independently.
       constexpr bool CACHE_INPUTS = REUSE_STATE && TILE_V == 64;
@@ -971,11 +976,6 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
           cached_gate = read<float>(p.g, layer * p.g.stride[0] +
               replay * p.g.stride[1] + int64_t(hv) * p.capacity +
               ((base + lane) & (p.capacity - 1)));
-      }
-
-      S* const state_tile = reinterpret_cast<S*>(smem.std_mem.buf);
-      if constexpr (REUSE_STATE) {
-        sglang_prefetch_checkpoint<K, STATE_PITCH, STATE_VECTORS>(state_tile, state_src_base + vbase * K, tid);
       }
 
       {
@@ -1132,9 +1132,8 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
           *reinterpret_cast<PackVec*>(hi + off) = *reinterpret_cast<const PackVec*>(dr_hi);
           *reinterpret_cast<PackVec*>(lo + off) = *reinterpret_cast<const PackVec*>(dr_lo);
         }
-        if constexpr (Residual) {
-          if (!REUSE_STATE || phase == 0 || !do_track_mm)
-            asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
+        if constexpr (Residual && !REUSE_STATE) {
+          asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
         }
         __syncthreads();
 
@@ -1145,16 +1144,24 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
           using Pair = typename std::conditional<sizeof(S) == 4, uint2, uint32_t>::type;
           static_assert(Acc::num_elements == 8 && sizeof(Pair) == 2 * sizeof(S));
           if constexpr (!ALIAS_KEYS_DELTA) {
-            #pragma unroll
-            for (int ks = 0; ks < K_TILES; ++ks) {
-              const int kt = 16 * warp + 64 * ks;
-              sglang_load_fold_tile<false>(cached_keys[ks], keys + kt, KP, lane);
-              sglang_load_fold_tile<false>(cached_kr[ks], key_residual + kt, KP, lane);
+            if (!REUSE_STATE || phase == 0 || !do_track_mm) {
+              #pragma unroll
+              for (int ks = 0; ks < K_TILES; ++ks) {
+                const int kt = 16 * warp + 64 * ks;
+                sglang_load_fold_tile<false>(cached_keys[ks], keys + kt, KP, lane);
+                sglang_load_fold_tile<false>(cached_kr[ks], key_residual + kt, KP, lane);
+              }
+            }
+          }
+          if constexpr (REUSE_STATE) {
+            if (phase == 0 || !do_track_mm) {
+              asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
+              __syncthreads();
             }
           }
           // A warp owns the same K columns for the whole tile. Each accumulator
           // pair replaces its own two checkpoint values, without a CTA round trip.
-          constexpr int V_UNROLL = K == 64 && TILE_V == 32 ? 2 : 1;
+          constexpr int V_UNROLL = (K == 64 && (TILE_V == 32 || (REUSE_STATE && TILE_V == 64 && ROWS_PER_CTA == 1))) ? 2 : 1;
           #pragma unroll V_UNROLL
           for (int vt = 0; vt < TILE_V; vt += 16) {
             A a_hi, a_lo, r_hi, r_lo;
@@ -1194,8 +1201,11 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
                 }
                 Pair packed;
                 __builtin_memcpy(&packed, out, sizeof(Pair));
-                if constexpr (REUSE_STATE) {
-                  // Keep the original tile intact for a possible second prefix.
+                constexpr bool DIRECT_PAIR_WRITE = REUSE_STATE ||
+                    (K == 64 && TILE_V == 32 && sizeof(S) == 4 && Residual && !Tracking && ROWS_PER_CTA == 1);
+                if constexpr (DIRECT_PAIR_WRITE) {
+                  // Keep the original tile intact for a possible second prefix,
+                  // or skip the SMEM round trip on small single-row FP32 tiles.
                   __stcs(reinterpret_cast<Pair*>(state_dst_base + (vbase + v) * K + k), packed);
                 } else {
                   *ptr = packed;
@@ -1203,7 +1213,9 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
               }
             }
           }
-          if constexpr (!REUSE_STATE) {
+          constexpr bool DIRECT_PAIR_WRITE = REUSE_STATE ||
+              (K == 64 && TILE_V == 32 && sizeof(S) == 4 && Residual && !Tracking && ROWS_PER_CTA == 1);
+          if constexpr (!DIRECT_PAIR_WRITE) {
             __syncthreads();
             #pragma unroll 4
             for (int j = 0; j < STATE_VECTORS; ++j) {
@@ -1764,8 +1776,7 @@ inline void launch_sglang_tensor_commit(const Commit& c, hggcStream_t stream, bo
     const bool independent = c.residual && c.tracking && total_heads > 1536 &&
         (c.key_dim == 64 || c.state.dtype == BF16);
     const bool group_cursor = cursor_step && c.residual && !c.tracking && i32 && i8_flag &&
-        c.batch >= 16 && total_heads > 1536 &&
-        ((c.key_dim == 64 && c.state.dtype == BF16) || (c.key_dim == 128 && c.state.dtype == F32));
+        c.batch >= 16 && total_heads > 1536 && !fold_every_commit;
     int rows_per_cta = 1;
     if (group_cursor) {
       // Scan several cursor rows per CTA to skip rows with no pending fold.
