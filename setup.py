@@ -323,7 +323,9 @@ for kda_namespace in ("pla.decode.kda_replayssm_sglang", "pla.decode.kda_replays
                     '-mllvm', '-ppu-patch-fence-ppu=false',
                     '-mllvm', '-wno-loop-miss-transform',
                     '-mllvm', '-ppu-cg-to-kp1=true',
-                    '-mllvm', '-ppu-fix-uninit=true',
+                    # -ppu-fix-uninit zero-initialises every live register array;
+                    # the KDA replay kernels assign every element before use, so
+                    # omit it here (validated by the DK64/DK128 verify+fold tests).
                     '-mllvm', '-ppu-force-warpage=true',
                     '-mllvm', '-sort-copy-before-coalesce=true',
                     '-mllvm', '-ppu-eliminate-early-v2s=true',

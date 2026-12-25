@@ -193,6 +193,13 @@ __device__ __forceinline__ float onorm_value(const OnormArgs& onorm, long tok,
       static_cast<const BF16*>(onorm.gate)[tok * onorm.gate_stride + channel]);
   return o * rms * onorm.weight[v] * ppu_sigmoid(gate);
 }
+__device__ __forceinline__ float onorm_value_w(const OnormArgs& onorm, long tok,
+                                               long channel, float o, float w,
+                                               float rms) {
+  const float gate = PLA_BF162FLOAT(
+      static_cast<const BF16*>(onorm.gate)[tok * onorm.gate_stride + channel]);
+  return o * rms * w * ppu_sigmoid(gate);
+}
 
 __device__ __forceinline__ void onorm_row(BF16* out, const OnormArgs& onorm,
                                           long row, int H, float4 o, int lane) {
@@ -871,6 +878,9 @@ __global__ __launch_bounds__(64) void verify64_steps(
     float scale, float lower_bound, VerifyStrides strides,
     const float* __restrict__ h0, Norm... norm) {
   constexpr int K = 64, V = 128;
+  // Pad the [t] pitch so the per-t emit lanes hit distinct shared banks
+  // (V=128 aliases every t onto bank 0) while keeping float4 alignment.
+  constexpr int VP = V + 4;
   static_assert(S >= 2 && S <= 10 && sizeof...(Norm) <= 1);
   using Layout = VerifySteps<S>;
   using Pair = __ppu_bfloat162;
@@ -881,7 +891,7 @@ __global__ __launch_bounds__(64) void verify64_steps(
     return PLA_BF1622FLOAT2(*reinterpret_cast<const Pair*>(p));
   };
   const auto store_pair = [](BF16* p, float2 x) {
-    *reinterpret_cast<Pair*>(p) = PLA_FLOAT22BF162_RN(x);
+    __stcs(reinterpret_cast<Pair*>(p), PLA_FLOAT22BF162_RN(x));
   };
   const float4 wq = reinterpret_cast<const float4*>(w_q)[kc];
   const float4 wk = reinterpret_cast<const float4*>(w_k)[kc];
@@ -907,8 +917,8 @@ __global__ __launch_bounds__(64) void verify64_steps(
 
   __shared__ float partial[2][Layout::SUMS], total[Layout::TOTAL];
   __shared__ __align__(16) float qeff[S][K];
-  __shared__ __align__(16) float value_bias[S][V];
-  __shared__ __align__(16) float result[S][V];
+  __shared__ __align__(16) float value_bias[S][VP];
+  __shared__ __align__(16) float result[S][VP];
   float q[S], k[S], d[S];
   float2 v[S];
   const long record = ((long)ring * H + h) * L * K + tid;
@@ -957,21 +967,21 @@ __global__ __launch_bounds__(64) void verify64_steps(
     cq[0] = cq[1]; cq[1] = cq[2]; cq[2] = qa;
     ck[0] = ck[1]; ck[1] = ck[2]; ck[2] = ka;
     cv[0] = cv[1]; cv[1] = cv[2]; cv[2] = va;
-    rawk[record + t * K] = PLA_FLOAT2BF16(k[t]);
-    ring_g[record + t * K] = gate;
+    __stcs(rawk + record + t * K, PLA_FLOAT2BF16(k[t]));
+    __stcs(ring_g + record + t * K, gate);
     store_pair(rawv + 2 * (record + t * K), v[t]);
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
       const long p = (3 * t + j) * pitch;
-      ic_q[p + kc] = PLA_FLOAT2BF16(cq[j]);
-      ic_k[p + kc] = PLA_FLOAT2BF16(ck[j]);
+      __stcs(ic_q + p + kc, PLA_FLOAT2BF16(cq[j]));
+      __stcs(ic_k + p + kc, PLA_FLOAT2BF16(ck[j]));
       store_pair(ic_v + p + vc, cv[j]);
     }
   }
   if (tid < S) {
     const float beta = ppu_sigmoid(PLA_BF162FLOAT(beta_in[(long)(bos + tid) * strides.beta + h]));
     total[Layout::BETA_OFF + tid] = beta;
-    ring_beta[((long)ring * H + h) * L + tid] = beta;
+    __stcs(ring_beta + ((long)ring * H + h) * L + tid, beta);
   }
 
   // Reduce the two norms and the K/K and K/Q triangles together.
@@ -1044,22 +1054,26 @@ __global__ __launch_bounds__(64) void verify64_steps(
   // Eight lanes cover a 64-element state row in two float4 loads each.
   // Project four rows at a time to reuse the query vectors across rows.
   constexpr int Group = 8, Rows = 4, RowStep = 64 / Group, Vec = K / (4 * Group);
+  constexpr int Iters = V / (Rows * RowStep);
   const int kg = tid % Group;
+  const int row0 = tid / Group;
   const float4* state = reinterpret_cast<const float4*>(h0 + ((long)slot * H + h) * K * V);
+  const float4* qb = reinterpret_cast<const float4*>(&qeff[0][0]) + kg;
+  const float4* sbp = state + (long)row0 * (K / 4) + kg;
 #pragma unroll
-  for (int row = tid / Group; row < V; row += Rows * RowStep) {
+  for (int it = 0; it < Iters; ++it) {
     float4 sv[Rows][Vec];
 #pragma unroll
     for (int p = 0; p < Rows; ++p)
 #pragma unroll
       for (int i = 0; i < Vec; ++i)
-        sv[p][i] = state[(row + p * RowStep) * (K / 4) + kg + i * Group];
+        sv[p][i] = __ldcs(&sbp[it * Rows * RowStep * (K / 4) + p * RowStep * (K / 4) + i * Group]);
     float dot[Rows][S] = {};
 #pragma unroll
     for (int i = 0; i < Vec; ++i)
 #pragma unroll
       for (int t = 0; t < S; ++t) {
-        const float4 u = reinterpret_cast<const float4*>(qeff[t])[kg + i * Group];
+        const float4 u = qb[t * (K / 4) + i * Group];
 #pragma unroll
         for (int p = 0; p < Rows; ++p) {
           const float4 f = sv[p][i];
@@ -1067,6 +1081,7 @@ __global__ __launch_bounds__(64) void verify64_steps(
                       fmaf(f.y, u.y, fmaf(f.x, u.x, dot[p][t]))));
         }
       }
+    const int row = row0 + it * Rows * RowStep;
 #pragma unroll
     for (int p = 0; p < Rows; ++p)
       group_sums<S, Group>(dot[p], lane, [&](int t, float x) {
@@ -1080,6 +1095,7 @@ __global__ __launch_bounds__(64) void verify64_steps(
     // known, so the output path needs no row division or remainder.
     const auto& onorm = (norm, ...);
     const int i = lane * 4, ch = h * V + i;
+    const float4 w4 = reinterpret_cast<const float4*>(onorm.weight)[lane];
 #pragma unroll
     for (int t = warp; t < S; t += 2) {
       const long tok = bos + t;
@@ -1087,10 +1103,10 @@ __global__ __launch_bounds__(64) void verify64_steps(
       const float rms = rsqrtf(bfly_add(o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w, 32) *
                                (1.f / V) + onorm.eps);
       BF16* dst = out + tok * H * V + ch;
-      store_pair(dst, make_float2(onorm_value(onorm, tok, ch, i, o.x, rms),
-                                  onorm_value(onorm, tok, ch + 1, i + 1, o.y, rms)));
-      store_pair(dst + 2, make_float2(onorm_value(onorm, tok, ch + 2, i + 2, o.z, rms),
-                                      onorm_value(onorm, tok, ch + 3, i + 3, o.w, rms)));
+      store_pair(dst, make_float2(onorm_value_w(onorm, tok, ch, o.x, w4.x, rms),
+                                  onorm_value_w(onorm, tok, ch + 1, o.y, w4.y, rms)));
+      store_pair(dst + 2, make_float2(onorm_value_w(onorm, tok, ch + 2, o.z, w4.z, rms),
+                                      onorm_value_w(onorm, tok, ch + 3, o.w, w4.w, rms)));
     }
   } else {
 #pragma unroll

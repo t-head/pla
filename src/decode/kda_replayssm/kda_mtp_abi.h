@@ -138,6 +138,13 @@ struct VerifyStrides {
 
 #if defined(__HGGCCC__)
 __device__ __forceinline__ int checked_index(IndexArg arg, int i) {
+  if (arg.stride == 1) {
+    if (!arg.wide) return __ldg(static_cast<const int*>(arg.data) + i);
+    const int* words = static_cast<const int*>(arg.data) + (i << 1);
+    const int low = __ldg(words);
+    const int high = __ldg(words + 1);
+    return high == (low < 0 ? -1 : 0) ? low : -1;
+  }
   // Read words without a wide/narrow control-flow split so independent index
   // misses can overlap. For int32 both loads address the same valid word;
   // for int64 the high word must be the low word's sign extension.
@@ -156,7 +163,7 @@ __device__ __forceinline__ int64_t ring_offset(
 template <typename T>
 __device__ __forceinline__ float4 state_load4(const T* p, bool aligned = true) {
   if constexpr (sizeof(T) == sizeof(float)) {
-    if (aligned) return *reinterpret_cast<const float4*>(p);
+    if (aligned) return __ldcs(reinterpret_cast<const float4*>(p));
     return make_float4(p[0], p[1], p[2], p[3]);
   } else {
     return make_float4(PLA_BF162FLOAT(p[0]), PLA_BF162FLOAT(p[1]),
@@ -167,7 +174,7 @@ __device__ __forceinline__ float4 state_load4(const T* p, bool aligned = true) {
 template <typename T>
 __device__ __forceinline__ void state_store4(T* p, float4 v, bool aligned = true) {
   if constexpr (sizeof(T) == sizeof(float)) {
-    if (aligned) *reinterpret_cast<float4*>(p) = v;
+    if (aligned) __stcs(reinterpret_cast<float4*>(p), v);
     else { p[0] = v.x; p[1] = v.y; p[2] = v.z; p[3] = v.w; }
   } else {
     p[0] = PLA_FLOAT2BF16(v.x); p[1] = PLA_FLOAT2BF16(v.y);

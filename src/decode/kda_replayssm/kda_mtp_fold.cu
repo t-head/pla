@@ -201,65 +201,97 @@ __device__ __forceinline__ void stage_window(
     const BF16* rawv_p, const float* beta_p, int v_base, int V,
     RingStrides ks, RingStrides gs, RingStrides vs, RingStrides bs) {
   constexpr int K_PER_LANE = DK / 32;
+  if constexpr (STAGE_VALUES) {
+    // Dense staged rings: rawk/gate steps are DK, rawv V, beta 1. Keep
+    // pointers as induction variables so the warp loop header stays tiny.
+    (void)ks; (void)gs; (void)vs; (void)bs;
+    int t = warp;
+    const BF16* rk = rawk_p + (long)t * DK;
+    const float* gk = gk_p + (long)t * DK;
+    float* kk_t = s_kk + (long)t * DK;
+    float* dc_t = s_dc + (long)t * DK;
+    const BF16* rv = rawv_p + v_base + (long)t * V;
+    float* sv = s_v + (long)t * BV;
+    float* bt = s_beta + t;
+    const float* bp = beta_p + t;
+    for (; t < n_commit; t += nwarps) {
+      if constexpr (DK == 64) {
+        const float2 key = PLA_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(rk)[lane]);
+        const float2 gate = reinterpret_cast<const float2*>(gk)[lane];
+        const float norm = rsqrtf(warp_bfly_add(key.x * key.x + key.y * key.y, 32) + L2_EPS);
+        reinterpret_cast<float2*>(kk_t)[lane] = make_float2(key.x * norm, key.y * norm);
+        reinterpret_cast<float2*>(dc_t)[lane] = make_float2(__expf(gate.x), __expf(gate.y));
+        if constexpr (BV == 128) {
+          const float2 lo = PLA_BF1622FLOAT2(
+              *reinterpret_cast<const __ppu_bfloat162*>(rv + 2 * lane));
+          const float2 hi = PLA_BF1622FLOAT2(
+              *reinterpret_cast<const __ppu_bfloat162*>(rv + 2 * lane + 64));
+          reinterpret_cast<float2*>(sv)[lane] = lo;
+          reinterpret_cast<float2*>(sv + 64)[lane] = hi;
+        } else {
+#pragma unroll
+          for (int j = 0; j < BV; j += 32)
+            sv[j + lane] = PLA_BF162FLOAT(rv[j + lane]);
+        }
+        if (!lane) bt[0] = bp[0];
+      } else {
+        const uint2 packed = reinterpret_cast<const uint2*>(rk)[lane];
+        const float4 gate = reinterpret_cast<const float4*>(gk)[lane];
+        const float bv = bp[0];
+        float values[(BV + 31) / 32];
+#pragma unroll
+        for (int i = 0; i < (BV + 31) / 32; ++i) {
+          const int v = lane + i * 32;
+          values[i] = v < BV && v_base + v < V ? PLA_BF162FLOAT(rv[v]) : 0.f;
+        }
+        const float2 lo = PLA_BF1622FLOAT2(
+            *reinterpret_cast<const __ppu_bfloat162*>(&packed.x));
+        const float2 hi = PLA_BF1622FLOAT2(
+            *reinterpret_cast<const __ppu_bfloat162*>(&packed.y));
+        float sq = lo.x * lo.x + lo.y * lo.y + hi.x * hi.x + hi.y * hi.y;
+        const float kinv = 1.0f / sqrtf(warp_bfly_add(sq, 32) + L2_EPS);
+        reinterpret_cast<float4*>(kk_t)[lane] =
+            make_float4(lo.x * kinv, lo.y * kinv, hi.x * kinv, hi.y * kinv);
+        reinterpret_cast<float4*>(dc_t)[lane] =
+            make_float4(__expf(gate.x), __expf(gate.y), __expf(gate.z), __expf(gate.w));
+#pragma unroll
+        for (int i = 0; i < (BV + 31) / 32; ++i)
+          if (lane + i * 32 < BV) sv[lane + i * 32] = values[i];
+        if (lane == 0) bt[0] = bv;
+      }
+      rk += nwarps * DK;
+      gk += nwarps * DK;
+      kk_t += nwarps * DK;
+      dc_t += nwarps * DK;
+      rv += nwarps * V;
+      sv += nwarps * BV;
+      bt += nwarps;
+      bp += nwarps;
+    }
+    return;
+  }
   for (int t = warp; t < n_commit; t += nwarps) {
     const BF16* rk = rawk_p + (long)t * ks.step;
     const float* gk = gk_p + (long)t * gs.step;
     float* kk_t = s_kk + (long)t * DK;
     float* dc_t = s_dc + (long)t * DK;
-    if constexpr (STAGE_VALUES && DK == 64) {
-      const float2 key = PLA_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(rk)[lane]);
-      const float2 gate = reinterpret_cast<const float2*>(gk)[lane];
-      const float norm = rsqrtf(warp_bfly_add(key.x * key.x + key.y * key.y, 32) + L2_EPS);
-      reinterpret_cast<float2*>(kk_t)[lane] = make_float2(key.x * norm, key.y * norm);
-      reinterpret_cast<float2*>(dc_t)[lane] = make_float2(__expf(gate.x), __expf(gate.y));
+    float kv[K_PER_LANE];
+    float sq = 0.f;
 #pragma unroll
-      for (int j = 0; j < BV; j += 32)
-        s_v[t * BV + j + lane] = PLA_BF162FLOAT(rawv_p[(long)t * V + v_base + j + lane]);
-      if (!lane) s_beta[t] = beta_p[t];
-    } else if constexpr (STAGE_VALUES) {
-      const uint2 packed = reinterpret_cast<const uint2*>(rk)[lane];
-      const float4 gate = reinterpret_cast<const float4*>(gk)[lane];
-      const float bv = beta_p[t];
-      float values[(BV + 31) / 32];
+    for (int m = 0; m < K_PER_LANE; ++m) {
+      kv[m] = PLA_BF162FLOAT(rk[(lane + m * 32) * ks.channel]);
+      sq += kv[m] * kv[m];
+    }
+    sq = warp_bfly_add(sq, 32);
+    const float kinv = 1.0f / sqrtf(sq + L2_EPS);
 #pragma unroll
-      for (int i = 0; i < (BV + 31) / 32; ++i) {
-        const int v = lane + i * 32;
-        values[i] = v < BV && v_base + v < V ?
-            PLA_BF162FLOAT(rawv_p[(long)t * V + v_base + v]) : 0.f;
-      }
-      const float2 lo = PLA_BF1622FLOAT2(
-          *reinterpret_cast<const __ppu_bfloat162*>(&packed.x));
-      const float2 hi = PLA_BF1622FLOAT2(
-          *reinterpret_cast<const __ppu_bfloat162*>(&packed.y));
-      float sq = lo.x * lo.x + lo.y * lo.y + hi.x * hi.x + hi.y * hi.y;
-      const float kinv = 1.0f / sqrtf(warp_bfly_add(sq, 32) + L2_EPS);
-      reinterpret_cast<float4*>(kk_t)[lane] =
-          make_float4(lo.x * kinv, lo.y * kinv, hi.x * kinv, hi.y * kinv);
-      reinterpret_cast<float4*>(dc_t)[lane] =
-          make_float4(__expf(gate.x), __expf(gate.y), __expf(gate.z), __expf(gate.w));
-#pragma unroll
-      for (int i = 0; i < (BV + 31) / 32; ++i)
-        if (lane + i * 32 < BV) s_v[t * BV + lane + i * 32] = values[i];
-      if (lane == 0) s_beta[t] = bv;
-    } else {
-      float kv[K_PER_LANE];
-      float sq = 0.f;
-#pragma unroll
-      for (int m = 0; m < K_PER_LANE; ++m) {
-        kv[m] = PLA_BF162FLOAT(rk[(lane + m * 32) * ks.channel]);
-        sq += kv[m] * kv[m];
-      }
-      sq = warp_bfly_add(sq, 32);
-      const float kinv = 1.0f / sqrtf(sq + L2_EPS);
-#pragma unroll
-      for (int m = 0; m < K_PER_LANE; ++m) {
-        const int k = lane + m * 32;
-        kk_t[k] = kv[m] * kinv;
-        dc_t[k] = __expf(gk[k * gs.channel]);
-      }
+    for (int m = 0; m < K_PER_LANE; ++m) {
+      const int k = lane + m * 32;
+      kk_t[k] = kv[m] * kinv;
+      dc_t[k] = __expf(gk[k * gs.channel]);
     }
   }
-  if constexpr (!STAGE_VALUES) __syncthreads();
+  __syncthreads();
 }
 
 // h0     [layers, slots, HV, V, K] fp32, folded in place
@@ -355,6 +387,14 @@ void fold_kernel(
   static_assert(STAGE_VALUES || ROWS == 1, "only the staged path blocks rows");
   using Tile = FoldTile<STAGE_VALUES, ROWS, DK>;
   constexpr bool wide = Tile::wide;
+  // Staged wide tiles launch as grid(B, HV, layers) so the hot path needs no
+  // runtime integer division for the layer/head split.
+  constexpr bool REMAP_WIDE = wide && sizeof...(Rollback) == 0;
+  // DK64 staged folds keep an unscaled state z = h / prod(decay) and fold the
+  // cumulative decay into one final multiply; decay multiplies drop from ROWS
+  // per step to one per element at the end.
+  constexpr bool RESCALE = STAGE_VALUES && DK == 64;
+  static_assert(!(RESCALE && PROTECT), "rescale path is non-protective");
   constexpr int THREADS = Tile::threads;
   // The tc02 joint launch admits only requests without checkpoint tracking.
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
@@ -371,7 +411,8 @@ void fold_kernel(
   // All index loads issue before any branch on them so their cold misses
   // overlap; the head/layer split is 32-bit (a long divide here was a
   // ~100-instruction software sequence ahead of the loads).
-  const int i_n = STAGE_VALUES ? request_row : blockIdx.y;
+  const int i_n = REMAP_WIDE ? static_cast<int>(blockIdx.z)
+                             : (STAGE_VALUES ? request_row : blockIdx.y);
   int* precision_flag = nullptr;
   if constexpr (PROTECT) {
     precision_flag = native.precision_flags +
@@ -379,15 +420,15 @@ void fold_kernel(
     // The caller zeros the contiguous flag buffer on this stream before each
     // invocation, including graph replays. Only selected tiles write a flag.
   }
+  const auto read_index = [](IndexArg arg, int row) {
+    if constexpr (NATIVE) return index_at(arg, row);
+    else return pla::kda_mtp::checked_index(arg, row);
+  };
   int n_commit;
   if constexpr (NATIVE && GLOBAL_STORE) {
     n_commit = __ldg(static_cast<const int*>(accept_lens.data) + i_n);
     if (n_commit <= 0) return;
   }
-  const auto read_index = [](IndexArg arg, int row) {
-    if constexpr (NATIVE) return index_at(arg, row);
-    else return pla::kda_mtp::checked_index(arg, row);
-  };
   const int slot = read_index(slot_idx, i_n);
   if constexpr (!(NATIVE && GLOBAL_STORE))
     n_commit = read_index(accept_lens, i_n);
@@ -401,17 +442,15 @@ void fold_kernel(
   const int slot_track_raw = UNTRACKED ? null_block_id : read_index(track_idx, i_n);
   const int t_track = has_track ? t_track_raw - (NATIVE ? 1 : 0) : -1;
   const int slot_track = has_track ? slot_track_raw : null_block_id;
-  const int i_vtile = blockIdx.x;
-  const int i_hvl = STAGE_VALUES ? blockIdx.y : blockIdx.z;
+  const int i_vtile = REMAP_WIDE ? 0 : static_cast<int>(blockIdx.x);
+  const int i_hvl = STAGE_VALUES ? static_cast<int>(blockIdx.y) : static_cast<int>(blockIdx.z);
   // Joint rollback has one layer. Its copy CTAs have already returned.
   constexpr bool one_layer = (INPLACE && sizeof...(Rollback) == 1) || INLINE_ROLLBACK;
-  const long i_layer = one_layer ? 0 : i_hvl / HV;
-  const int i_hv = one_layer ? static_cast<int>(blockIdx.y) : i_hvl % HV;
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
-  const int i_h = (one_layer && H == HV) ? i_hv : i_hv / (HV / H);
-#else
-  const int i_h = (INLINE_ROLLBACK && H == HV) ? i_hv : i_hv / (HV / H);
-#endif
+  const long i_layer = REMAP_WIDE ? static_cast<long>(blockIdx.y)
+                                  : (one_layer ? 0 : i_hvl / HV);
+  const int i_hv = REMAP_WIDE ? static_cast<int>(blockIdx.x)
+                              : (one_layer ? static_cast<int>(blockIdx.y) : i_hvl % HV);
+  const int i_h = (H == HV) ? i_hv : i_hv / (HV / H);
   if (slot <= null_block_id || n_commit <= 0) return;
   if constexpr (NATIVE) {
     const int64_t* table = native.layers + i_layer * pla::kda_mtp::kReplayColumns;
@@ -502,6 +541,7 @@ void fold_kernel(
   }
   float* const s_v = s_dc + (long)L * DK;
   float* const s_beta = s_v + (STAGE_VALUES ? L * BV : 0);
+  float* const s_P = s_beta + (RESCALE ? L : 0);
   stage_window<STAGE_VALUES, DK, BV>(s_kk, s_dc, tid >> 5, tid & 31, THREADS / 32,
       n_commit, rawk_p, gk_p, s_v, s_beta, rawv_p, beta_p, i_vtile * BV, V, ks, gs, vs, bs);
   if constexpr (STAGE_VALUES) {
@@ -513,17 +553,41 @@ void fold_kernel(
                               4 * f4_index<KGRPS>(k_grp, i), aligned_state);
     __syncthreads();
   }
+  if constexpr (RESCALE) {
+    // Rescale the staged keys once in place: P_t = prod_{s<=t} exp(gate_s),
+    // A_t = P_t * k_t (projection), B_t = k_t / P_t (rank-1 update). One
+    // thread per key channel walks the short window; the accumulators are
+    // shared so the main loop keeps the exact same arithmetic structure with
+    // the per-step decay multiplies removed.
+    if (tid < DK) {
+      float P = 1.0f;
+      for (int t = 0; t < n_commit; ++t) {
+        const long off = (long)t * DK + tid;
+        const float d = s_dc[off];
+        const float kn = s_kk[off];
+        P *= d;
+        const float invP = 1.0f / P;
+        s_kk[off] = kn * P;
+        s_dc[off] = kn * invP;
+        s_P[off] = P;
+      }
+    }
+    __syncthreads();
+  }
 
   bool repair_needed = false;
+  const float4* const kk_f4 = reinterpret_cast<const float4*>(s_kk);
+  const float4* const dc_f4 = reinterpret_cast<const float4*>(s_dc);
+  const float* const sv_row_base = s_v + v_local + (k_grp / 2) * ROW_STEP;
   for (int t = 0; t < n_commit; ++t) {
-    const float4* sh_kk4 =
-        reinterpret_cast<const float4*>(s_kk + (long)t * DK);
-    const float4* sh_dc4 =
-        reinterpret_cast<const float4*>(s_dc + (long)t * DK);
+    const int t_f4 = t * (DK / 4);
+    const float4* sh_kk4 = kk_f4 + t_f4;
+    const float4* sh_dc4 = dc_f4 + t_f4;
 
-    // One k/decay load per float4 serves all ROWS rows and both the projection
-    // and the rank-1 update.
-    float4 k4[F4_PER_THREAD];
+    // One key/decay load per float4 serves all ROWS rows and both the
+    // projection and the rank-1 update. In the rescale path sh_kk4 holds
+    // P_t * k_t (projection) and sh_dc4 holds k_t / P_t (update).
+    float4 k4[RESCALE ? 1 : F4_PER_THREAD];
     float key_scale = 0.f;
     float shk[ROWS];
 #pragma unroll
@@ -531,21 +595,31 @@ void fold_kernel(
 #pragma unroll
     for (int i = 0; i < F4_PER_THREAD; ++i) {
       const int f4 = f4_index<KGRPS>(k_grp, i);
-      k4[i] = sh_kk4[f4];
-      if constexpr (PROTECT) {
-        if (check_condition) key_scale += sum_abs4(k4[i]);
-      }
-      const float4 d4 = sh_dc4[f4];
+      const float4 proj = sh_kk4[f4];
+      if constexpr (!RESCALE) {
+        const float4 decay = sh_dc4[f4];
+        k4[i] = proj;
+        if constexpr (PROTECT) {
+          if (check_condition) key_scale += sum_abs4(proj);
+        }
 #pragma unroll
-      for (int r = 0; r < ROWS; ++r) {
-        float4& s = st[r][i];
-        s.x *= d4.x; s.y *= d4.y; s.z *= d4.z; s.w *= d4.w;
-        if constexpr (STAGE_VALUES) {
-          shk[r] = fmaf(s.w, k4[i].w, fmaf(s.z, k4[i].z,
-                   fmaf(s.y, k4[i].y, fmaf(s.x, k4[i].x, shk[r]))));
-        } else {
-          shk[r] += s.x * k4[i].x + s.y * k4[i].y + s.z * k4[i].z +
-                    s.w * k4[i].w;
+        for (int r = 0; r < ROWS; ++r) {
+          float4& s = st[r][i];
+          s.x *= decay.x; s.y *= decay.y; s.z *= decay.z; s.w *= decay.w;
+          if constexpr (STAGE_VALUES) {
+            shk[r] = fmaf(s.w, proj.w, fmaf(s.z, proj.z,
+                     fmaf(s.y, proj.y, fmaf(s.x, proj.x, shk[r]))));
+          } else {
+            shk[r] += s.x * proj.x + s.y * proj.y + s.z * proj.z +
+                      s.w * proj.w;
+          }
+        }
+      } else {
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+          const float4& s = st[r][i];
+          shk[r] = fmaf(s.w, proj.w, fmaf(s.z, proj.z,
+                   fmaf(s.y, proj.y, fmaf(s.x, proj.x, shk[r]))));
         }
       }
     }
@@ -562,45 +636,65 @@ void fold_kernel(
       const bool odd = (k_grp & 2) != 0;
       float c = (odd ? b : a) + __shfl_xor_sync(0xffffffffu, odd ? a : b, 2, 8);
       c += __shfl_xor_sync(0xffffffffu, c, 1, 8);
-      reduced_v = (s_v[t * BV + v_local + (k_grp / 2) * ROW_STEP] - c) * s_beta[t];
+      reduced_v = (sv_row_base[t * BV] - c) * s_beta[t];
     }
+    float vn_arr[wide ? 1 : ROWS];
+    if constexpr (!wide) {
 #pragma unroll
-    for (int r = 0; r < ROWS; ++r) {
-      float vn;
-      if constexpr (wide) {
-        vn = __shfl_sync(0xffffffffu, reduced_v, r * 2, 8);
-      } else {
+      for (int r = 0; r < ROWS; ++r) {
         const float sum = warp_bfly_add(shk[r], KGRPS);
         const float vv = STAGE_VALUES ? s_v[t * BV + v_local + r * ROW_STEP] :
             (v_ok ? PLA_BF162FLOAT(rawv_p[(long)t * vs.step + v * vs.channel]) : 0.f);
-        vn = (vv - sum) * (STAGE_VALUES ? s_beta[t] : beta_p[t * bs.step]);
+        vn_arr[r] = (vv - sum) * (STAGE_VALUES ? s_beta[t] : beta_p[t * bs.step]);
       }
-      float state_scale = 0.f, residual_scale = 0.f;
+    }
+    if constexpr (RESCALE) {
 #pragma unroll
       for (int i = 0; i < F4_PER_THREAD; ++i) {
-        float4& s = st[r][i];
-        if constexpr (PROTECT) {
-          if (check_condition)
-            state_scale += sum_abs4(s);
-        }
-        s.x = fmaf(vn, k4[i].x, s.x);
-        s.y = fmaf(vn, k4[i].y, s.y);
-        s.z = fmaf(vn, k4[i].z, s.z);
-        s.w = fmaf(vn, k4[i].w, s.w);
-        if constexpr (PROTECT) {
-          if (check_condition) {
-            residual_scale += sum_abs4(s);
-          }
+        const float4 b4 = sh_dc4[f4_index<KGRPS>(k_grp, i)];
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+          float4& s = st[r][i];
+          float vn;
+          if constexpr (wide) vn = __shfl_sync(0xffffffffu, reduced_v, r * 2, 8);
+          else vn = vn_arr[r];
+          s.x = fmaf(vn, b4.x, s.x);
+          s.y = fmaf(vn, b4.y, s.y);
+          s.z = fmaf(vn, b4.z, s.z);
+          s.w = fmaf(vn, b4.w, s.w);
         }
       }
-      if constexpr (PROTECT) {
-        if (check_condition) {
-          // Each value row has its own condition measure. Combining maxima
-          // across rows can hide a small residual behind a larger row.
-          const float terms = warp_bfly_add(state_scale + fabsf(vn) * key_scale, KGRPS);
-          const float residual = warp_bfly_add(residual_scale, KGRPS);
-          repair_needed |= !isfinite(terms) || !isfinite(residual) ||
-              residual < 0.25f * terms;
+    } else {
+#pragma unroll
+      for (int r = 0; r < ROWS; ++r) {
+        const float vn = vn_arr[r];
+        float state_scale = 0.f, residual_scale = 0.f;
+#pragma unroll
+        for (int i = 0; i < F4_PER_THREAD; ++i) {
+          float4& s = st[r][i];
+          if constexpr (PROTECT) {
+            if (check_condition)
+              state_scale += sum_abs4(s);
+          }
+          s.x = fmaf(vn, k4[i].x, s.x);
+          s.y = fmaf(vn, k4[i].y, s.y);
+          s.z = fmaf(vn, k4[i].z, s.z);
+          s.w = fmaf(vn, k4[i].w, s.w);
+          if constexpr (PROTECT) {
+            if (check_condition) {
+              residual_scale += sum_abs4(s);
+            }
+          }
+        }
+        if constexpr (PROTECT) {
+          if (check_condition) {
+            // Each value row has its own condition measure. Combining maxima
+            // across rows can hide a small residual behind a larger row.
+            const float terms = warp_bfly_add(state_scale + fabsf(vn) * key_scale, KGRPS);
+            const float residual = warp_bfly_add(residual_scale, KGRPS);
+            repair_needed |= !isfinite(terms) || !isfinite(residual) ||
+                residual < 0.25f * terms;
+          }
         }
       }
     }
@@ -609,16 +703,38 @@ void fold_kernel(
     if (has_track && t == t_track && slot_track > null_block_id && v_ok && !defer_boundary) {
       StateT* p_tr = h0 + i_layer * stride_h_layer + (long)slot_track * stride_h_slot +
           (long)i_hv * V * DK + (long)v * DK;
+      const float4* sp_t = nullptr;
+      if constexpr (RESCALE)
+        sp_t = reinterpret_cast<const float4*>(s_P + (long)t * DK);
 #pragma unroll
       for (int r = 0; r < ROWS; ++r)
 #pragma unroll
         for (int i = 0; i < F4_PER_THREAD; ++i) {
           const int offset = r * ROW_STEP * DK / 4 + f4_index<KGRPS>(k_grp, i);
+          float4 val = st[r][i];
+          if constexpr (RESCALE) {
+            const float4 pv = sp_t[f4_index<KGRPS>(k_grp, i)];
+            val.x *= pv.x; val.y *= pv.y; val.z *= pv.z; val.w *= pv.w;
+          }
           if constexpr (NATIVE && GLOBAL_STORE)
-            store_native_state_vector(reinterpret_cast<float4*>(p_tr) + offset, st[r][i]);
+            store_native_state_vector(reinterpret_cast<float4*>(p_tr) + offset, val);
           else
-            state_store4(p_tr + 4 * offset, st[r][i], aligned_state);
+            state_store4(p_tr + 4 * offset, val, aligned_state);
         }
+    }
+  }
+
+  if constexpr (RESCALE) {
+    const float4* sp_last =
+        reinterpret_cast<const float4*>(s_P + (long)(n_commit - 1) * DK);
+#pragma unroll
+    for (int i = 0; i < F4_PER_THREAD; ++i) {
+      const float4 pv = sp_last[f4_index<KGRPS>(k_grp, i)];
+#pragma unroll
+      for (int r = 0; r < ROWS; ++r) {
+        float4& s = st[r][i];
+        s.x *= pv.x; s.y *= pv.y; s.z *= pv.z; s.w *= pv.w;
+      }
     }
   }
 
@@ -757,7 +873,8 @@ __global__ void conv_scatter_kernel(
     const uint4* sp = reinterpret_cast<const uint4*>(src + src_base);
     uint4* dp = reinterpret_cast<uint4*>(dst + dst_base);
     for (int i = threadIdx.x; i < per_tile; i += blockDim.x)
-      if (first + i < (long)dim * KM1 / ELEMENTS) dp[first + i] = sp[first + i];
+      if (first + i < (long)dim * KM1 / ELEMENTS)
+        __stcs(dp + first + i, __ldcs(sp + first + i));
     return;
   }
   const int d0 = blockIdx.z * (blockDim.x * D_PER_THREAD) + threadIdx.x;
@@ -838,8 +955,12 @@ bool launch_fold_typed(
       using Tile = FoldTile<staged, rows, 64>;
       constexpr int tile = Tile::values;
       constexpr int threads = Tile::threads;
-      dim3 grid((V + tile - 1) / tile, staged ? HV * layers : B, staged ? B : HV * layers);
-      const int smem = sizeof(float) * L * (2 * 64 + (staged ? tile + 1 : 0));
+      dim3 grid;
+      if constexpr (rows == 4 && sizeof...(copy) == 0)
+        grid = dim3(HV, layers, B);
+      else
+        grid = dim3((V + tile - 1) / tile, staged ? HV * layers : B, staged ? B : HV * layers);
+      const int smem = sizeof(float) * L * ((staged ? 3 : 2) * 64 + (staged ? tile + 1 : 0));
       fold_kernel<staged, rows, false, false, false, StateT, false, 64, decltype(copy)...>
           <<<grid, threads, smem, stream>>>(
               static_cast<StateT*>(h0), static_cast<const BF16*>(rawv),
