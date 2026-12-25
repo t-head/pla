@@ -81,4 +81,19 @@ struct KLastVerifyArgs {
 int k_last_verify_splits(int device, int batch, int heads, bool bf16_state);
 void launch_k_last_verify(const KLastVerifyArgs& args, int splits, hggcStream_t stream);
 
+// Rectangular chain verify. SGLang snapshots use independent request/step
+// pitches, while a vLLM slot table points directly into the persistent pool.
+struct KdaChain64Args {
+    const void *q, *k, *v, *gate, *beta, *dt;
+    const float* a_log;
+    void *state, *cache, *out;
+    const int32_t *cu, *slots, *scratch, *accepted;
+    int64_t state_pitch, cache_pitch, step_pitch;
+    int64_t qs, ks, vs, gs, bs, slot_pitch;
+    int batch, heads, tokens, steps, state_slots, cache_slots, columns;
+    float scale, gate_parameter, threshold;
+    bool bounded, normalize, sglang, update, fp32_dt, fp16, bf16_state;
+};
+void launch_kda_chain64(const KdaChain64Args& args, hggcStream_t stream);
+
 }  // namespace pla

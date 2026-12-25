@@ -391,9 +391,10 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last(
     int K = k.size(3);
     int HV = v.size(2);
     int V = v.size(3);
-    TORCH_CHECK(K == 128 && V == 128,
+    const bool dk64 = is_kda && K == 64 && V == 128;
+    TORCH_CHECK(dk64 || (K == 128 && V == 128),
                 "fused_sigmoid_gating_delta_rule_forward_k_last requires "
-                "head_dim K == V == 128, got K=", K, ", V=", V);
+                "K=V=128 or KDA K=64 V=128, got K=", K, ", V=", V);
 
     if (g_ppu_lib_perf_instrument || g_ppu_lib_show_params) {
         const torch::Tensor* dump_cu_seqlens =
@@ -418,6 +419,107 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last(
 
     bool mtp_verify = T_max > 1 || disable_state_update || target_verify;
     check_dt_bias_dtype(dt_bias, q, is_kda, mtp_verify);
+    if (dk64) {
+        TORCH_CHECK(q.is_cuda(), "DK64 requires CUDA tensors");
+        const c10::cuda::CUDAGuard guard(q.device());
+        const int device = pla::k_last_device_data(q.get_device());
+        TORCH_CHECK(device > 0 && (device & 1), "DK64 KDA verify requires TC02");
+        TORCH_CHECK(!retrieve_parent_token, "DK64 supports linear chains only");
+        TORCH_CHECK(initial_state_source && initial_state_indices && H == HV && H <= 65535 &&
+                    B > 0 && T_max > 0 && q.size(0)*q.size(1) <= INT32_MAX,
+                    "DK64 requires a state pool, indices and matching Q/K/V heads");
+        const auto& state = *initial_state_source;
+        const auto& slots = *initial_state_indices;
+        const int64_t tokens = q.size(0)*q.size(1), width = int64_t(H)*V*K;
+        TORCH_CHECK(q.scalar_type() == at::kBFloat16 || q.scalar_type() == at::kHalf,
+                    "DK64 inputs must be BF16 or FP16");
+        auto token_stride = [&](const torch::Tensor& x, int axis, int64_t size) {
+            TORCH_CHECK(x.device() == q.device() && x.scalar_type() == q.scalar_type() &&
+                        x.numel() == tokens*size && x.stride(axis) >= size,
+                        "expected token rows of width ", size, " with q's device and dtype");
+            int64_t pitch = 1;
+            for (int i = x.dim()-1; i > axis; --i) {
+                TORCH_CHECK(x.size(i) == 1 || x.stride(i) == pitch, "non-contiguous head/feature");
+                pitch *= x.size(i);
+            }
+            TORCH_CHECK(pitch == size, "unexpected token width");
+            pitch = x.stride(axis) * x.size(axis);
+            for (int i = axis-1; i >= 0; --i) {
+                TORCH_CHECK(x.size(i) == 1 || x.stride(i) == pitch, "non-affine token strides");
+                pitch *= x.size(i);
+            }
+            return x.stride(axis);
+        };
+        const int a_axis = a.dim() == 4 ? 1 :
+            (a.dim() == 3 && a.size(1) == H && a.size(2) == K ? 0 : a.dim()-2);
+        TORCH_CHECK(A_log.device() == q.device() && A_log.is_floating_point() &&
+                    dt_bias.device() == q.device() && dt_bias.is_contiguous(),
+                    "invalid DK64 gate weights");
+        const auto alpha = A_log.to(at::kFloat).contiguous();
+        auto check_index = [&](const torch::Tensor& x, int64_t count) {
+            TORCH_CHECK(x.device() == q.device() && x.scalar_type() == at::kInt &&
+                        x.dim() == 1 && x.size(0) == count && x.is_contiguous(),
+                        "expected a contiguous int32 index vector of length ", count);
+        };
+        if (cu_seqlens) check_index(*cu_seqlens, int64_t(B)+1);
+        if (vllm_spec) {
+            TORCH_CHECK(slots.device() == q.device() && slots.scalar_type() == at::kInt &&
+                        slots.size(0) == B && slots.size(1) >= T_max && slots.size(1) <= INT32_MAX &&
+                        slots.stride(1) == 1 && slots.stride(0) >= slots.size(1),
+                        "expected int32 [B, >=steps] slot table");
+        } else check_index(slots, B);
+        if (num_accepted_ptr) {
+            TORCH_CHECK(vllm_spec, "accepted counts require a vLLM slot table");
+            check_index(std::get<torch::Tensor>(*cache_steps_or_num_accept), B);
+        }
+        auto check_pool = [&](const torch::Tensor& pool, int axis) {
+            TORCH_CHECK(pool.device() == q.device() && pool.size(0) > 0 && pool.size(0) <= INT32_MAX &&
+                        pool.stride(axis) >= width && pool.stride(axis) % 4 == 0 &&
+                        reinterpret_cast<uintptr_t>(pool.data_ptr()) % (4 * pool.element_size()) == 0,
+                        "DK64 pools require aligned slot starts");
+            TORCH_CHECK((pool.dim() == axis+4 && pool.size(-3) == H && pool.size(-2) == V &&
+                         pool.size(-1) == K && pool.stride(-1) == 1 && pool.stride(-2) == K &&
+                         pool.stride(-3) == V*K) ||
+                        (pool.dim() == axis+2 && pool.size(-1) >= width && pool.stride(-1) == 1),
+                        "DK64 pool must have dense [H,128,64] slot contents");
+        };
+        check_pool(state, 0);
+        auto cache = intermediate_states_buffer;
+        const auto& indices = intermediate_state_indices;
+        TORCH_CHECK(cache.has_value() == indices.has_value() && (!cache || is_sglang_val),
+                    "DK64 SGLang snapshots require both cache and indices");
+        if (cache) {
+            check_index(*indices, B);
+            // A tight [requests * steps, H, V, K] cache has no explicit
+            // request axis. Split only that axis, without copying storage.
+            if (cache->dim() == 4) {
+                const int steps = has_cache_steps ? cache_steps_val : T_max;
+                TORCH_CHECK(steps >= T_max && cache->size(0) % steps == 0,
+                            "invalid flattened DK64 snapshot capacity");
+                cache = cache->unflatten(0, {cache->size(0) / steps, steps});
+            }
+            check_pool(*cache, 1);
+            TORCH_CHECK(cache->size(1) >= T_max && cache->stride(0) >= cache->size(1)*cache->stride(1)
+                        && cache->stride(0)%4 == 0, "insufficient DK64 snapshot capacity");
+        }
+        const pla::KdaChain64Args args{
+            q.data_ptr(), k.data_ptr(), v.data_ptr(), a.data_ptr(), b.data_ptr(), dt_bias.data_ptr(),
+            alpha.data_ptr<float>(), state.data_ptr(), cache ? cache->data_ptr() : nullptr, o.data_ptr(),
+            cu_seqlens ? cu_seqlens->data_ptr<int32_t>() : nullptr, slots.data_ptr<int32_t>(),
+            indices ? indices->data_ptr<int32_t>() : nullptr, num_accepted_ptr,
+            state.stride(0), cache ? cache->stride(0) : 0, cache ? cache->stride(1) : 0,
+            token_stride(q, 1, H*K), token_stride(k, 1, H*K), token_stride(v, 1, H*V),
+            token_stride(a, a_axis, H*K), token_stride(b, b.dim()-2, H),
+            vllm_spec ? slots.stride(0) : 0, B, H, int(tokens), T_max, int(state.size(0)),
+            cache ? int(cache->size(0)) : 0, vllm_spec ? int(slots.size(1)) : 1,
+            scale_val, softplus_beta_or_lower_bound, softplus_threshold,
+            lower_bound.has_value(), use_qk_l2norm_in_kernel, is_sglang_val,
+            !disable_state_update && !vllm_spec, mtp_verify,
+            q.scalar_type() == at::kHalf, state_dtype == at::kBFloat16};
+        pla::launch_kda_chain64(args, pla::current_stream());
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return o;
+    }
     // The MTP tables are split by chain/tree mode: an eagle-tree call always
     // carries retrieve_parent_token while a chain call never does. The host
     // cannot cheaply inspect the device-side parent values, so has_value is

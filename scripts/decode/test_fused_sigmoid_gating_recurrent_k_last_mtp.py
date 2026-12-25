@@ -77,7 +77,7 @@ def _make_tensors(N, T, H, HV, K, V, is_kda, device="cuda", seed=2025, dtype=tor
     k = torch.randn(1, N * T, H, K, dtype=dtype, device=device)
     v = torch.randn(1, N * T, HV, V, dtype=dtype, device=device)
     indices = torch.arange(N, dtype=torch.int32, device=device)
-    initial_state = torch.randn(N, HV, K, V, dtype=torch.float, device=device)
+    initial_state = torch.randn(N, HV, V, K, dtype=torch.float, device=device)
     cu_seqlens = torch.arange(0, N * T + 1, T, dtype=torch.int32, device=device)
 
     if is_kda:
@@ -593,6 +593,14 @@ def test_all_configurations(dtype=torch.bfloat16, alogtype=torch.float32):
     # =========================================================================
     print("\n[11] Kimi K3 Safe-Gate Decode and Target Verify Tests")
     print("-" * 50)
+
+    if torch.cuda.get_device_capability() == (8, 9):
+        for steps in range(2, 11):
+            lengths = [steps, 1, steps - 1] if steps % 2 else None
+            name = f"DFlash DK64 DV128 steps={steps}"
+            results.append((name, run_k3_safe_reference_test(
+                name, B=2, T=steps, H=4, K=64, V=128, verify_lens=lengths,
+                dtype=dtype, alogtype=alogtype)))
 
     tp1_cases = [
         ("decode", 1, False),

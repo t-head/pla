@@ -624,6 +624,101 @@ __global__ void k_last_verify_packed_rows_kernel(
 #ifdef PLA_K_LAST_SHARED_LAUNCHERS
 namespace pla::k_last {
 
+// Two 16-lane groups per warp, four K columns per lane. Keep the
+// assigned V rows in FP32 for the entire chain, even with BF16 snapshots.
+template <typename T, typename State, int rows = 2, bool Bounded = false, bool Final = false>
+__global__ void kda_chain64_kernel(KdaChain64Args a) {
+    constexpr int K = 64, V = 128, lanes = 16, step = 256 / lanes;
+#if defined(__HGGC_ARCH__) && (__HGGC_ARCH__ == 100 || __HGGC_ARCH__ == 150)
+    const int seq = blockIdx.x, h = blockIdx.y;
+    int begin = a.cu ? a.cu[seq] : seq * a.steps;
+    int end = a.cu ? a.cu[seq + 1] : begin + a.steps;
+    if (begin < 0 || end < begin || end > a.tokens || end - begin > a.steps) {
+        __trap();
+        return;
+    }
+    if (begin == end) return;
+    const auto* slots = a.slots + (a.slot_pitch ? seq * a.slot_pitch : seq);
+    int accepted = a.accepted ? a.accepted[seq] : 1;
+    int resume = accepted > 0 ? accepted - 1 : 0;
+    if (resume >= a.columns) { __trap(); return; }
+    int slot = slots[resume];
+    int row = blockIdx.z * rows * step + threadIdx.x / lanes;
+    int col = (threadIdx.x % lanes) * 4;
+    auto* out = static_cast<T*>(a.out);
+    if (slot < (a.sglang ? 0 : 1)) {
+        if (threadIdx.x < rows * step)
+            for (int t = begin; t < end; ++t)
+                out[(int64_t(t) * a.heads + h) * V + blockIdx.z * rows * step + threadIdx.x] = T(0.f);
+        return;
+    }
+    const int scratch = !Final && a.scratch ? a.scratch[seq] : -1;
+    if (slot >= a.state_slots || scratch >= a.cache_slots) { __trap(); return; }
+
+    int64_t offset = (int64_t(h) * V + row) * K + col;
+    auto* state = static_cast<State*>(a.state);
+    auto* initial = state + slot * a.state_pitch + offset;
+    float4 tile[rows];
+    #pragma unroll
+    for (int r = 0; r < rows; ++r)
+        tile[r] = k_last_load_state4(initial + r * step * K);
+    const int j = h * K + col;
+    const float alpha = a.a_log[h];
+    float dt[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        dt[i] = (Bounded || a.fp32_dt) ? static_cast<const float*>(a.dt)[j+i]
+                          : float(static_cast<const T*>(a.dt)[j+i]);
+
+    for (int t = begin; t < end; ++t) {
+        float q[4], k[4], decay[4], qq = 0.f, kk = 0.f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            q[i] = float(static_cast<const T*>(a.q)[t*a.qs + j+i]);
+            k[i] = float(static_cast<const T*>(a.k)[t*a.ks + j+i]);
+            qq += q[i] * q[i];
+            kk += k[i] * k[i];
+            float g = float(static_cast<const T*>(a.gate)[t*a.gs + j+i]);
+            decay[i] = (Bounded || a.bounded) ? compute_bg<true>(g, dt[i], alpha, a.gate_parameter, a.threshold)
+                                 : compute_bg<false>(g, dt[i], alpha, a.gate_parameter, a.threshold);
+        }
+        float qscale = a.scale, kscale = 1.f;
+        if (Bounded || a.normalize) {
+            qscale *= rsqrtf(half_warp_sum_all(qq) + 1.e-6f);
+            kscale = rsqrtf(half_warp_sum_all(kk) + 1.e-6f);
+        }
+        const float beta = 1.f / (1.f + __expf(-float(static_cast<const T*>(a.beta)[t*a.bs + h])));
+        State* snapshot = nullptr;
+        if (scratch >= 0) {
+            snapshot = static_cast<State*>(a.cache) + scratch * a.cache_pitch +
+                       (t - begin) * a.step_pitch + offset;
+        } else if (!Bounded && !a.sglang && a.slot_pitch > 0) {
+            int dst = slots[t - begin];
+            if (dst >= a.state_slots) { __trap(); return; }
+            if (dst > 0) snapshot = state + dst * a.state_pitch + offset;
+        }
+        #pragma unroll
+        for (int r = 0; r < rows; ++r) {
+            int vrow = row + r * step;
+            float4& s = tile[r];
+            s.x *= decay[0]; s.y *= decay[1]; s.z *= decay[2]; s.w *= decay[3];
+            float pred = s.x*k[0] + s.y*k[1] + s.z*k[2] + s.w*k[3];
+            float v = float(static_cast<const T*>(a.v)[t*a.vs + h*V + vrow]);
+            float delta = (v - half_warp_sum_all(pred) * kscale) * beta * kscale;
+            s.x += delta*k[0]; s.y += delta*k[1]; s.z += delta*k[2]; s.w += delta*k[3];
+            if (snapshot) k_last_store_state4(snapshot + r * step * K, s);
+            float y = half_warp_sum_lane0(s.x*q[0] + s.y*q[1] + s.z*q[2] + s.w*q[3]);
+            if (!col) out[(int64_t(t) * a.heads + h) * V + vrow] = T(y * qscale);
+        }
+    }
+    if (Final || (!Bounded && a.update)) {
+        #pragma unroll
+        for (int r = 0; r < rows; ++r)
+            k_last_store_state4(initial + r * step * K, tile[r]);
+    }
+#endif
+}
+
 template <typename State, bool Bulk, int Warps, int Splits, int Pitch = kD>
 void launch_decode(const KLastDecodeArgs& args, hggcStream_t stream) {
     constexpr int Rows = Bulk ? kD / Splits : kStages * Warps;
@@ -751,6 +846,41 @@ void launch_verify(const KLastVerifyArgs& args, hggcStream_t stream) {
 }  // namespace pla::k_last
 
 namespace pla {
+
+void launch_kda_chain64(const KdaChain64Args& a, hggcStream_t stream) {
+    // Larger grids can spend more registers per thread to share Q/K and
+    // decay over more rows. Each block still owns disjoint value rows.
+    const bool snapshots = a.sglang && a.scratch && !a.update;
+    const bool final_only = !a.scratch && a.update && !a.slot_pitch;
+    if ((snapshots || final_only) && a.bounded && a.fp32_dt && a.normalize &&
+        !a.bf16_state && !a.fp16) {
+        const int64_t work = int64_t(a.batch) * a.heads;
+        auto launch_rows = [&](auto n, auto final) {
+            constexpr int rows = decltype(n)::value;
+            k_last::kda_chain64_kernel<__ppu_bfloat16, float, rows, true, decltype(final)::value>
+                <<<dim3(a.batch, a.heads, 8 / rows), 256, 0, stream>>>(a);
+        };
+        auto dispatch = [&](auto final) {
+            if (work >= 1024) launch_rows(std::integral_constant<int, 8>{}, final);
+            else if (work >= 128) launch_rows(std::integral_constant<int, 4>{}, final);
+            else launch_rows(std::integral_constant<int, 2>{}, final);
+        };
+        if (final_only) dispatch(std::true_type{});
+        else dispatch(std::false_type{});
+        return;
+    }
+    auto launch = [&](auto input, auto state) {
+        k_last::kda_chain64_kernel<decltype(input), decltype(state)>
+            <<<dim3(a.batch, a.heads, 4), 256, 0, stream>>>(a);
+    };
+    if (a.fp16) {
+        if (a.bf16_state) launch(__half{}, __ppu_bfloat16{});
+        else launch(__half{}, float{});
+    } else {
+        if (a.bf16_state) launch(__ppu_bfloat16{}, __ppu_bfloat16{});
+        else launch(__ppu_bfloat16{}, float{});
+    }
+}
 void launch_k_last_decode(const KLastDecodeArgs& args, KLastDecodePlan plan, hggcStream_t stream) {
     if (args.bf16_state) {
         if (plan.kind == KLastDecodePlan::Kind::Small) k_last::launch_decode<k_last::BF16, true, 4, 8, 128>(args, stream);
