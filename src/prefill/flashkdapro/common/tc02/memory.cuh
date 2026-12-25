@@ -5,6 +5,7 @@
 
 #pragma once
 #include "math.cuh"
+#include "pla_sdk_builtins.h"
 
 extern "C" __device__ unsigned __ppu_read_firstlane(unsigned);
 
@@ -174,7 +175,7 @@ template <int Stages, int NumProducerThreads, int NumConsumerThreads> struct Asy
         if (tid == 0) {
             CUTE_UNROLL
             for (int s = 0; s < Stages; ++s) {
-                __mbarrier_init(&full[s], NumProducerThreads);
+                PLA_MBARRIER_INIT(&full[s], NumProducerThreads);
             }
             kda_fence_block();
         }
