@@ -2463,9 +2463,9 @@ flashkda::ConditionedArguments conditioned_arguments(
         n = cu->numel() - 1;
     }
     if (dk == 64) {
-        TORCH_CHECK(cp_cu_count() == 39 && (h == 4 || h == 8 || h == 16 || h == 32) &&
+        TORCH_CHECK(cp_cu_count() == 39 && (h == 4 || h == 8 || h == 16 || h == 32 || h == 64) &&
                         n >= 1 && t > 0 && (t + 15 * n) / 16 <= INT32_MAX,
-                    "DK=64 requires 39-CU TC02, H=4/8/16/32, positive N and T");
+                    "DK=64 requires 39-CU TC02, H=4/8/16/32/64, positive N and T");
         TORCH_CHECK(lower_bound == -5.0 && std::isfinite(static_cast<float>(scale)),
                     "DK=64 requires lower_bound=-5 and a finite FP32 scale");
     }

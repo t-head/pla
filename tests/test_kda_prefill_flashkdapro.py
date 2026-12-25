@@ -64,7 +64,7 @@ master uses an independent FP64 closed form with per-head
   * ``tc01-bv32``: run only the indexed FP32 state regression at the 32-chunk boundary.
   * ``dim64`` checks synthetic TC02 inputs with DK=64, DV=128, FP32 states,
     indexed pools, strided projections, packed tails and empty requests.
-  * ``dim64-grid`` checks 28 synthetic long-sequence cases. The lengths
+  * ``dim64-grid`` checks 35 synthetic long-sequence cases. The lengths
     4096, 8192 and 16384 apply to each sequence independently, plus a
     4-sequence batch of 2048 tokens each.
 
@@ -833,7 +833,7 @@ def main():
     if args.phase in ("all", "dim64", "dim64-grid"):
         if (torch.cuda.get_device_capability() == (8, 9) and
                 torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count == 39):
-            for heads in (4, 8, 16, 32):
+            for heads in (4, 8, 16, 32, 64):
                 grid = args.phase == "dim64-grid"
                 shapes = ([(t,) * n for n in (1, 2) for t in (4096, 8192, 16384)]
                           + [(2048, 2048, 2048, 2048)]
@@ -846,6 +846,8 @@ def main():
                 for lengths in ((128,), (64, 0, 128, 33)):
                     plan.append((f"dim64_repair_h8_lens{lengths}", case_dim64_repair,
                                  (8, lengths)))
+                plan.append(("dim64_repair_h64_lens(64, 0, 128, 33)", case_dim64_repair,
+                             (64, (64, 0, 128, 33))))
         elif args.phase in ("dim64", "dim64-grid"):
             print("ERROR: DK=64 requires a 39-CU TC02", file=sys.stderr)
             return 2
