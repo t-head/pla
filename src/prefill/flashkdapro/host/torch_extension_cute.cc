@@ -2671,6 +2671,185 @@ void flashkda_fwd(
     if (output_target.defined()) output_target.copy_(out);
 }
 
+// Fused split-(qk, v) causal_conv1d (W=4, no bias, SiLU) + TC02 DK=64 prepare + scan.
+void flashkda_conv_fwd(
+    torch::Tensor qk_raw, torch::Tensor v_raw,
+    torch::Tensor conv_weight, torch::Tensor conv_pool,
+    c10::optional<torch::Tensor> has_initial_state_opt,
+    torch::Tensor g, torch::Tensor beta,
+    torch::Tensor A_log, torch::Tensor dt_bias,
+    torch::Tensor out,
+    double scale, double lower_bound,
+    c10::optional<torch::Tensor> initial_state_opt,
+    c10::optional<torch::Tensor> final_state_opt,
+    c10::optional<torch::Tensor> cu_seqlens_opt,
+    c10::optional<torch::Tensor> state_indices_opt,
+    c10::optional<std::vector<int64_t>> raw_cu_seqlens_opt) {
+    TORCH_CHECK(flashkda::host_runtime::current_architecture() ==
+                flashkda::host_runtime::PpuArchitecture::kTc02,
+                "flashkda_conv_fwd requires TC02");
+    TORCH_CHECK(lower_bound == -5.0, "flashkda_conv_fwd requires lower_bound == -5.0");
+    TORCH_CHECK(g.is_cuda() && g.dtype() == torch::kBFloat16 && g.dim() == 3 && g.size(2) == 64,
+                "g must be bf16 CUDA [T, H, 64]");
+    const c10::cuda::CUDAGuard device_guard(g.device());
+
+    const int T = int(g.size(0));
+    const int H = int(g.size(1));
+    TORCH_CHECK(H == 4 || H == 8 || H == 16 || H == 32 || H == 64,
+                "flashkda_conv_fwd requires H in {4, 8, 16, 32, 64}, got ", H);
+    if (T == 0) return;
+
+    TORCH_CHECK(qk_raw.is_cuda() && qk_raw.device() == g.device()
+                    && qk_raw.dtype() == torch::kBFloat16 && qk_raw.dim() == 2
+                    && qk_raw.size(0) == T && qk_raw.size(1) == 2 * H * 64
+                    && qk_raw.stride(1) == 1,
+                "qk_raw must be bf16 CUDA [T, 2*H*64] with stride(1)==1");
+    TORCH_CHECK(v_raw.is_cuda() && v_raw.device() == g.device()
+                    && v_raw.dtype() == torch::kBFloat16 && v_raw.dim() == 2
+                    && v_raw.size(0) == T && v_raw.size(1) == H * 128
+                    && v_raw.stride(1) == 1,
+                "v_raw must be bf16 CUDA [T, H*128] with stride(1)==1");
+    TORCH_CHECK(conv_weight.is_cuda() && conv_weight.device() == g.device()
+                    && conv_weight.dtype() == torch::kFloat32 && conv_weight.dim() == 2
+                    && conv_weight.size(0) == H * 256 && conv_weight.size(1) == 4,
+                "conv_weight must be fp32 CUDA [H*256, 4]");
+    TORCH_CHECK(conv_pool.is_cuda() && conv_pool.device() == g.device()
+                    && conv_pool.dtype() == torch::kBFloat16 && conv_pool.dim() == 3
+                    && conv_pool.size(1) == 3 && conv_pool.size(2) == H * 256
+                    && conv_pool.stride(2) == 1,
+                "conv_pool must be bf16 CUDA [slots, 3, H*256] with stride(2)==1");
+    TORCH_CHECK(out.is_cuda() && out.device() == g.device()
+                    && out.dtype() == torch::kBFloat16 && out.is_contiguous()
+                    && out.dim() == 3 && out.size(0) == T && out.size(1) == H && out.size(2) == 128,
+                "out must be contiguous bf16 CUDA [T, H, 128]");
+
+    if (qk_raw.stride(0) % 8 != 0 || (reinterpret_cast<uintptr_t>(qk_raw.data_ptr()) & 15) != 0)
+        qk_raw = qk_raw.contiguous();
+    if (v_raw.stride(0) % 8 != 0 || (reinterpret_cast<uintptr_t>(v_raw.data_ptr()) & 15) != 0)
+        v_raw = v_raw.contiguous();
+    if (!conv_weight.is_contiguous()) conv_weight = conv_weight.contiguous();
+    if (!g.is_contiguous()) g = g.contiguous();
+    if (beta.dim() != 2 || beta.stride(1) != 1 || beta.stride(0) > std::numeric_limits<int>::max())
+        beta = beta.contiguous();
+    A_log = A_log.reshape({H}).to(torch::kFloat32).contiguous();
+    dt_bias = dt_bias.reshape({H, 64}).to(torch::kFloat32).contiguous();
+
+    bool is_varlen = cu_seqlens_opt.has_value();
+    int N = 1;
+    const int32_t* cu = nullptr;
+    torch::Tensor cu_t;
+    if (is_varlen) {
+        cu_t = cu_seqlens_opt.value();
+        if (cu_t.dtype() == torch::kLong) cu_t = cu_t.to(torch::kInt32);
+        if (!cu_t.is_contiguous()) cu_t = cu_t.contiguous();
+        TORCH_CHECK(cu_t.is_cuda() && cu_t.device() == g.device()
+                        && cu_t.dtype() == torch::kInt32 && cu_t.dim() == 1 && cu_t.numel() >= 2,
+                    "cu_seqlens must be int32 CUDA [N+1]");
+        N = int(cu_t.numel()) - 1;
+        cu = cu_t.data_ptr<int32_t>();
+    }
+
+    torch::Tensor has_init_t;
+    const bool* has_init_ptr = nullptr;
+    if (has_initial_state_opt.has_value()) {
+        has_init_t = has_initial_state_opt.value();
+        if (!has_init_t.is_contiguous()) has_init_t = has_init_t.contiguous();
+        TORCH_CHECK(has_init_t.is_cuda() && has_init_t.device() == g.device()
+                        && has_init_t.dtype() == torch::kBool && has_init_t.dim() == 1
+                        && has_init_t.numel() >= N,
+                    "has_initial_state must be bool CUDA [N]");
+        has_init_ptr = has_init_t.data_ptr<bool>();
+    }
+
+    torch::Tensor initial = initial_state_opt.value_or(torch::Tensor());
+    torch::Tensor final_s = final_state_opt.value_or(torch::Tensor());
+    torch::Tensor indices = state_indices_opt.value_or(torch::Tensor());
+    const bool indexed_state = indices.defined();
+    if (indexed_state) {
+        if (!indices.is_contiguous()) indices = indices.contiguous();
+        TORCH_CHECK(indices.is_cuda() && indices.device() == g.device()
+                        && indices.dtype() == torch::kInt32 && indices.dim() == 1
+                        && indices.numel() >= N,
+                    "state_indices must be int32 CUDA [N]");
+    }
+    for (const auto* st : {&initial, &final_s}) {
+        if (st->defined()) {
+            TORCH_CHECK(st->is_cuda() && st->device() == g.device()
+                            && st->dtype() == torch::kFloat32 && st->is_contiguous()
+                            && st->dim() == 4 && st->size(1) == H
+                            && st->size(2) == 128 && st->size(3) == 64,
+                        "DK=64 fused conv states must be contiguous fp32 [slots/N, H, 128, 64]");
+        }
+    }
+
+    flashkda::ConditionedArguments cond{};
+    cond.q = nullptr;
+    cond.k = nullptr;
+    cond.v = nullptr;
+    cond.g = g.data_ptr();
+    cond.beta = beta.data_ptr();
+    cond.a_log = A_log.data_ptr<float>();
+    cond.dt_bias = dt_bias.data_ptr<float>();
+    cond.out = out.data_ptr();
+    cond.initial_state = initial.defined() ? initial.data_ptr() : nullptr;
+    cond.final_state = final_s.defined() ? final_s.data_ptr() : nullptr;
+    cond.cu = cu;
+    cond.indices = indexed_state ? indices.data_ptr<int32_t>() : nullptr;
+    cond.tokens = T;
+    cond.heads = H;
+    cond.sequences = N;
+    cond.beta_stride = int(beta.stride(0));
+    cond.q_stride = int64_t(H) * 64;
+    cond.k_stride = int64_t(H) * 64;
+    cond.v_stride = int64_t(H) * 128;
+    cond.initial_slots = initial.defined() ? int(initial.size(0)) : 0;
+    cond.final_slots = final_s.defined() ? int(final_s.size(0)) : 0;
+    cond.state_fp32 = true;
+    cond.fla_normalization = false;
+    cond.scale = scale;
+    cond.lower_bound = lower_bound;
+
+    flashkda::Dim64ConvArguments conv_args{};
+    conv_args.qk_raw = qk_raw.data_ptr();
+    conv_args.v_raw = v_raw.data_ptr();
+    conv_args.conv_weight = conv_weight.data_ptr<float>();
+    conv_args.conv_pool = conv_pool.data_ptr();
+    conv_args.has_initial_state = has_init_ptr;
+    conv_args.v_conv = nullptr;
+    conv_args.stride_qk_tok = qk_raw.stride(0);
+    conv_args.stride_v_tok = v_raw.stride(0);
+    conv_args.stride_pool_slot = conv_pool.stride(0);
+    conv_args.stride_pool_row = conv_pool.stride(1);
+
+    const int tiles = flashkda::dim64_tile_count(T, N);
+    auto workspace = torch::empty(
+        {int64_t(flashkda::dim64_conv_workspace_bytes(T, H, N))},
+        g.options().dtype(torch::kByte));
+    const auto stream = pla::current_stream(g.get_device());
+
+    if (is_varlen) {
+        int valid_tokens = -1;
+        bool launch_padding = true;
+        if (raw_cu_seqlens_opt.has_value()) {
+            const auto& raw_cu = raw_cu_seqlens_opt.value();
+            if (raw_cu.size() == size_t(N + 1)) {
+                const int64_t endpoint = raw_cu.back();
+                launch_padding = endpoint >= 0 && endpoint < T;
+                if (launch_padding) valid_tokens = int(endpoint);
+            }
+        }
+        if (launch_padding) {
+            launch_flashkda_zero_padded_output_tail(
+                reinterpret_cast<void*>(out.data_ptr<at::BFloat16>()),
+                T, H, N, cu, valid_tokens, stream);
+        }
+    }
+
+    const int err = flashkda::launch_dim64_conv(
+        cond, conv_args, stream, workspace.data_ptr(), tiles);
+    TORCH_CHECK(err == int(hggcSuccess), "FlashKDA DK=64 fused conv launch failed: ", err);
+}
+
 // flashkda_cp_stages: debug view of the CP pipeline's first two passes.  Runs
 // K1 + pre_scan + merge and stops, returning {chain_state, carries}.  The carry
 // of segment i must equal the serial final_state of the prefix ending at that
@@ -2948,6 +3127,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
               c10::optional<std::vector<int64_t>>(),
           py::arg("track_state") = c10::optional<torch::Tensor>(),
           py::arg("track_chunk_idx") = c10::optional<torch::Tensor>());
+    m.def("flashkda_conv_fwd", &flashkda_conv_fwd,
+          "FlashKDA TC02 DK=64 fused split-(qk, v) causal_conv1d + prepare + scan",
+          py::arg("qk_raw"), py::arg("v_raw"),
+          py::arg("conv_weight"), py::arg("conv_pool"),
+          py::arg("has_initial_state") = c10::optional<torch::Tensor>(),
+          py::arg("g"), py::arg("beta"),
+          py::arg("A_log"), py::arg("dt_bias"),
+          py::arg("out"), py::arg("scale"), py::arg("lower_bound"),
+          py::arg("initial_state") = c10::optional<torch::Tensor>(),
+          py::arg("final_state") = c10::optional<torch::Tensor>(),
+          py::arg("cu_seqlens") = c10::optional<torch::Tensor>(),
+          py::arg("state_indices") = c10::optional<torch::Tensor>(),
+          py::arg("raw_cu_seqlens") =
+              c10::optional<std::vector<int64_t>>());
     m.def("flashkda_cp_plan", &flashkda_cp_plan,
           "Probe CP dispatch. The measured schedule assumes the qualified indexed FP32 input contract.",
           py::arg("T_total"), py::arg("H"),

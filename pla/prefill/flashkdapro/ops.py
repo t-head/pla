@@ -69,12 +69,13 @@ atexit.register(flashkda_cute._cp_graph_owner_shutdown)
 CHUNK_SIZE = 16          # Unified chunk size (Kernel 1 tiling, Kernel 2 recurrence)
 DK = 128
 DV = 128
+FLASHKDA_SUPPORTS_TC02_DK64_FUSED_CONV = True
 
 
 def flashkda_fwd(
-    q: torch.Tensor,                       # [total_tokens, H, DK] bf16
-    k: torch.Tensor,                       # [total_tokens, H, DK] bf16
-    v: torch.Tensor,                       # [total_tokens, H, DV] bf16
+    q: Optional[torch.Tensor],             # [total_tokens, H, DK] bf16 (None if fused conv)
+    k: Optional[torch.Tensor],             # [total_tokens, H, DK] bf16 (None if fused conv)
+    v: Optional[torch.Tensor],             # [total_tokens, H, DV] bf16 (None if fused conv)
     g: torch.Tensor,                       # [total_tokens, H, DK] bf16 (raw gate)
     beta: torch.Tensor,                    # [total_tokens, H] bf16
     A_log: torch.Tensor,                   # [H] fp32
@@ -90,6 +91,11 @@ def flashkda_fwd(
     raw_cu_seqlens: Optional[Tuple[int, ...]] = None,  # trusted Host offsets
     *, track_state: Optional[torch.Tensor] = None,
     track_chunk_idx: Optional[torch.Tensor] = None,
+    qk_raw: Optional[torch.Tensor] = None,
+    v_raw: Optional[torch.Tensor] = None,
+    conv_weight: Optional[torch.Tensor] = None,
+    conv_pool: Optional[torch.Tensor] = None,
+    has_initial_state: Optional[torch.Tensor] = None,
 ) -> None:
     """FlashKDA prefill forward. Writes ``out`` (and ``final_state`` if given).
 
@@ -179,6 +185,47 @@ def flashkda_fwd(
     """
     if (track_state is None) != (track_chunk_idx is None):
         raise ValueError("track_state and track_chunk_idx must be supplied together")
+    fused_conv = qk_raw is not None
+    if fused_conv:
+        if v_raw is None or conv_weight is None or conv_pool is None:
+            raise ValueError(
+                "fused conv requires qk_raw, v_raw, conv_weight, and conv_pool"
+            )
+        if track_state is not None:
+            raise ValueError("fused conv does not support track_state")
+        if not g.is_cuda:
+            raise ValueError("g must be a CUDA tensor")
+        capability = torch.cuda.get_device_capability(g.device)
+        if capability != (8, 9):
+            raise ValueError("FlashKDA fused conv requires TC02")
+        if state_pool is not None:
+            if initial_state is not None or final_state is not None:
+                raise ValueError(
+                    "state_pool is mutually exclusive with initial_state/final_state"
+                )
+            if state_indices is None:
+                raise ValueError("state_pool requires state_indices")
+            initial_state = state_pool
+            final_state = state_pool
+        if scale is None:
+            scale = g.size(-1) ** -0.5
+        raw_cu_seqlens = _sanity.offsets(
+            cu_seqlens, g.size(0), raw_cu_seqlens, reference=g
+        )
+        cu32 = None
+        if cu_seqlens is not None:
+            cu32 = (
+                cu_seqlens.to(torch.int32).contiguous()
+                if cu_seqlens.dtype == torch.int64
+                else cu_seqlens.contiguous()
+            )
+        flashkda_cute.flashkda_conv_fwd(
+            qk_raw, v_raw, conv_weight, conv_pool, has_initial_state,
+            g, beta, A_log, dt_bias, out,
+            float(scale), float(lower_bound),
+            initial_state, final_state, cu32, state_indices, raw_cu_seqlens,
+        )
+        return
     if not q.is_cuda:
         raise ValueError("q must be a CUDA tensor")
     capability = torch.cuda.get_device_capability(q.device)
