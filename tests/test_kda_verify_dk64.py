@@ -138,8 +138,9 @@ def test_dk64_last_state_only(bound):
     _check(args, storage)
 
 
-def test_dk64_tp1_verify4():
-    args, storage = _inputs(64, [4] * 4, torch.bfloat16)
+@pytest.mark.parametrize("bound", [-5.0, None])
+def test_dk64_tp1_verify4(bound):
+    args, storage = _inputs(64, [4] * 4, torch.bfloat16, lower_bound=bound)
     # Each request starts from a different accepted position in its four slots.
     _check(args, storage)
     graph = torch.cuda.CUDAGraph()
