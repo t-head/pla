@@ -148,7 +148,7 @@ __global__ void prepare_mma_repair(ConditionedArguments a, BF16* workspace,
         int tile = blockIdx.x * 4 + warp;
         int base = 0;
         // Each warp keeps its original strided tile ownership. Walk the
-        // request offsets once and skip spans with no dense MMA repair.
+        // request offsets once and skip spans with no block MMA repair.
         for (int seq = 0; seq < a.sequences && tile < tiles; ++seq) {
             const int begin = a.cu[seq], end = a.cu[seq + 1];
             if (begin < 0 || end < begin || end > a.tokens) return;
@@ -262,7 +262,8 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
         // A short CTA needs only a Boolean decision. Each warp votes over
         // the same live tile flags, so all warps agree without a CTA reduction.
         static_assert(!ShortFp32 || (PublicState == 1 && !Track && !LocalRepair));
-        const bool warp_classify = ShortFp32 && !a.repair.defer_repair &&
+        const bool defer_repair = a.repair.deferred_repair != DeferredRepair::Disabled;
+        const bool warp_classify = ShortFp32 && !defer_repair &&
             nt <= 8 && bos >= 0 && eos >= bos && eos <= a.tokens;
         if (warp_classify) {
             bool risky = false;
@@ -288,7 +289,7 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
             }
             if (lane == 0) {
                 if constexpr (Track) sm.nonzero[warp] = int(selected);
-                else sm.nonzero[warp] = a.repair.defer_repair ? risky_tiles : int(selected);
+                else sm.nonzero[warp] = defer_repair ? risky_tiles : int(selected);
             }
             __syncthreads();
             if constexpr (Track) {
@@ -299,10 +300,10 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
                     selected |= sm.nonzero[i] != 0;
                     risky_tiles += sm.nonzero[i];
                 }
-                if (a.repair.defer_repair) {
+                if (defer_repair) {
                     if (tid == 0 && value_slice == 0)
                         a.repair.repair_counts[seq * a.heads + head] = risky_tiles;
-                    if (conditioned::dense_mma_repair(int64_t(eos) - bos, risky_tiles)) return;
+                    if (conditioned::use_mma_repair(a.repair, int64_t(eos) - bos, risky_tiles)) return;
                 }
             }
         }
@@ -310,7 +311,7 @@ CUTE_DEVICE void recurrence_body(Arguments a, RecurrenceStorage<Rows, Stages>& s
             // The ordinary classifier publishes counts before the shared
             // local kernel runs, without another classification launch.
             if constexpr (!Track && !LocalRepair)
-                if (a.repair.defer_repair) return;
+                if (defer_repair) return;
             const int first_row = value_slice * Rows;
             if constexpr (Track || LocalRepair) {
                 for (int row = first_row + warp; row < first_row + Rows; row += Workers + 2)
@@ -1017,9 +1018,10 @@ void launch_flashkda_fp32_serial(
     a.tiles = tiles; a.v_stride = v_stride; a.fp32 = fp32;
     a.repair = repair; a.tile_prefix = prefix;
     a.direct_requests = prefix ? prefix + sequences + 1 : nullptr;
-    a.repair_flags = repair.defer_repair ? repair.repair_counts : nullptr;
+    const bool defer_repair = repair.deferred_repair != flashkda::DeferredRepair::Disabled;
+    a.repair_flags = defer_repair ? repair.repair_counts : nullptr;
     if (sequences == 1 && tokens > flashkda::KDA_DIRECT_MAX_TOKENS && tokens <= 128
-        && fp32 && initial && final && !repair.defer_repair && !a.direct_requests) {
+        && fp32 && initial && final && !defer_repair && !a.direct_requests) {
         if (heads == 48) {
             launch_short_fp32<64, false>(a, stream);
             return;
@@ -1041,11 +1043,11 @@ void launch_flashkda_fp32_serial(
             }
         }
     }
-    if (sequences == 1 && tokens <= 64 && heads == 64 && !repair.defer_repair)
+    if (sequences == 1 && tokens <= 64 && heads == 64 && !defer_repair)
         launch_serial_pipeline<64>(a, stream);
     else
         launch_serial_pipeline<>(a, stream);
-    if (repair.defer_repair)
+    if (defer_repair)
         flashkda_bf16::local_recurrence<32, false, false>
             <<<dim3(sequences, heads, 4), 128, 0, stream>>>(a, {});
 }

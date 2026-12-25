@@ -53,6 +53,9 @@ struct MmaRepairPartitions {
     int32_t *fallback = nullptr, *track_idx = nullptr;
     float *state = nullptr, *initial = nullptr, *track = nullptr;
 };
+// Scope of the alternative to block MMA for untracked requests.
+enum class DeferredRepair : uint8_t { Disabled, Local, WholeHead };
+
 // Call-local, by-value descriptors. Device offsets/indices remain live inputs
 // on every Graph replay; no mutable metadata is cached in this descriptor.
 struct ConditionedArguments {
@@ -70,7 +73,8 @@ struct ConditionedArguments {
     int initial_slots, final_slots;
     bool state_fp32, fla_normalization;
     bool value_guard = false, preserve_initial = false, publish_fast_state = false;
-    bool force_direct = false, defer_repair = false;
+    bool force_direct = false;
+    DeferredRepair deferred_repair = DeferredRepair::Disabled;
     bool nonempty = false;
     double scale, lower_bound;
 };

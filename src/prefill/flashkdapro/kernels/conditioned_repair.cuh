@@ -41,9 +41,14 @@ namespace flashkda {
 namespace conditioned {
 using BF16 = cutlass::bfloat16_t;
 
-__device__ __forceinline__ bool dense_mma_repair(int64_t length, int count) {
-    // One risky tile per 32 C16 tiles, rounded up without multiplying counts.
-    return length > KDA_DIRECT_MAX_TOKENS && count >= 1 + (length - 1) / (16 * 32);
+__device__ __forceinline__ bool use_mma_repair(
+    const ConditionedArguments& a, int64_t length, int count) {
+    if (length <= KDA_DIRECT_MAX_TOKENS || count <= 0) return false;
+    // A single flag already costs a full FP64 replay on the whole-head path.
+    // Local and tracked scans can repair individual tiles, so they switch to
+    // block MMA only at one flagged tile per 32 tiles (16 tokens each).
+    return a.deferred_repair == DeferredRepair::WholeHead ||
+           count >= 1 + (length - 1) / (16 * 32);
 }
 
 __device__ __forceinline__ double warp_sum(double value) {

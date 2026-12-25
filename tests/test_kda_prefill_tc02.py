@@ -246,6 +246,58 @@ def test_untracked_graph_reclassifies_saturated_beta(storage, lengths, monkeypat
         _assert_relative(final.cpu().double(), expected_state, (2, 3))
 
 
+@pytest.mark.parametrize("raw_gate", [-2., -11.5])
+def test_whole_head_repair_graph_single_flag(monkeypatch, raw_gate):
+    """One flag and many flags must select the same full-head repair."""
+    monkeypatch.setenv("PLA_FLASHKDA_CP", "2")
+    torch.manual_seed(61225)
+    tokens, heads = 8193, 12
+    packed = torch.randn(tokens, 3, heads, 128, dtype=torch.bfloat16) * .125
+    # Changing beta on a zero key raises a flag without changing the update.
+    # Leave the first key pair of each tile intact for the structural check.
+    packed[2::16, 1, 0] = 0
+    q, k, v = packed.cuda().unbind(1)
+    gate = torch.full((tokens, heads, 128), raw_gate, device="cuda", dtype=q.dtype)
+    beta = torch.zeros(tokens, heads, device="cuda", dtype=q.dtype)
+    alog = torch.zeros(heads, device="cuda")
+    bias = torch.zeros(heads, 128, device="cuda")
+    initial = torch.randn(1, heads, 128, 128) * .05
+    state = initial.cuda()
+    out = torch.empty_like(gate)
+    cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
+
+    def call():
+        flashkda_fwd(q, k, v, gate, beta, alog, bias, out, initial_state=state,
+                     final_state=state, cu_seqlens=cu, raw_cu_seqlens=(0, tokens))
+
+    call()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        call()
+
+    def replay(flags):
+        state.copy_(initial)
+        beta.zero_()
+        beta[2::16, 0][:flags] = 100.
+        graph.replay()
+        return out.clone(), state.clone()
+
+    ordinary = replay(0)
+    single = replay(1)
+    dense = replay(32)
+    for normal, repaired, many, reset in zip(ordinary, single, dense, replay(0)):
+        assert torch.equal(normal, reset)
+        assert torch.equal(normal[:, 1:], repaired[:, 1:])
+        assert torch.equal(repaired, many)
+
+    query, key = _normalize_qk(packed[:, 0, :1], packed[:, 1, :1])
+    decay = (-5 * torch.tensor(raw_gate, dtype=torch.float64).sigmoid()).exp()
+    expected_out, expected_state = _reference(
+        query, key, packed[:, 2, :1].double(), initial[:, :1], [0, tokens], decay)
+    _assert_relative(single[0][:, :1].cpu().double(), expected_out, (0, 2))
+    _assert_relative(single[1][:, :1].cpu().double(), expected_state, (2, 3))
+
+
 @pytest.mark.parametrize("tokens", [4097, 8195])
 @pytest.mark.parametrize("raw_gate", [-2., -11.5])
 def test_dense_repair_unaligned_output(tokens, raw_gate):
