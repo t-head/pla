@@ -773,6 +773,165 @@ __global__ void conv_scatter_kernel(
   }
 }
 
+
+template <bool HAS_TRACK_ARG, bool HAS_RINGS, bool WIDE_IDX>
+__global__ __launch_bounds__(256)
+void fold_dk64_fast_kernel(
+    float* __restrict__ h0, const BF16* __restrict__ rawv,
+    const BF16* __restrict__ rawk, const float* __restrict__ gkc,
+    const float* __restrict__ betac, IndexArg slot_idx, IndexArg accept_lens,
+    IndexArg track_idx, IndexArg track_step, int64_t stride_h_layer,
+    int64_t stride_h_slot, int64_t stride_rawv_layer, int64_t stride_rawv_slot,
+    int64_t stride_rawk_layer, int64_t stride_rawk_slot, int64_t stride_gk_layer,
+    int64_t stride_gk_slot, int64_t stride_beta_layer, int64_t stride_beta_slot,
+    int H, int HV, int L, int null_block_id, ReplayIO replay) {
+  constexpr int DK = 64, V = 128, KGRPS = 8, ROWS = 4, ROW_STEP = 32, F4 = 2;
+  const int i_hv = blockIdx.x;
+  const int i_n = blockIdx.y;
+  const int64_t i_layer = blockIdx.z;
+
+  const auto rd = [](IndexArg a, int idx) -> int {
+    if constexpr (WIDE_IDX) return pla::kda_mtp::checked_index(a, idx);
+    else return __ldg(static_cast<const int*>(a.data) + idx * a.stride);
+  };
+
+  const int slot = rd(slot_idx, i_n);
+  const int n_commit = rd(accept_lens, i_n);
+  if (slot <= null_block_id || n_commit <= 0 || slot >= replay.state_slots || n_commit > L) return;
+
+  const int record_row = (HAS_RINGS && replay.rings.data) ? pla::kda_mtp::checked_index(replay.rings, i_n) : slot;
+  if constexpr (HAS_RINGS) {
+    if (record_row < 0 || record_row >= replay.ring_rows) return;
+  }
+
+  const int i_h = (H == HV) ? i_hv : i_hv / (HV / H);
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5, lane = tid & 31;
+  const int v_local = tid / KGRPS, k_grp = tid % KGRPS;
+
+  __shared__ float s_kk[8 * DK];
+  __shared__ float s_dc[8 * DK];
+  __shared__ float s_v[8 * V];
+  __shared__ float s_beta[8];
+  __shared__ int s_track_step;
+  __shared__ float* s_track_base;
+
+  if constexpr (HAS_TRACK_ARG) {
+    if (tid == 0) {
+      const int st_slot = pla::kda_mtp::checked_index(track_idx, i_n);
+      const int st_step = pla::kda_mtp::checked_index(track_step, i_n);
+      if (st_slot > null_block_id && st_slot < replay.state_slots && st_step >= 0 && st_step < n_commit) {
+        s_track_step = st_step;
+        s_track_base = h0 + i_layer * stride_h_layer + (int64_t)st_slot * stride_h_slot + (int64_t)i_hv * V * DK;
+      } else {
+        s_track_step = -1;
+        s_track_base = nullptr;
+      }
+    }
+  }
+
+  const BF16* rawk_p = rawk + i_layer * stride_rawk_layer +
+      (int64_t)record_row * stride_rawk_slot + (int64_t)i_h * L * DK;
+  const BF16* rawv_p = rawv + i_layer * stride_rawv_layer +
+      (int64_t)record_row * stride_rawv_slot + (int64_t)i_hv * L * V;
+  const float* gk_p = gkc + i_layer * stride_gk_layer +
+      (int64_t)record_row * stride_gk_slot + (int64_t)i_hv * L * DK;
+  const float* beta_p = betac + i_layer * stride_beta_layer +
+      (int64_t)record_row * stride_beta_slot + (int64_t)i_hv * L;
+
+  for (int t = warp; t < n_commit; t += 8) {
+    const float2 key = PLA_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(rawk_p + (int64_t)t * DK)[lane]);
+    const float2 gate = reinterpret_cast<const float2*>(gk_p + (int64_t)t * DK)[lane];
+    const float norm = rsqrtf(warp_bfly_add(key.x * key.x + key.y * key.y, 32) + L2_EPS);
+    reinterpret_cast<float2*>(s_kk + t * DK)[lane] = make_float2(key.x * norm, key.y * norm);
+    reinterpret_cast<float2*>(s_dc + t * DK)[lane] = make_float2(__expf(gate.x), __expf(gate.y));
+    const uint2 vraw = reinterpret_cast<const uint2*>(rawv_p + (int64_t)t * V)[lane];
+    const float2 v0 = PLA_BF1622FLOAT2(*reinterpret_cast<const __ppu_bfloat162*>(&vraw.x));
+    const float2 v1 = PLA_BF1622FLOAT2(*reinterpret_cast<const __ppu_bfloat162*>(&vraw.y));
+    reinterpret_cast<float4*>(s_v + t * V)[lane] = make_float4(v0.x, v0.y, v1.x, v1.y);
+    if (!lane) s_beta[t] = beta_p[t];
+  }
+
+  float* p_h_row = h0 + i_layer * stride_h_layer + (int64_t)slot * stride_h_slot +
+                   (int64_t)i_hv * V * DK + (int64_t)v_local * DK;
+  float4 st[ROWS][F4];
+#pragma unroll
+  for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+    for (int i = 0; i < F4; ++i)
+      st[r][i] = reinterpret_cast<const float4*>(p_h_row + r * ROW_STEP * DK)[k_grp + KGRPS * i];
+  __syncthreads();
+
+  const int ts_local = HAS_TRACK_ARG ? s_track_step : -1;
+  auto do_step = [&](int t) __attribute__((always_inline)) {
+    const float4* sh_kk4 = reinterpret_cast<const float4*>(s_kk + t * DK);
+    const float4* sh_dc4 = reinterpret_cast<const float4*>(s_dc + t * DK);
+    float4 k4[F4];
+    float shk[ROWS] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int i = 0; i < F4; ++i) {
+      const int f4 = k_grp + KGRPS * i;
+      k4[i] = sh_kk4[f4];
+      const float4 d4 = sh_dc4[f4];
+#pragma unroll
+      for (int r = 0; r < ROWS; ++r) {
+        float4& s = st[r][i];
+        s.x *= d4.x; s.y *= d4.y; s.z *= d4.z; s.w *= d4.w;
+        shk[r] = fmaf(s.w, k4[i].w, fmaf(s.z, k4[i].z,
+                 fmaf(s.y, k4[i].y, fmaf(s.x, k4[i].x, shk[r]))));
+      }
+    }
+    const bool hi = (k_grp & 4) != 0;
+    float a = (hi ? shk[2] : shk[0]) + __shfl_xor_sync(0xffffffffu, hi ? shk[0] : shk[2], 4, 8);
+    float b = (hi ? shk[3] : shk[1]) + __shfl_xor_sync(0xffffffffu, hi ? shk[1] : shk[3], 4, 8);
+    const bool odd = (k_grp & 2) != 0;
+    float c = (odd ? b : a) + __shfl_xor_sync(0xffffffffu, odd ? a : b, 2, 8);
+    c += __shfl_xor_sync(0xffffffffu, c, 1, 8);
+    const float reduced_v = (s_v[t * V + v_local + (k_grp / 2) * ROW_STEP] - c) * s_beta[t];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+      const float vn = __shfl_sync(0xffffffffu, reduced_v, r * 2, 8);
+#pragma unroll
+      for (int i = 0; i < F4; ++i) {
+        float4& s = st[r][i];
+        s.x = fmaf(vn, k4[i].x, s.x); s.y = fmaf(vn, k4[i].y, s.y);
+        s.z = fmaf(vn, k4[i].z, s.z); s.w = fmaf(vn, k4[i].w, s.w);
+      }
+    }
+    if constexpr (HAS_TRACK_ARG) {
+      if (t == ts_local) {
+        float* p_tr = s_track_base + (int64_t)v_local * DK;
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+          for (int i = 0; i < F4; ++i)
+            reinterpret_cast<float4*>(p_tr + r * ROW_STEP * DK)[k_grp + KGRPS * i] = st[r][i];
+      }
+    }
+  };
+  if (n_commit == 6) {
+#pragma unroll
+    for (int t = 0; t < 6; ++t) do_step(t);
+  } else if (n_commit == 7) {
+#pragma unroll
+    for (int t = 0; t < 7; ++t) do_step(t);
+  } else if (n_commit == 5) {
+#pragma unroll
+    for (int t = 0; t < 5; ++t) do_step(t);
+  } else if (n_commit == 4) {
+#pragma unroll
+    for (int t = 0; t < 4; ++t) do_step(t);
+  } else {
+    for (int t = 0; t < n_commit; ++t) do_step(t);
+  }
+
+#pragma unroll
+  for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+    for (int i = 0; i < F4; ++i)
+      reinterpret_cast<float4*>(p_h_row + r * ROW_STEP * DK)[k_grp + KGRPS * i] = st[r][i];
+}
+
 }  // namespace
 
 namespace pla {
@@ -855,8 +1014,26 @@ bool launch_fold_typed(
       else
         launch(std::integral_constant<int, 2>{}, InlineRollback{*rollback});
     } else if (!stage) launch(std::integral_constant<int, 1>{});
-    else if (int64_t(B) * HV * layers >= 1024) launch(std::integral_constant<int, 4>{});
-    else launch(std::integral_constant<int, 2>{});
+    else if (int64_t(B) * HV * layers >= 1024) {
+      if constexpr (std::is_same_v<StateT, float>) {
+        if (V == 128 && L <= 8 && replay.state_aligned &&
+            rawv_s0 % 4 == 0 && rawv_s1 % 4 == 0 &&
+            reinterpret_cast<uintptr_t>(rawv) % 8 == 0 &&
+            HV <= 65535 && B <= 65535 && layers <= 65535) {
+          const dim3 fast_grid(HV, B, layers);
+          const bool has_rings = replay.rings.data != nullptr;
+          const bool wide_idx = slot_idx.wide || accept_lens.wide;
+#define PLA_DK64_FAST_CALL(TR, RG, WI)   fold_dk64_fast_kernel<TR, RG, WI><<<fast_grid, 256, 0, stream>>>(       static_cast<float*>(h0), static_cast<const BF16*>(rawv),       static_cast<const BF16*>(rawk), gk, beta, slot_idx, accept_lens,       track_idx, track_step, h0_s0, h0_s1, rawv_s0, rawv_s1, rawk_s0, rawk_s1,       gk_s0, gk_s1, beta_s0, beta_s1, num_k_heads, HV, L, null_block_id, replay)
+          if (!has_track && !has_rings && !wide_idx) PLA_DK64_FAST_CALL(false, false, false);
+          else if (has_track && !has_rings && !wide_idx) PLA_DK64_FAST_CALL(true, false, false);
+          else if (!has_track) PLA_DK64_FAST_CALL(false, true, true);
+          else PLA_DK64_FAST_CALL(true, true, true);
+#undef PLA_DK64_FAST_CALL
+          return true;
+        }
+      }
+      launch(std::integral_constant<int, 4>{});
+    } else launch(std::integral_constant<int, 2>{});
     return true;
   }
   // The staged layout is sized by the runtime L (host enforces 1..32, which
@@ -1074,10 +1251,13 @@ void launch_conv_scatter_typed(
   dim3 grid(reqs, layers, (dim + per_block - 1) / per_block);
   constexpr int elements = sizeof(uint4) / sizeof(T);
   const int64_t packed_gate = conv_packed_gate();
+  const bool inner_packed =
+      (src_s3 == KM1 && src_s4 == 1 && dst_s2 == KM1 && dst_s3 == 1) ||
+      (src_s3 == 1 && src_s4 == dim && dst_s2 == 1 && dst_s3 == dim);
   const bool packed = sizeof(T) == sizeof(BF16) && KM1 == 3 &&
       packed_gate >= 0 &&
       static_cast<int64_t>(reqs) * dim * layers >= packed_gate &&
-      src_s3 == KM1 && src_s4 == 1 && dst_s2 == KM1 && dst_s3 == 1 &&
+      inner_packed &&
       (static_cast<int64_t>(dim) * KM1) % elements == 0 &&
       src_s0 % elements == 0 && src_s1 % elements == 0 && src_s2 % elements == 0 &&
       dst_s0 % elements == 0 && dst_s1 % elements == 0 &&
