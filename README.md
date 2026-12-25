@@ -122,6 +122,20 @@ can reject invalid IDs before launch. Supply both `output_gate` and
 `norm_weight` to fuse gated RMSNorm. The optional `KDA_DECODE_IMPL=ref`
 supports DK128 only. See `tests/test_kda_decode_mega.py` for regression cases.
 
+### TC02 KDA verification with DK64 and DV128
+
+Use `pla.decode.kda.fused_recurrent_kda` with packed Q, K and raw decay
+`[1,T,H,64]`, V and output `[1,T,H,128]`, and raw beta `[1,T,H]`.
+Use one activation dtype (BF16 or FP16) and FP32 `A_log`, `dt_bias` and
+state `[slots,H,128,64]`. The state pool can have padding between slots.
+
+For vLLM, `cu_seqlens[N+1]` selects the active prefix of the slot table.
+Each request reads its accepted state and writes one state per draft token.
+Active requests must own disjoint slots. Four-column tables with at most
+65,535 active requests select the Verify-4 kernel for any local head count,
+with or without a gate lower bound. Other layouts use the general kernel.
+Check `pla.decode.kda.KDA_VERIFY_SUPPORTS_TC02_DK64` for API support.
+
 ### KDA prefill state precision
 
 TC02 KDA prefill retains an FP32 master state. BF16 inputs and BF16 MMA operands

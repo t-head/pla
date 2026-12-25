@@ -137,6 +137,79 @@ inline void sanity_token_rows(const pla::sanity::Context& c,
             name, " addressing exceeds the kernel's int32 offset domain");
 }
 
+inline void sanity_k_last_values(
+    const pla::sanity::Context& c, const torch::Tensor& q, const torch::Tensor& k,
+    const torch::Tensor& v, const torch::Tensor& state, const torch::Tensor& indices,
+    const torch::Tensor* cu, const torch::Tensor* accept, int64_t capacity,
+    bool is_sglang, bool disable_state_update, const torch::Tensor* cache_indices = nullptr,
+    const torch::Tensor* parent = nullptr, int64_t cache_requests = 0) {
+    if (!c.values_enabled()) return;
+    const int64_t B = indices.size(0), tokens = q.size(0) * q.size(1);
+    const int64_t state_width = v.size(2) * v.size(3) * k.size(3);
+    const bool table = indices.dim() == 2;
+    const bool cache_payload_used = cache_indices != nullptr;
+    std::vector<int64_t> lengths(B, k.size(1));
+    std::vector<int64_t> starts(B);
+    for (int64_t n=0; n<B; ++n) starts[n] = n*k.size(1);
+    if (cu) {
+        const auto offsets = c.integers(*cu);
+        c.check(offsets[0] == 0, "cu_seqlens must start at zero");
+        for (int64_t n=0; n<B; ++n) {
+            starts[n] = offsets[n];
+            c.check(offsets[n+1] >= offsets[n] && offsets[n+1] <= tokens,
+                    "cu_seqlens must be monotone within token storage");
+            lengths[n] = offsets[n+1] - offsets[n];
+            c.check(lengths[n] <= capacity, "sequence ", n,
+                    " length ", lengths[n], " exceeds capacity ", capacity);
+        }
+    }
+    const auto slots = c.integers(indices);
+    const auto accepted = accept ? c.integers(*accept) : std::vector<int64_t>();
+    const auto cache_slots = cache_payload_used ? c.integers(*cache_indices) : std::vector<int64_t>();
+    const auto parents = parent ? c.integers(*parent) : std::vector<int64_t>();
+    std::unordered_map<int64_t, int64_t> state_owner;
+    std::unordered_set<int64_t> cache_owner;
+    const int64_t columns = table ? indices.size(1) : 1;
+    for (int64_t n=0; n<B; ++n) {
+        if (lengths[n] == 0) continue;  // No accepted/slot/parent value is consumed.
+        // The kernel clamps nonpositive accepted counts to the first column.
+        const int64_t start = accept && accepted[n] > 0 ? accepted[n] - 1 : 0;
+        c.check(start < columns, "accepted count must select a logical slot column");
+        const int64_t slot = slots[n*columns+start];
+        if (is_sglang ? slot < 0 : slot <= 0) continue;
+        c.check(slot < state.size(0), "selected state slot exceeds pool capacity");
+        const auto claim = [&](int64_t id) {
+            const auto found = state_owner.emplace(id, n);
+            c.check(found.second || found.first->second == n,
+                    "different active requests alias a state read/write slot");
+        };
+        for (const auto& item : {std::make_pair(&q, "consumed q"), {&k, "consumed k"}, {&v, "consumed v"}})
+            c.finite(item.first->flatten(0, 1).narrow(0, starts[n], lengths[n]), item.second);
+        // Unused pool rows may intentionally be uninitialized.
+        c.finite(state.select(0, slot).flatten().narrow(0, 0, state_width), "selected initial_state_source");
+        if (!disable_state_update || table) claim(slot);
+        if (table) for (int64_t t=0; t<lengths[n]; ++t) {
+            const int64_t write_slot = slots[n*columns+t];
+            if (write_slot > 0) {
+                c.check(write_slot < state.size(0), "written state slot exceeds pool capacity");
+                claim(write_slot);
+            }
+        }
+        if (cache_payload_used) {
+            const int64_t id = cache_slots[n];
+            c.check(id < cache_requests, "intermediate cache index outside allocated requests");
+            if (id >= 0) c.check(cache_owner.insert(id).second, "active requests alias an intermediate cache row");
+            if (parent && id >= 0) for (int64_t t=1; t<lengths[n]; ++t) {
+                const int64_t p = parents[n*parent->size(1)+t];
+                c.check(p >= std::numeric_limits<int32_t>::min() && p < t,
+                        "parent must be a negative int32 mask or an already computed token");
+            }
+        }
+    }
+    // Gates permit saturating +/-Inf inputs (for example sigmoid(-Inf)=0).
+    // Unused token/pool padding and output-only buffers are never scanned.
+}
+
 inline void sanity_k_last_inputs(
     const torch::Tensor& A_log, const torch::Tensor& a, const torch::Tensor& dt_bias,
     float softplus_beta, float softplus_threshold,
@@ -301,68 +374,10 @@ inline void sanity_k_last_inputs(
                 parent->stride(0) <= std::numeric_limits<int>::max() && parent->stride(1) <= std::numeric_limits<int>::max(),
                 "parent table must be int32/int64 [B, >=token_capacity] with int32 strides");
     }
-    if (!c.values_enabled()) return;  // No D2H, scalar reads or reductions during capture.
-    std::vector<int64_t> lengths(B, k.size(1));
-    std::vector<int64_t> starts(B);
-    for (int64_t n=0; n<B; ++n) starts[n] = n*k.size(1);
-    if (cu) {
-        const auto offsets = c.integers(*cu);
-        c.check(offsets[0] == 0, "cu_seqlens must start at zero");
-        for (int64_t n=0; n<B; ++n) {
-            starts[n] = offsets[n];
-            lengths[n] = offsets[n+1]-offsets[n];
-            c.check(offsets[n] >= 0 && offsets[n+1] <= tokens && lengths[n] >= 0 && lengths[n] <= capacity,
-                    "cu_seqlens must be monotone within token storage; sequence ", n,
-                    " length ", lengths[n], " exceeds capacity ", capacity);
-        }
-    }
-    const auto slots = c.integers(*indices);
-    const auto accepted = accept ? c.integers(*accept) : std::vector<int64_t>();
-    const auto cache_slots = cache_payload_used ? c.integers(*cache_indices) : std::vector<int64_t>();
-    const auto parents = parent ? c.integers(*parent) : std::vector<int64_t>();
-    std::unordered_map<int64_t, int64_t> state_owner;
-    std::unordered_set<int64_t> cache_owner;
-    const int64_t columns = table ? indices->size(1) : 1;
-    for (int64_t n=0; n<B; ++n) {
-        if (lengths[n] == 0) continue;  // No accepted/slot/parent value is consumed.
-        // The kernel clamps nonpositive accepted counts to the first column.
-        // Evaluate subtraction in int64 so INT32_MIN cannot overflow here.
-        const int64_t start = accept ? std::max<int64_t>(accepted[n]-1, 0) : 0;
-        c.check(start < columns, "accepted count must select a logical slot column");
-        const int64_t slot = slots[n*columns+start];
-        if (is_sglang ? slot < 0 : slot <= 0) continue;
-        c.check(slot < state->size(0), "selected state slot exceeds pool capacity");
-        const auto claim = [&](int64_t id) {
-            const auto found = state_owner.emplace(id, n);
-            c.check(found.second || found.first->second == n,
-                    "different active requests alias a state read/write slot");
-        };
-        for (const auto& item : {std::make_pair(&q, "consumed q"), {&k, "consumed k"}, {&v, "consumed v"}})
-            c.finite(item.first->flatten(0, 1).narrow(0, starts[n], lengths[n]), item.second);
-        // The generated launcher always consumes initial state; check only the
-        // selected rows, since unused pool rows may intentionally be uninitialized.
-        c.finite(state->select(0, slot).flatten().narrow(0, 0, state_width), "selected initial_state_source");
-        if (!disable_state_update || table) claim(slot);
-        if (table) for (int64_t t=0; t<lengths[n]; ++t) {
-            const int64_t write_slot = slots[n*columns+t];
-            if (write_slot > 0) {
-                c.check(write_slot < state->size(0), "written state slot exceeds pool capacity");
-                claim(write_slot);
-            }
-        }
-        if (cache_payload_used) {
-            const int64_t id = cache_slots[n];
-            c.check(id < cache_requests, "intermediate cache index outside allocated requests");
-            if (id >= 0) c.check(cache_owner.insert(id).second, "active requests alias an intermediate cache row");
-            if (parent && id >= 0) for (int64_t t=1; t<lengths[n]; ++t) {
-                const int64_t p = parents[n*parent->size(1)+t];
-                c.check(p >= std::numeric_limits<int32_t>::min() && p < t,
-                        "parent must be a negative int32 mask or an already computed token");
-            }
-        }
-    }
-    // Gates permit saturating +/-Inf inputs (for example sigmoid(-Inf)=0).
-    // Unused token/pool padding and output-only buffers are never scanned.
+    sanity_k_last_values(c, q, k, v, *state, *indices, cu ? &*cu : nullptr, accept, capacity,
+                         is_sglang, disable_state_update,
+                         cache_payload_used ? &*cache_indices : nullptr,
+                         parent ? &*parent : nullptr, cache_requests);
 }
 
 inline void sanity_packed_inputs(
