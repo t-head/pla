@@ -2,6 +2,7 @@
 // TC02 KDA prefill with 64 key channels and 128 value channels.
 #include "launch.h"
 #include "prepare.cuh"
+#include "conv_prepare.cuh"
 #include "scan.cuh"
 
 namespace flashkda::dim64 {
@@ -128,5 +129,46 @@ int flashkda::launch_dim64(const ConditionedArguments& a, hggcStream_t stream,
     auto* slots = static_cast<Slot*>(workspace);
     if (enable_repair) launch_impl<true>(a, stream, slots, tiles);
     else launch_impl<false>(a, stream, slots, tiles);
+    return int(hggcGetLastError());
+}
+
+int flashkda::launch_dim64_conv(const ConditionedArguments& a_in,
+                                const Dim64ConvArguments& conv_in,
+                                hggcStream_t stream,
+                                void* workspace, int tiles) {
+    using namespace dim64;
+    if (!workspace || tiles <= 0 || a_in.sequences < 1 ||
+            !a_in.state_fp32 || a_in.lower_bound != -5.) return -1;
+    auto* slots = static_cast<Slot*>(workspace);
+    const size_t base_bytes = size_t(tiles) * size_t(a_in.heads) * Dim64TileBytes;
+    const size_t pfx_stride = ((size_t(a_in.sequences) + 1) * sizeof(int32_t) + 15) & ~size_t(15);
+    int32_t* prefix = nullptr;
+    if (a_in.cu && a_in.sequences > 2) {
+        prefix = reinterpret_cast<int32_t*>(reinterpret_cast<char*>(workspace) + base_bytes);
+        build_tile_prefix<<<1, 256, 0, stream>>>(a_in.cu, prefix, a_in.sequences);
+    }
+    const size_t v_conv_off = (base_bytes + pfx_stride + 127) & ~size_t(127);
+    void* v_conv_ptr = reinterpret_cast<char*>(workspace) + v_conv_off;
+
+    Dim64ConvArguments conv = conv_in;
+    conv.v_conv = v_conv_ptr;
+
+    ConditionedArguments a = a_in;
+    a.v = v_conv_ptr;
+    a.v_stride = int64_t(a.heads) * 128;
+
+    conv_prepare<<<dim3(tiles, a.heads), 128, 0, stream>>>(
+        a, conv, slots, tiles, prefix);
+
+    Arguments args{a, slots, tiles, prefix};
+    constexpr int ComputeUnits = 39;
+    const int64_t groups = int64_t(a.heads) * a.sequences;
+    if (groups >= ComputeUnits) {
+        scan_fast<64, false><<<dim3(2 * a.sequences, a.heads), Threads<64>, 0, stream>>>(args);
+    } else if (4 * groups >= ComputeUnits) {
+        scan_fast<32, false><<<dim3(4 * a.sequences, a.heads), Threads<32>, 0, stream>>>(args);
+    } else {
+        scan_fast<16, false><<<dim3(8 * a.sequences, a.heads), Threads<16>, 0, stream>>>(args);
+    }
     return int(hggcGetLastError());
 }
