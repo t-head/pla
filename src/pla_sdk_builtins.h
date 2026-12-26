@@ -23,6 +23,7 @@
 #define PLA_PIPE_COMMIT()          __hggc_pipeline_commit()
 #define PLA_PIPE_WAIT_PRIOR(n)     __hggc_pipeline_wait_prior(n)
 #define PLA_PIPE_MEMCPY_ASYNC(...) __hggc_pipeline_memcpy_async(__VA_ARGS__)
+#define PLA_MBARRIER_INIT(b, c)    __hggc_mbarrier_init(b, c)
 #else
 #define PLA_BF1622FLOAT2(...)      __bfloat1622float2(__VA_ARGS__)
 #define PLA_BF162FLOAT(...)        __bfloat162float(__VA_ARGS__)
@@ -34,6 +35,7 @@
 #define PLA_PIPE_COMMIT()          __pipeline_commit()
 #define PLA_PIPE_WAIT_PRIOR(n)     __pipeline_wait_prior(n)
 #define PLA_PIPE_MEMCPY_ASYNC(...) __pipeline_memcpy_async(__VA_ARGS__)
+#define PLA_MBARRIER_INIT(b, c)    __mbarrier_init(b, c)
 #endif
 
 // BF16 multiplication has the same SDK spelling on both releases.
