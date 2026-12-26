@@ -17,9 +17,11 @@ import argparse
 import ast
 import importlib
 import importlib.util
+import itertools
 import json
 import math
 from pathlib import Path
+import subprocess
 import sys
 import unittest
 
@@ -520,6 +522,612 @@ class DeviceTests(unittest.TestCase):
                     self.run_cursor(data, fold_every=fold_every)
                     self.assertEqual(int(data["write_pos"][0]), 5)
                     self.assertEqual(int(data["write_pos"][4]), 3)
+
+    def _step_fold_inputs(self, width, packed=True, *, lengths=None):
+        torch, device = self.torch, self.device
+
+        def full(shape, value=0, dtype=torch.bfloat16):
+            return torch.full(shape, value, dtype=dtype, device=device)
+
+        def idx(values):
+            return torch.tensor(values, device=device, dtype=torch.int32)
+
+        first, second = (width, width) if lengths is None else lengths
+        rows = first + second
+        q, k, v = full((rows, 80, 128)).split((16, 16, 48), dim=1)
+        if not packed:
+            q, k, v = (x.contiguous() for x in (q, k, v))
+        # Distinct unit directions exercise all K heads and both K64 strips.
+        axes = torch.eye(128, device=device)[::8]
+        q.copy_(axes * 4)
+        k.copy_(axes * 4)
+        v.fill_(1)
+        keys = full((2, 16, 16, 128), dtype=torch.float32)
+        keys[1, :, 15] = axes
+        d = full((2, 48, 16, 128), dtype=torch.float32)
+        d[1, :, 15] = 0.25
+        decays = full((2, 48, 5), dtype=torch.float32)
+        decays[1, :, 0] = 0.5
+        decays[1, :, 1] = 1
+        # Request 0 is padding. Request 1 folds ring slot 1 into state slot 0.
+        return dict(
+            q=q, k=k, v=v, a=full((rows, 48)), b=full((rows, 48)),
+            A_log=full((48,), dtype=torch.float32), dt_bias=full((48,)),
+            out=full((rows, 48, 128), -1), checkpoint=full((2, 48, 128, 128), 0.25),
+            d=d, keys=keys, gates=full((2, 48, 16), dtype=torch.float32),
+            offsets=idx([0, first, rows]), states=idx([-1, 0]), replay=idx([-1, 1]),
+            write=idx([0, 1]), base=idx([0, 15]), flush=idx([0, 1]).to(torch.int8),
+            decays=decays, scale=128 ** -0.5, spec_len=width,
+        )
+
+    def test_prepare_step_fold_decays(self):
+        prepare_step_fold_decays = self.api.prepare_step_fold_decays
+
+        t, device = self.torch, self.device
+        # Three layers cross the 128-thread tile. Only accepted records are finite.
+        gates = t.full((3, 7, 48, 16), float("nan"), device=device, dtype=t.float32)
+        decays = t.full((3, 7, 48, 5), -2., device=device, dtype=t.float32)
+        pending = t.full((9,), -2, device=device, dtype=t.int32)
+        slots = t.tensor([8, 3, 1, 7, 5, -1], device=device, dtype=t.int64)
+        rows = t.arange(6, device=device, dtype=t.int32).repeat_interleave(2)[::2]
+        counts = t.arange(7, device=device, dtype=t.int32)
+        counts[5:] = 1
+        base = t.full_like(counts, 15)
+        expected = decays.clone()
+        for n in range(1, 5):
+            g = -t.rand((3, 48, n), device=device)
+            # Keep one head adversarial and the other heads random.
+            g[:, 0, 0] = -(2**24)
+            g[:, 0, 1:] = -math.log(2)
+            for i in range(n):
+                gates[:, n, :, (15 + i) % 16] = g[..., i]
+            expected[:, n] = 0
+            for i in range(n + 1):
+                expected[:, n, :, i] = g[..., i:].sum(-1).exp()
+        args = (gates, decays, pending, slots, rows, counts, base)
+        if t.cuda.get_device_name(device) != "ZW-M890P":
+            with self.assertRaisesRegex(RuntimeError, "ZW-M890P"):
+                prepare_step_fold_decays(*args)
+            self.assertTrue(t.all(pending == -2))
+            self.assertTrue(t.all(decays == -2))
+            return
+        prepare_step_fold_decays(*args)
+        t.testing.assert_close(decays, expected, rtol=1e-6, atol=1e-7)
+        self.assertEqual(pending.tolist(), [-2, 2, -2, 1, -2, 4, -2, 3, -1])
+
+        graph = t.cuda.CUDAGraph()
+        with t.cuda.graph(graph):
+            prepare_step_fold_decays(*args)
+        counts[4] = 1
+        base[4] = 2
+        gates[:, 4, :, 2] = -0.5
+        graph.replay()
+        expected[:, 4] = 0
+        expected[:, 4, :, 0] = math.exp(-0.5)
+        expected[:, 4, :, 1] = 1
+        t.testing.assert_close(decays, expected, rtol=1e-6, atol=1e-7)
+
+        before = pending.clone()
+        prepare_step_fold_decays(gates, decays, pending, slots[:0], rows[:0], counts, base)
+        for bad in (decays[..., :4], decays.half(), gates):
+            with self.assertRaises(RuntimeError):
+                prepare_step_fold_decays(gates, bad, *args[2:])
+        with self.assertRaisesRegex(RuntimeError, "overlap"):
+            prepare_step_fold_decays(gates, decays, counts, *args[3:])
+        self.assertTrue(t.equal(pending, before))
+        t.testing.assert_close(decays, expected, rtol=1e-6, atol=1e-7)
+
+    def test_step_fold_unsupported_inputs_are_read_only(self):
+        torch = self.torch
+        t = self._step_fold_inputs(4, False)
+        before = {k: t[k].clone() for k in ("out", "checkpoint", "d", "keys", "gates")}
+        invalid = (
+            ("q", t["q"].new_empty(())), ("k", t["k"][:-1]), ("spec_len", 3),
+            ("q", t["q"][..., :64]), ("k", t["k"][..., :64]),
+            ("v", t["v"][..., :64]), ("q", t["q"][:, :8]),
+            ("k", t["k"][:, :8]), ("v", t["v"][:, :24]),
+            ("checkpoint", t["checkpoint"].transpose(-1, -2)),
+            ("checkpoint", t["checkpoint"].double()), ("d", t["d"][:, :, :8]),
+            ("keys", t["keys"].bfloat16()), ("decays", t["decays"][..., :4]),
+            ("decays", None), ("a", t["a"][:1].expand_as(t["a"])),
+            ("states", t["states"].long()), ("flush", t["flush"].cpu()),
+            ("dt_bias", t["dt_bias"].double()), ("dt_bias", t["dt_bias"][:-1]),
+            ("spec_len", 1), ("spec_len", 5),
+            ("projection_precision", "tf32"), ("projection_precision", "float16"),
+        )
+        for name, value in invalid:
+            with self.subTest(name=name, shape=getattr(value, "shape", value)):
+                self.assertFalse(self.api.try_step_fold_verify(**{**t, name: value}))
+        # Reject a consistent ring of the wrong capacity before any writes.
+        ring8 = dict(t)
+        for key in ("d", "keys", "gates"):
+            ring8[key] = t[key][:, :, :8].contiguous()
+        self.assertFalse(self.api.try_step_fold_verify(**ring8))
+        # A TP2 shard still has three V heads per K head.
+        tp2 = dict(t)
+        for key in ("q", "k", "v", "out", "a", "b", "checkpoint", "d", "keys", "gates", "decays"):
+            tp2[key] = t[key].chunk(2, dim=1)[0].contiguous()
+        for key in ("A_log", "dt_bias"):
+            tp2[key] = t[key][:24]
+        self.assertFalse(self.api.try_step_fold_verify(**tp2))
+        if torch.cuda.get_device_name() == "ZW-M890P":
+            with self.assertRaisesRegex(RuntimeError, "overlap"):
+                self.api.try_step_fold_verify(**{**t, "out": t["v"]})
+        for name, expected in before.items():
+            self.assertTrue(torch.equal(t[name], expected), name)
+
+    def test_step_fold_fixed_width(self):
+        torch = self.torch
+        if torch.cuda.get_device_name() != "ZW-M890P":
+            self.skipTest("requires M890P")
+        for width, packed in itertools.product((2, 3, 4), (False, True)):
+            with self.subTest(width=width, packed=packed):
+                fixed = self._step_fold_inputs(width, packed)
+                generic = self._step_fold_inputs(width, packed)
+                fixed["offsets"] = None
+                # An explicit fixed-width call must not accept a partial batch.
+                short = self._step_fold_inputs(width, packed, lengths=(width, 0))
+                short["offsets"] = None
+                self.assertFalse(self.api.try_step_fold_verify(**short))
+                self.assertTrue(torch.all(short["out"] == -1))
+                self.assertTrue(torch.all(short["checkpoint"] == 0.25))
+
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    self.assertTrue(self.api.try_step_fold_verify(**fixed))
+                # Same graph, first without a pending prefix, then with a fold.
+                for count in (0, 1):
+                    for case in (fixed, generic):
+                        case["write"][1] = case["flush"][1] = count
+                        case["base"][1] = 15
+                    graph.replay()
+                    self.assertTrue(self.api.try_step_fold_verify(**generic))
+                    for key in ("checkpoint", "out", "d", "keys", "gates"):
+                        self.assertTrue(torch.equal(fixed[key], generic[key]), key)
+                    self.assertTrue(torch.all(fixed["out"][:width] == 0))
+                    if count == 0:
+                        self.assertTrue(torch.all(fixed["checkpoint"] == 0.25))
+
+    def test_step_fold_packed_rows(self):
+        torch = self.torch
+        if torch.cuda.get_device_name() != "ZW-M890P":
+            self.skipTest("requires M890P")
+        for width, packed in itertools.product((2, 3, 4), (False, True)):
+            for lengths in ((1, width - 1), (1, 0), (0, 0)):
+                with self.subTest(width=width, packed=packed, lengths=lengths):
+                    t = self._step_fold_inputs(width, packed, lengths=lengths)
+                    padded = self._step_fold_inputs(width, packed)
+                    padded["offsets"].copy_(t["offsets"])
+                    # Both requests are live. Only the second has a pending fold.
+                    for case in (t, padded):
+                        case["states"][0], case["replay"][0] = 1, 0
+                        case["v"][1:].fill_(2)
+                    rows = sum(lengths)
+                    if not rows:
+                        for name in ("q", "k", "v", "a", "b", "out"):
+                            self.assertEqual(t[name].untyped_storage().nbytes(), 0, name)
+                    self.assertTrue(self.api.try_step_fold_verify(**padded))
+                    self.assertIs(self._verify_step_inputs(t), t["out"])
+                    self.assertTrue(torch.equal(t["out"], padded["out"][:rows]))
+                    for name in ("checkpoint", "d", "keys", "gates"):
+                        self.assertTrue(torch.equal(t[name], padded[name]), name)
+                    self.assertEqual(t["checkpoint"][0, 0, 0, 0].item(), 0.375)
+                    self.assertTrue(torch.all(t["checkpoint"][1] == 0.25))
+
+    def test_step_fold_cursor_and_empty_window(self):
+        torch = self.torch
+        if torch.cuda.get_device_name() != "ZW-M890P":
+            self.skipTest("requires M890P")
+        for width, dtype in itertools.product((2, 3, 4), (torch.bfloat16, torch.float16, torch.float32)):
+            with self.subTest(width=width, dtype=dtype):
+                t = self._step_fold_inputs(width)
+                h = t["checkpoint"] = t["checkpoint"].to(dtype)
+                pending = torch.full_like(t["write"], -1)
+                accepted = torch.zeros_like(t["write"])
+
+                def commit(n):
+                    accepted[1] = n
+                    self.api.commit_gdn_replayssm_spec(
+                        t["write"], t["base"], t["flush"], accepted, t["replay"], t["states"],
+                        max_cache_len=16, max_spec_len=width, fold_every_commit=True, null_block_id=-1)
+                    self.api.prepare_step_fold_decays(
+                        t["gates"][None], t["decays"][None], pending, t["states"],
+                        t["replay"], t["write"], t["base"])
+
+                self.assertTrue(self.api.try_step_fold_verify(**t))
+                commit(width)
+                self.assertEqual(t["base"][1].item(), 0)  # slot 15 wrapped
+                self.assertEqual(pending.tolist(), [1, -1])
+                self.assertEqual(t["write"][1].item(), width)
+                self.assertEqual(t["flush"][1].item(), 1)
+
+                # The same prefix must produce bitwise identical H with or without drafts.
+                control = dict(t)
+                for key in ("checkpoint", "d", "keys", "gates", "out"):
+                    control[key] = t[key].clone()
+                self.assertTrue(self.api.try_step_fold_verify(**control))
+                self.assertGreater(control["checkpoint"][0, 0, 0, 0].item(), 0.6)
+
+                # The live request starts at the end of storage and has no tokens.
+                t["offsets"][:2].add_(width)
+                t["out"].fill_(-1)
+                rings = [t[name] for name in ("d", "keys", "gates")]
+                before = [x.clone() for x in rings]
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    self.assertTrue(self.api.try_step_fold_verify(**t))
+                graph.replay()
+                self.assertTrue(torch.equal(h, control["checkpoint"]))
+                self.assertTrue(torch.all(h[1] == 0.25))
+                self.assertTrue(torch.all(t["out"][:width] == -1))
+                self.assertTrue(torch.all(t["out"][width:] == 0))  # padding only
+                for x, old in zip(rings, before):
+                    self.assertTrue(torch.equal(x, old))
+
+                commit(0)
+                self.assertEqual(pending.tolist(), [-1, -1])
+                self.assertEqual(t["write"][1].item(), 0)
+                self.assertEqual(t["flush"][1].item(), 0)
+                t["offsets"][:2].sub_(width)
+                graph.replay()
+                self.assertTrue(torch.equal(h, control["checkpoint"]))
+                self.assertTrue(torch.equal(t["out"], control["out"]))
+
+    def test_step_fold_rejects_invalid_cursors(self):
+        if self.torch.cuda.get_device_name() != "ZW-M890P":
+            self.skipTest("requires M890P")
+        # A device fault invalidates the CUDA context. Run each case in isolation.
+        for case in ("_step_fold_bad_count", "_step_fold_lazy_cursor", "_step_fold_bad_window",
+                     "_step_fold_bad_decay_count", "_step_fold_bad_decay_slot",
+                     "_step_fold_bad_decay_row"):
+            with self.subTest(case=case):
+                child = subprocess.run(
+                    [sys.executable, "-B", str(Path(__file__).resolve()), "--suite", "device",
+                     "--device", self.device, "--test", case],
+                    capture_output=True, text=True, timeout=180)
+                self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
+                reports = [json.loads(line) for line in child.stdout.splitlines()
+                           if line.startswith("{") and '"passed_test_methods"' in line]
+                self.assertEqual([r["passed_test_methods"] for r in reports], [1], child.stdout + child.stderr)
+
+    def _expect_step_fold_error(self, t):
+        self.torch.cuda.synchronize(self.device)
+        with self.assertRaises(RuntimeError):
+            self.api.try_step_fold_verify(**t)
+            self.torch.cuda.synchronize(self.device)
+
+    def _step_fold_bad_count(self):
+        t = self._step_fold_inputs(4)
+        t["write"][1] = 5
+        self._expect_step_fold_error(t)
+
+    def _step_fold_lazy_cursor(self):
+        t = self._step_fold_inputs(4)
+        t["flush"][1] = 0
+        self._expect_step_fold_error(t)
+
+    def _step_fold_bad_window(self):
+        t = self._step_fold_inputs(2)
+        t["offsets"][1] = 1  # Three live rows exceed the declared width.
+        self._expect_step_fold_error(t)
+
+    def _step_fold_bad_decay_count(self):
+        t = self._step_fold_inputs(4)
+        t["write"][1] = -1
+        self._expect_decay_error(t)
+
+    def _step_fold_bad_decay_slot(self):
+        t = self._step_fold_inputs(4)
+        # State 1 fits the checkpoint pool but not this pending-row map.
+        t["states"][1] = 1
+        self._expect_decay_error(t, slots=1)
+
+    def _step_fold_bad_decay_row(self):
+        t = self._step_fold_inputs(4)
+        t["replay"][1] = t["write"].numel()
+        self._expect_decay_error(t)
+
+    def _expect_decay_error(self, t, slots=2):
+        pending = t["write"].new_full((slots,), -1)
+        self.torch.cuda.synchronize(self.device)
+        with self.assertRaises(RuntimeError):
+            self.api.prepare_step_fold_decays(
+                t["gates"][None], t["decays"][None], pending, t["states"],
+                t["replay"], t["write"], t["base"])
+            self.torch.cuda.synchronize(self.device)
+
+    def test_step_fold_decay_after_large_gate(self):
+        torch = self.torch
+        if torch.cuda.get_device_name() != "ZW-M890P":
+            self.skipTest("requires M890P")
+        for width, dtype in itertools.product((2, 3, 4), (torch.bfloat16, torch.float16, torch.float32)):
+            with self.subTest(width=width, dtype=dtype):
+                t = self._step_fold_inputs(width)
+                h = t["checkpoint"] = t["checkpoint"].to(dtype)
+                t["write"].zero_()
+                t["flush"].zero_()
+                # The first gate erases old H. Each subsequent -log(2) vanishes
+                # if subtracted via rounded FP32 prefixes starting at -2**24.
+                t["a"][width] = 2**24
+                t["v"][width + 1:].zero_()
+                self.assertTrue(self.api.try_step_fold_verify(**t))
+                # Unit keys, beta = 1/2. After the first update each zero V
+                # halves the decayed state again, so H is quartered per token.
+                for j in range(width):
+                    value = 0.5 * 0.25**j
+                    update = t["d"][1, :, (15 + j) % 16]
+                    torch.testing.assert_close(update, torch.full_like(update, -value if j else value))
+                    out = t["out"][width + j]
+                    torch.testing.assert_close(out, torch.full_like(out, value * t["scale"]))
+
+                # Fold the accepted window across the ring boundary with no new drafts.
+                t["write"][1] = width
+                t["flush"][1] = 1
+                self.api.prepare_step_fold_decays(
+                    t["gates"][None], t["decays"][None], torch.full_like(t["write"], -1),
+                    t["states"], t["replay"], t["write"], t["base"])
+                t["offsets"][:2].add_(width)
+                self.assertTrue(self.api.try_step_fold_verify(**t))
+                axes = torch.eye(128, device=self.device)[::8].repeat_interleave(3, 0)
+                expected = value * axes[:, None, :]
+                torch.testing.assert_close(h[0].float(), expected.expand_as(h[0]))
+
+    def test_step_fold_checkpoint_precision(self):
+        torch = self.torch
+        self.assertFalse(self.api.supports_step_fold_state(torch.float64))
+        if torch.cuda.get_device_name() != "ZW-M890P":
+            self.skipTest("requires M890P")
+        # A BF16 round-trip loses these low bits, even for a decay-only fold.
+        for dtype, eps in ((torch.float16, 2.0 ** -11), (torch.float32, 2.0 ** -20)):
+            self.assertTrue(self.api.supports_step_fold_state(dtype))
+            for width in (2, 3, 4):
+                with self.subTest(dtype=dtype, width=width):
+                    t = self._step_fold_inputs(width)
+                    h = t["checkpoint"] = t["checkpoint"].to(dtype)
+                    h[0].fill_(0.25 + eps)
+                    t["d"].zero_()
+                    t["projection_precision"] = "bf16" if dtype == torch.float16 else "tf32"
+                    self.assertTrue(self.api.try_step_fold_verify(**t))
+                    self.assertTrue(torch.all(h[0] == (0.25 + eps) * 0.5))
+                    self.assertTrue(torch.all(h[1] == 0.25))
+                    expected = h.clone()
+                    t["write"].zero_()
+                    t["flush"].zero_()
+                    self.assertTrue(self.api.try_step_fold_verify(**t))
+                    self.assertTrue(torch.equal(h, expected))
+
+    def _verify_step_inputs(self, t, precision="ieee", *, fold=True):
+        return self.api.gdn_replayssm_spec_decode(
+            t["q"], t["k"], t["v"], t["a"], t["b"], t["A_log"], t["dt_bias"],
+            t["checkpoint"], t["d"], t["keys"], t["gates"], None, None, None,
+            t["out"], t["offsets"], t["states"], t["replay"], t["write"],
+            t["base"], t["flush"], 16, t["spec_len"], launch_mode="verify",
+            null_block_id=-1, fold_decays=t["decays"] if fold else None, dot_precision=precision,
+        )
+
+    def test_step_fold_bias_and_softplus_tail(self):
+        torch = self.torch
+        if torch.cuda.get_device_name() != "ZW-M890P":
+            self.skipTest("requires M890P")
+        for dtype, bias in ((torch.bfloat16, 1.0), (torch.float32, 1.0 + 2**-10)):
+            # The FP32 offset disappears if bias is loaded through BF16.
+            t = self._step_fold_inputs(2)
+            t["dt_bias"] = t["dt_bias"].to(dtype).fill_(bias)
+            t["write"].zero_()
+            t["flush"].zero_()
+            t["a"].fill_(-21)
+            t["A_log"].fill_(20)
+            expected = -math.exp(20) * math.log1p(math.exp(-21 + bias))
+            # The same FP32 bias must work with or without fold_decays.
+            modes = (False, True) if dtype == torch.float32 else (True,)
+            for fold in modes:
+                with self.subTest(dtype=dtype, fold=fold):
+                    t["gates"].zero_()
+                    self._verify_step_inputs(t, fold=fold)
+                    gate = t["gates"][1, :, 15]
+                    torch.testing.assert_close(gate, torch.full_like(gate, expected), atol=1e-6, rtol=1e-5)
+
+    def test_step_fold_projection_cancellation(self):
+        torch = self.torch
+        if torch.cuda.get_device_name() != "ZW-M890P":
+            self.skipTest("requires M890P")
+        t = self._step_fold_inputs(2)
+        for name in ("write", "flush", "v", "q", "k"):
+            t[name].zero_()
+        t["q"][..., :2] = 1
+        t["k"][..., 2] = 1
+        # Orthogonal K leaves (x - y) / 32 after the first gate. Two BF16
+        # parts represent 1056800 exactly but lose the extra 0.125.
+        for dtype, y, diff, modes in (
+            (torch.float16, 1, 2**-10, (("ieee", 2**-15), ("tf32", 2**-15), ("bf16", 0))),
+            (torch.float32, 1056800, 0.125, (("ieee", 2**-8), ("tf32", 0))),
+        ):
+            h = t["checkpoint"].to(dtype).zero_()
+            h[0, :, :, 0] = y + diff
+            h[0, :, :, 1] = -y
+            t["checkpoint"] = h.clone()
+            for precision, expected in modes:
+                with self.subTest(dtype=dtype, precision=precision):
+                    t["out"].fill_(-1)
+                    self._verify_step_inputs(t, precision)
+                    self.assertTrue(torch.all(t["out"][2] == expected))
+                    self.assertTrue(torch.equal(t["checkpoint"], h))
+
+    STEP_FOLD_MODES = (("bfloat16", "ieee"), ("float16", "ieee"), ("float16", "bf16"),
+                       ("float32", "ieee"), ("float32", "tf32"))
+
+    def test_step_fold_weighted_delta_cancellation(self):
+        torch = self.torch
+        if torch.cuda.get_device_name() != "ZW-M890P":
+            self.skipTest("requires M890P")
+        # Two accepted records wrap from 15 to 0. The first cancels H in
+        # exact arithmetic, exposing the rounding of the weighted D.
+        t = self._step_fold_inputs(2, lengths=(0, 0))
+        t["write"][1] = 2
+        t["keys"].zero_()
+        t["keys"][1, :, 15, 0] = 1
+        t["d"][1, :, 15] = 1
+        t["gates"][1, :, 0] = -0.1
+        self.api.prepare_step_fold_decays(
+            t["gates"][None], t["decays"][None], torch.full_like(t["write"], -1),
+            t["states"], t["replay"], t["write"], t["base"])
+        # HLM rounds the weighted update to two BF16 parts before the dot.
+        alpha, scaled = t["decays"][1, :, :2].unbind(-1)
+        hi = scaled.bfloat16().float()
+        lo = (scaled - hi).bfloat16().float()
+        for dtype, precision in self.STEP_FOLD_MODES:
+            with self.subTest(dtype=dtype, precision=precision):
+                h = t["checkpoint"] = t["checkpoint"].to(getattr(torch, dtype)).zero_()
+                h[0, :, :, 0] = -1
+                expected = torch.zeros_like(h)
+                expected[0, :, :, 0] = (hi + lo - alpha)[:, None]
+                self._verify_step_inputs(t, precision)
+                torch.testing.assert_close(h, expected, rtol=0, atol=0)
+
+    def _step_fold_reference(self, data, precision):
+        """Fold only accepted records, then verify by independent FP64 recurrence."""
+        torch, c = self.torch, data["case"]
+        kw = decode_kwargs(data)
+        heads = torch.arange(c.HV, device=self.device) // (c.HV // c.H)
+
+        def tf32(x):
+            return (x.float().contiguous().view(torch.int32) & -8192).view(torch.float32)
+
+        for row in range(c.B):
+            slot, ring = int(kw["ssm_state_indices"][row]), int(kw["replay_indices"][row])
+            h = kw["checkpoint_state"][slot]
+            h.copy_(history_state(data, 0, row))
+            # Reduced projection changes the live window only, never the stored H or K.
+            state = h
+            if precision == "bf16":
+                state = h.bfloat16()
+            elif precision == "tf32":
+                state = tf32(h)
+            pos = int(kw["cache_base"][ring] + kw["write_pos"][ring])
+            start, end = kw["query_start_loc"][row:row + 2].tolist()
+            for j, token in enumerate(range(start, end)):
+                p = (pos + j) % c.L
+                q = normalized(kw["q"][token].float()) * c.K**-0.5
+                k = normalized(kw["k"][token].float())
+                kw["k_cache"][ring, :, p].copy_(k)
+                if precision == "tf32":
+                    q, k = tf32(q), tf32(k)
+                elif h.dtype != torch.float32:
+                    q = q.bfloat16()
+                x = kw["a"][token].double() + kw["dt_bias"].double()
+                g = -kw["A_log"].double().exp() * torch.nn.functional.softplus(x)
+                beta = kw["b"][token].double().sigmoid()
+                state, d = recurrent_step(state, k[heads], kw["v"][token], g, beta)
+                kw["out"][token].copy_((state * q[heads, None, :]).sum(-1))
+                kw["d_cache"][ring, :, p].copy_(d)
+                kw["g_cache"][ring, :, p].copy_(g)
+
+    def _run_dense_step_fold(self, width, dtype, precision, lengths):
+        torch = self.torch
+        c = Case(B=5, H=16, HV=48, T=width, K=128, V=128, layers=1, history=0)
+        data = make_case(c, state_dtype=dtype, device=self.device, seed=150 + width,
+                         strided=False, residual=False, tight_pool=True, lengths=lengths)
+        data["checkpoint_state"].mul_(0.05)
+        for name in ("d_cache", "k_cache"):
+            data[name] = data[name].float()
+        # Distinct state and replay permutations, 0..4 pending records, wrap at 15.
+        counts = torch.arange(c.B, device=self.device, dtype=torch.int32)
+        data["write_pos"][1:] = counts
+        data["is_flush"][1:] = counts > 0
+        data["cache_base"].fill_(c.L - 1)
+        ref = clone_tree(data)
+        pending = torch.full_like(data["write_pos"], -1)
+        decays = data["g_cache"].new_zeros((*data["g_cache"].shape[:-1], 5))
+        kw = decode_kwargs(data)
+        window_sizes = kw["query_start_loc"].diff()
+        if lengths is None:
+            kw["query_start_loc"] = None
+        for step in range(4):
+            self.api.prepare_step_fold_decays(
+                data["g_cache"], decays, pending, kw["ssm_state_indices"],
+                kw["replay_indices"], kw["write_pos"], kw["cache_base"])
+            out = self.api.gdn_replayssm_spec_decode(
+                **kw, fold_decays=decays[0], dot_precision=precision)
+            self.assertIs(out, kw["out"])
+            self._step_fold_reference(ref, precision)
+            self.assert_close(data["checkpoint_state"], ref["checkpoint_state"], dtype)
+            self.assert_close(data["out"], ref["out"], c.dtype, "output")
+            self.assert_close(data["d_cache"], ref["d_cache"], "float32")
+            for name in ("k_cache", "g_cache"):
+                torch.testing.assert_close(data[name], ref[name])
+
+            accepted = torch.minimum((counts + step) % (width + 1), window_sizes)
+            data["accept_lens"].copy_(accepted)
+            ref["accept_lens"].copy_(accepted)
+            self.api.commit_gdn_replayssm_spec(**cursor_kwargs(data, fold_every=True))
+            oracle_cursor(ref, fold_every=True)
+            for name in ("write_pos", "cache_base", "is_flush"):
+                self.assertTrue(torch.equal(data[name], ref[name]), name)
+            # Change the draft every round without feeding device results into the oracle.
+            for name in ("q", "k", "v", "a", "b"):
+                ref[name] = ref[name].roll(1, dims=1)
+                data[name].copy_(ref[name])
+
+    def test_step_fold_dense_recurrence(self):
+        if self.torch.cuda.get_device_name() != "ZW-M890P":
+            self.skipTest("requires M890P")
+        for width, (dtype, precision) in itertools.product((2, 3, 4), self.STEP_FOLD_MODES):
+            # Empty requests 1 and 4 start with two and zero pending records.
+            for lengths in (None, (width, 0, 1, width - 1, 0)):
+                with self.subTest(width=width, dtype=dtype, precision=precision, lengths=lengths):
+                    self._run_dense_step_fold(width, dtype, precision, lengths)
+
+    def test_step_fold_and_linear_verify(self):
+        torch = self.torch
+        if torch.cuda.get_device_name() != "ZW-M890P":
+            self.assertFalse(self.api.try_step_fold_verify(**self._step_fold_inputs(4, True)))
+            return
+
+        for width in (2, 3, 4):
+            for dtype, packed in itertools.product(
+                (torch.bfloat16, torch.float16, torch.float32), (False, True)
+            ):
+                with self.subTest(width=width, packed=packed, dtype=dtype):
+                    t = self._step_fold_inputs(width, packed)
+                    t["checkpoint"] = t["checkpoint"].to(dtype)
+
+                    def verify():
+                        if not packed:
+                            self.assertTrue(self.api.try_step_fold_verify(**t))
+                            return t["out"]
+                        return self._verify_step_inputs(t)
+
+                    self.assertIs(verify(), t["out"])
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        verify()
+                    t["checkpoint"].fill_(0.25)
+                    t["out"].fill_(-1)
+                    graph.replay()
+                    torch.cuda.synchronize()
+                    self.assertEqual(t["out"][:width].count_nonzero().item(), 0)
+                    # H' = 0.5 H + d k^T. Current drafts must not enter H'.
+                    axes = torch.eye(128, device=self.device)[::8]
+                    expected = 0.125 + 0.25 * axes.repeat_interleave(3, 0)[:, None, :]
+                    h = t["checkpoint"]
+                    self.assertTrue(torch.equal(h[0].float(), expected.expand_as(h[0])))
+                    self.assertTrue(torch.all(h[1] == 0.25))
+                    # Reference recurrence along each head's single active axis.
+                    # Both exp(g) and beta equal 1/2. Slot 15 wraps to zero.
+                    value = 0.375
+                    for j in range(width):
+                        delta = 0.5 * (1 - 0.5 * value)
+                        value = 0.5 * value + delta
+                        torch.testing.assert_close(t["d"][1, :, j], torch.full_like(
+                            t["d"][1, :, j], delta), rtol=1e-5, atol=1e-6)
+                        torch.testing.assert_close(t["keys"][1, :, j], axes)
+                        torch.testing.assert_close(t["gates"][1, :, j], torch.full_like(
+                            t["gates"][1, :, j], -math.log(2)))
+                        out = t["out"][width + j]
+                        torch.testing.assert_close(out, torch.full_like(out, value * t["scale"]),
+                                                   rtol=0.008, atol=0)
+                    self.assertTrue(torch.all(t["d"][1, :, 15] == 0.25))
+                    self.assertTrue(torch.equal(t["write"], t["write"].new_tensor([0, 1])))
 
     def test_pr_minimum_ring_verify_fold_and_graph(self):
         t = self.torch

@@ -332,6 +332,30 @@ from `pla.decode.gdn_replayssm` when managing replay mappings and history
 directly. The SGLang adapter exposes `gdn_replayssm_spec_decode`,
 `commit_gdn_replayssm_spec`, and `commit_gdn_replayssm_circular`.
 
+On PPU1.5, `pla.decode.gdn_replayssm_sglang.try_step_fold_verify` folds the previous
+accepted prefix into the checkpoint and verifies the current draft in one
+kernel, even if the current window is empty. The Qwen3.8-Flash-Next
+attention TP1 layout has 16 Q/K heads, 48 V heads, and K = V = 128.
+MTP112, MTP213, and MTP314 use 2, 3, and 4 positions per request, respectively.
+The kernel uses an FP32 D/K/g ring of length 16 and supports BF16, FP16, and
+FP32 checkpoints. Unsupported devices and layouts return `False` before launch.
+
+After sampling, call `commit_gdn_replayssm_spec` once with `max_cache_len=16`,
+`max_spec_len` set to the draft width, `fold_every_commit=True` and
+`null_block_id=-1` (slot 0 is valid). Then call `prepare_step_fold_decays`
+once for all layers. For the next `gdn_replayssm_spec_decode`, pass each
+layer's FP32 `fold_decays [replay_slots, 48, 5]`, `launch_mode="verify"`,
+`null_block_id=-1`, Q/K normalization enabled and no raw caches. The adapter
+raises on unsupported inputs. For FP16 checkpoints, set `dot_precision="bf16"`
+to opt into BF16 projection during Step Fold. The default preserves FP16
+precision. Both modes store the checkpoint in FP16.
+
+Accepted tokens remain in the replay ring until a later VERIFY folds them into
+the checkpoint. Before a request leaves decoding or its checkpoint is cached,
+materialize the pending prefix for all layers (an empty-window VERIFY can do
+this), and finish the corresponding cursor metadata so it is not folded twice.
+Only then clear its `pending_rows` entry to `-1` and release or reuse the ring.
+
 The HLM adapter exposes `fused_recurrent_gated_delta_rule_cached_replay_update`
 and `commit_gdn_cached_replay_history_layers` in
 `pla.decode.gdn_replayssm_hlm`. Cached verification takes Q/K in `[B, T, H, K]`,
