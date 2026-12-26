@@ -9,8 +9,8 @@
 
 namespace flashkda::conditioned {
 
-// Risk tiles reuse the ordinary workspace and pipeline stage. Unflagged tiles
-// retain the original image. The flag remains outside this packed prefix.
+// Selected heads reuse the ordinary workspace for every tile. The flag
+// remains outside this packed prefix.
 struct alignas(16) MmaRepairTile {
     BF16 key[16 * 128];
     float cumulative[16 * 128];
@@ -22,14 +22,11 @@ struct alignas(16) MmaRepairTile {
 inline constexpr int MmaRepairReady = 4;
 static_assert(sizeof(MmaRepairTile) <= WS_OFF_CONDITION_U * sizeof(BF16));
 
-// The FP32 block kernel has a larger register footprint. Amortize its safe-tile
-// overhead using actual risk work, independently of model and tensor dimensions.
-// Sparse heads retain the original resident kernel and precision repair.
 __device__ __forceinline__ bool mma_repair_selected(
     const ConditionedArguments& a, const int32_t* counts, int seq, int head) {
     const int begin = a.cu ? a.cu[seq] : seq * (a.tokens / a.sequences);
     const int end = a.cu ? a.cu[seq + 1] : (seq + 1) * (a.tokens / a.sequences);
-    return dense_mma_repair(int64_t(end) - begin, counts[seq * a.heads + head]);
+    return use_mma_repair(a, int64_t(end) - begin, counts[seq * a.heads + head]);
 }
 
 template <class Fragment>

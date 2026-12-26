@@ -71,6 +71,102 @@ def _assert_relative(actual, expected, dims):
     assert torch.all(error < .025), error
 
 
+@pytest.mark.parametrize("storage", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("tokens", [64, 257])
+def test_serial_repair_graph_rechecks_state_and_keys(monkeypatch, tokens, storage):
+    """A zero column may carry state after a slot change or an earlier write."""
+    monkeypatch.setenv("PLA_FLASHKDA_CP", "0")
+    torch.manual_seed(61207)
+    heads = 4
+    columns = (0, 39, 68, 127)
+    packed = torch.randn(tokens, 3, heads, 128, dtype=torch.bfloat16) * .125
+    packed[:, 1, :, columns] = 0
+    gate = torch.zeros(tokens, heads, 128, dtype=torch.bfloat16)
+    gate[..., columns] = -12.
+    decay = (-5 * gate.double().sigmoid()).exp()
+    initial = (torch.randn(3, heads, 128, 128) * .05).to(storage)
+    initial[..., columns] = 0
+    initial[2, :, 7::8, 68] = 1.
+
+    q, k, v = packed.cuda().unbind(1)
+    out = torch.empty_like(gate, device="cuda")
+    pool = initial.cuda()
+    index = torch.tensor([1], device="cuda", dtype=torch.int32)
+    cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
+    g = gate.cuda()
+    beta = torch.zeros(tokens, heads, device="cuda", dtype=q.dtype)
+    alog = torch.zeros(heads, device="cuda")
+    bias = torch.zeros(heads, 128, device="cuda")
+
+    def call():
+        flashkda_fwd(q, k, v, g, beta, alog, bias, out, state_pool=pool,
+                     state_indices=index, cu_seqlens=cu, raw_cu_seqlens=(0, tokens))
+
+    call()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        call()
+    for slot, write in ((1, None), (2, None), (1, 0), (1, 18), (1, None)):
+        pool.copy_(initial)
+        index.fill_(slot)
+        keys = packed[:, 1].clone()
+        if write is not None:
+            keys[write, :, 68] = 1.
+        k.copy_(keys)
+        graph.replay()
+        query, key = _normalize_qk(packed[:, 0], keys)
+        expected_out, expected_state = _reference(
+            query, key, packed[:, 2].double(), initial[slot:slot + 1], [0, tokens], decay)
+        result = pool.cpu()
+        _assert_relative(out.cpu().double(), expected_out, (0, 2))
+        _assert_relative(result[slot:slot + 1].double(), expected_state, (2, 3))
+        assert torch.equal(result[:slot], initial[:slot])
+        assert torch.equal(result[slot + 1:], initial[slot + 1:])
+        if write is None and slot == 1:
+            assert not result[slot, :, :, columns].count_nonzero()
+
+
+@pytest.mark.parametrize("tokens, heads", [(256, 4), (32, 48), (32, 64)])
+def test_serial_repair_output_cancellation(monkeypatch, tokens, heads):
+    """An unused weakly decaying column can coexist with active cancellation."""
+    monkeypatch.setenv("PLA_FLASHKDA_CP", "0")
+    packed = torch.zeros(tokens, 3, heads, 128, dtype=torch.bfloat16)
+    q, k, v = packed.unbind(1)
+    q[..., 4] = 1.
+    q[1, :, 4] = 0.
+    q[1, :, 0] = 1.
+    k[..., 7] = 1.
+    k[::16] = 0.
+    k[::16, :, 0] = 1.
+    k[1::16] = 0.
+    k[1::16, :, :4] = .5
+    k[2] = 0.
+    k[2, :, 4] = 1.
+    gate = torch.full_like(q, -3.)
+    gate[..., 17] = -10.
+    decay = (-5 * gate.double().sigmoid()).exp()
+    # At token 1 the carried projection is d. The update contributes
+    # (v - d/2)/4, so choose v near -3.5*d to nearly cancel the carry.
+    v[0] = 2.
+    offsets = torch.arange(heads).remainder(4) - 2
+    v[1] = -3.5 * decay[1, :, :1] + offsets[:, None] / 128
+    # Distinguish every value row across warp and CTA boundaries.
+    v[2] = torch.arange(1, 129) / 32768
+    initial = torch.zeros(1, heads, 128, 128)
+    expected_out, expected_state = _reference(
+        *_normalize_qk(q, k), v.double(), initial, [0, tokens], decay)
+    out = torch.empty_like(gate, device="cuda")
+    final = torch.empty_like(initial, device="cuda")
+    flashkda_fwd(*packed.cuda().unbind(1), gate.cuda(),
+                 torch.zeros(tokens, heads, device="cuda", dtype=q.dtype),
+                 torch.zeros(heads, device="cuda"), torch.zeros(heads, 128, device="cuda"),
+                 out, initial_state=initial.cuda(), final_state=final,
+                 cu_seqlens=torch.tensor([0, tokens], device="cuda", dtype=torch.int32),
+                 raw_cu_seqlens=(0, tokens))
+    _assert_relative(out.cpu().double(), expected_out, (0, 2))
+    torch.testing.assert_close(final.cpu().double(), expected_state, rtol=.025, atol=1e-8)
+
+
 def test_native_resident_precision_selector_is_removed():
     from pla.prefill.flashkdapro import _C
 
@@ -148,6 +244,58 @@ def test_untracked_graph_reclassifies_saturated_beta(storage, lengths, monkeypat
         expected_out, expected_state = _reference(query, key, values, initial_cpu, offsets, decay, weight)
         _assert_relative(out.cpu().double(), expected_out, (0, 2))
         _assert_relative(final.cpu().double(), expected_state, (2, 3))
+
+
+@pytest.mark.parametrize("raw_gate", [-2., -11.5])
+def test_whole_head_repair_graph_single_flag(monkeypatch, raw_gate):
+    """One flag and many flags must select the same full-head repair."""
+    monkeypatch.setenv("PLA_FLASHKDA_CP", "2")
+    torch.manual_seed(61225)
+    tokens, heads = 8193, 12
+    packed = torch.randn(tokens, 3, heads, 128, dtype=torch.bfloat16) * .125
+    # Changing beta on a zero key raises a flag without changing the update.
+    # Leave the first key pair of each tile intact for the structural check.
+    packed[2::16, 1, 0] = 0
+    q, k, v = packed.cuda().unbind(1)
+    gate = torch.full((tokens, heads, 128), raw_gate, device="cuda", dtype=q.dtype)
+    beta = torch.zeros(tokens, heads, device="cuda", dtype=q.dtype)
+    alog = torch.zeros(heads, device="cuda")
+    bias = torch.zeros(heads, 128, device="cuda")
+    initial = torch.randn(1, heads, 128, 128) * .05
+    state = initial.cuda()
+    out = torch.empty_like(gate)
+    cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
+
+    def call():
+        flashkda_fwd(q, k, v, gate, beta, alog, bias, out, initial_state=state,
+                     final_state=state, cu_seqlens=cu, raw_cu_seqlens=(0, tokens))
+
+    call()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        call()
+
+    def replay(flags):
+        state.copy_(initial)
+        beta.zero_()
+        beta[2::16, 0][:flags] = 100.
+        graph.replay()
+        return out.clone(), state.clone()
+
+    ordinary = replay(0)
+    single = replay(1)
+    dense = replay(32)
+    for normal, repaired, many, reset in zip(ordinary, single, dense, replay(0)):
+        assert torch.equal(normal, reset)
+        assert torch.equal(normal[:, 1:], repaired[:, 1:])
+        assert torch.equal(repaired, many)
+
+    query, key = _normalize_qk(packed[:, 0, :1], packed[:, 1, :1])
+    decay = (-5 * torch.tensor(raw_gate, dtype=torch.float64).sigmoid()).exp()
+    expected_out, expected_state = _reference(
+        query, key, packed[:, 2, :1].double(), initial[:, :1], [0, tokens], decay)
+    _assert_relative(single[0][:, :1].cpu().double(), expected_out, (0, 2))
+    _assert_relative(single[1][:, :1].cpu().double(), expected_state, (2, 3))
 
 
 @pytest.mark.parametrize("tokens", [4097, 8195])
