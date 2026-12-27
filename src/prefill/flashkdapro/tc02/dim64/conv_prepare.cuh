@@ -1,5 +1,7 @@
 // Copyright (c) 2022-2026 T-Head (Shanghai) Semiconductor Co., Ltd.
-// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 MoonshotAI
+// SPDX-License-Identifier: BSD-3-Clause AND MIT
+// Adapted from FlashKDA (prepare.cuh).
 // Fused split-(qk, v) causal_conv1d (W=4, no bias, SiLU) + TC02 DK=64 prepare.
 // 128 threads (4 warps: Q, K, V_lo, V_hi), BT=16, 14.3 KB SMEM -> 4 CTAs/CU.
 

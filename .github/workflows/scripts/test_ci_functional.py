@@ -30,9 +30,9 @@ class FunctionalCITests(unittest.TestCase):
 
     def test_inventory_matches_checkin_counts_and_assets(self):
         selected = cases()
-        self.assertEqual(Counter(case.phase for case in selected), {"decode": 38, "prefill": 30})
-        self.assertEqual(len({case.name for case in selected}), 68)
-        for board, prefill_count in (("OAM-810E", 25), ("ZW-M890P", 28)):
+        self.assertEqual(Counter(case.phase for case in selected), {"decode": 38, "prefill": 31})
+        self.assertEqual(len({case.name for case in selected}), 69)
+        for board, prefill_count in (("OAM-810E", 25), ("ZW-M890P", 29)):
             self.assertEqual(Counter(case.phase for case in cases(board)),
                              {"decode": 38, "prefill": prefill_count})
         runner.validate_inventory(selected)
@@ -50,6 +50,10 @@ class FunctionalCITests(unittest.TestCase):
         self.assertEqual((case.phase, case.report, case.argv),
                          ("prefill", "pytest", ("test_kda_prefill_tc02.py",)))
         self.assertEqual(case.boards, ("ZW-M890P",))
+        conv = next(case for case in cases() if case.name == "kda-prefill-tc02-conv")
+        self.assertEqual((conv.phase, conv.report, conv.argv),
+                         ("prefill", "pytest", ("test_kda_prefill_tc02_conv_fwd.py",)))
+        self.assertEqual(conv.boards, ("ZW-M890P",))
 
     def test_gdn_replay_uses_one_extension_and_exercises_each_api(self):
         self.assertEqual({path for path in runner.EXTENSION_DIRS if path.startswith("pla/decode/gdn_replayssm")},

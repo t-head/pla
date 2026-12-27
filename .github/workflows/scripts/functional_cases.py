@@ -187,4 +187,6 @@ def cases(board=None):
             2400, "jsonl", lists=model_lists("prefill", "kda"), sample_rows=2))
     result.append(Case("kda-prefill-tc02", "prefill",
                        ("test_kda_prefill_tc02.py",), 1800, "pytest", boards=("ZW-M890P",)))
+    result.append(Case("kda-prefill-tc02-conv", "prefill",
+                       ("test_kda_prefill_tc02_conv_fwd.py",), 600, "pytest", boards=("ZW-M890P",)))
     return [case for case in result if board is None or board in case.boards]

@@ -238,11 +238,20 @@ def flashkda_fwd(
         )
         cu32 = None
         if cu_seqlens is not None:
-            cu32 = (
-                cu_seqlens.to(torch.int32).contiguous()
-                if cu_seqlens.dtype == torch.int64
-                else cu_seqlens.contiguous()
-            )
+            if cu_seqlens.dtype not in (torch.int32, torch.int64):
+                raise ValueError("cu_seqlens must be int32 or int64")
+            if cu_seqlens.dtype == torch.int64:
+                if not _sanity.capturing(g):
+                    i32 = torch.iinfo(torch.int32)
+                    lo = int(cu_seqlens.min().item())
+                    hi = int(cu_seqlens.max().item())
+                    if lo < i32.min or hi > i32.max:
+                        raise ValueError(
+                            f"cu_seqlens values [{lo}, {hi}] exceed int32 range"
+                        )
+                cu32 = cu_seqlens.to(torch.int32).contiguous()
+            else:
+                cu32 = cu_seqlens.contiguous()
         flashkda_cute.flashkda_conv_fwd(
             qk_raw, v_raw, conv_weight, conv_pool, has_initial_state,
             g, beta, A_log, dt_bias, out,

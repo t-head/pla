@@ -2,10 +2,17 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Regression tests for fused split-(qk, v) causal_conv1d + TC02 DK=64 KDA prefill."""
 
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+
 import pytest
 import torch
 import torch.nn.functional as F
 
+import pla.prefill.flashkdapro as flashkdapro
 from pla.prefill.flashkdapro import flashkda_fwd
 
 
@@ -152,12 +159,19 @@ def _make_inputs(
 
 
 def _assert_close_outputs(out_fused, out_ref, state_fused=None, state_ref=None):
-    torch.testing.assert_close(out_fused, out_ref, atol=2.5e-2, rtol=2.5e-2)
-    if state_fused is not None and state_ref is not None:
-        torch.testing.assert_close(state_fused, state_ref, atol=2.5e-2, rtol=2.5e-2)
+    for name, a, b in (("out", out_fused, out_ref), ("state", state_fused, state_ref)):
+        if a is None or b is None:
+            continue
+        assert torch.isfinite(a).all() and torch.isfinite(b).all(), f"non-finite {name}"
+        af, bf = a.float().flatten(), b.float().flatten()
+        if bf.norm().item() > 1e-6:
+            cos = F.cosine_similarity(af, bf, dim=0).item()
+            assert cos >= 0.9999, f"{name} cosine {cos:.6f} < 0.9999"
+        torch.testing.assert_close(a, b, atol=2.5e-2, rtol=2.5e-2)
 
 
 @pytest.mark.parametrize("heads", [4, 16, 64])
+@pytest.mark.parametrize("strided_proj", [False, True])
 @pytest.mark.parametrize(
     "seqlens,has_init_flags,pad_tokens",
     [
@@ -167,8 +181,9 @@ def _assert_close_outputs(out_fused, out_ref, state_fused=None, state_ref=None):
     ],
 )
 def test_fused_matches_unfused_varlen_and_conv_pool(
-    heads, seqlens, has_init_flags, pad_tokens
+    heads, strided_proj, seqlens, has_init_flags, pad_tokens
 ):
+    assert getattr(flashkdapro, "FLASHKDA_SUPPORTS_TC02_DK64_FUSED_CONV", False) is True
     N = len(seqlens)
     slots = N + 2
     state_indices = list(range(slots - 1, slots - 1 - N, -1))
@@ -179,8 +194,20 @@ def test_fused_matches_unfused_varlen_and_conv_pool(
         pool_slots=slots,
         state_indices=state_indices,
         has_initial_state=has_init_flags,
-        seed=100 + heads + sum(seqlens),
+        seed=100 + heads + sum(seqlens) + int(strided_proj),
     )
+    qk_in, v_in = d["qk_raw"], d["v_raw"]
+    if strided_proj:
+        # Aligned noncontiguous column slices of wider projections (zero-copy serving path)
+        T = qk_in.size(0)
+        qk_wide = torch.full((T, qk_in.size(1) + 64), -3.0, device="cuda", dtype=torch.bfloat16)
+        qk_wide[:, : qk_in.size(1)].copy_(qk_in)
+        qk_in = qk_wide[:, : qk_in.size(1)]
+        v_wide = torch.full((T, v_in.size(1) + 64), -3.0, device="cuda", dtype=torch.bfloat16)
+        v_wide[:, : v_in.size(1)].copy_(v_in)
+        v_in = v_wide[:, : v_in.size(1)]
+        assert qk_in.stride(0) > qk_in.size(1) and qk_in.stride(0) % 8 == 0
+        assert v_in.stride(0) > v_in.size(1) and v_in.stride(0) % 8 == 0
     q_ref, k_ref, v_ref, pool_ref = _ref_causal_conv1d_split(
         d["qk_raw"],
         d["v_raw"],
@@ -227,8 +254,8 @@ def test_fused_matches_unfused_varlen_and_conv_pool(
         state_pool=state_fused,
         state_indices=d["idx"],
         raw_cu_seqlens=tuple(d["cu_list"]),
-        qk_raw=d["qk_raw"],
-        v_raw=d["v_raw"],
+        qk_raw=qk_in,
+        v_raw=v_in,
         conv_weight=d["conv_weight"],
         conv_pool=pool_fused,
         has_initial_state=d["has_init"],
@@ -309,6 +336,57 @@ def test_fused_negative_and_oob_conv_slots():
     # Slot 0 untouched, slot 1 updated identically, no illegal memory access
     torch.testing.assert_close(pool_fused, pool_ref, atol=0, rtol=0)
     _assert_close_outputs(out_fused, out_ref)
+
+    # Misaligned state_pool + odd-stride conv_pool with negative/OOB state_indices
+    # must skip invalid slots cleanly instead of failing index_select or corrupting slot 0.
+    state_gold = torch.randn(slots, heads, 128, 64, device="cuda", dtype=torch.float32) * 0.25
+    state_ref = state_gold.clone()
+    out_ref_s = torch.empty((T, heads, 128), device="cuda", dtype=torch.bfloat16)
+    flashkda_fwd(
+        q_ref,
+        k_ref,
+        v_ref,
+        d["g"],
+        d["beta"],
+        d["a_log"],
+        d["dt_bias"],
+        out_ref_s,
+        cu_seqlens=d["cu"],
+        state_pool=state_ref,
+        state_indices=d["idx"],
+        raw_cu_seqlens=tuple(d["cu_list"]),
+    )
+    state_buf = torch.full((state_gold.numel() + 5,), -9.0, device="cuda", dtype=torch.float32)
+    state_off = state_buf[1 : 1 + state_gold.numel()].view_as(state_gold)
+    state_off.copy_(state_gold)
+    pool_pad = torch.full((slots, 3, heads * 256 + 1), -5, device="cuda", dtype=torch.bfloat16)
+    pool_off = pool_pad[:, :, : heads * 256]
+    pool_off.copy_(d["conv_pool"])
+    out_fused_s = torch.empty((T, heads, 128), device="cuda", dtype=torch.bfloat16)
+    flashkda_fwd(
+        None,
+        None,
+        None,
+        g=d["g"],
+        beta=d["beta"],
+        A_log=d["a_log"],
+        dt_bias=d["dt_bias"],
+        out=out_fused_s,
+        cu_seqlens=d["cu"],
+        state_pool=state_off,
+        state_indices=d["idx"],
+        raw_cu_seqlens=tuple(d["cu_list"]),
+        qk_raw=d["qk_raw"],
+        v_raw=d["v_raw"],
+        conv_weight=d["conv_weight"],
+        conv_pool=pool_off,
+        has_initial_state=d["has_init"],
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(pool_off, pool_ref, atol=0, rtol=0)
+    torch.testing.assert_close(state_off[0], state_gold[0], atol=0, rtol=0)
+    assert torch.all(state_buf[:1] == -9.0) and torch.all(pool_pad[:, :, -1] == -5)
+    _assert_close_outputs(out_fused_s, out_ref_s, state_off, state_ref)
 
 
 def test_fused_misaligned_and_strided_views():
@@ -619,3 +697,99 @@ def test_fused_validation_errors(monkeypatch):
             conv_pool=d["conv_pool"],
         )
     torch.testing.assert_close(d["conv_pool"], pool_before, atol=0, rtol=0)
+    monkeypatch.delenv("PLA_FLASHKDA_TC02_DIM64_REPAIR", raising=False)
+
+    # 8. Overflowing int64 cu_seqlens must be rejected before narrowing
+    bad_cu = torch.tensor([0, 16, (1 << 32) + 32], device="cuda", dtype=torch.int64)
+    with pytest.raises(ValueError, match="exceed int32 range"):
+        flashkda_fwd(
+            None,
+            None,
+            None,
+            g=d["g"],
+            beta=d["beta"],
+            A_log=d["a_log"],
+            dt_bias=d["dt_bias"],
+            out=out,
+            cu_seqlens=bad_cu,
+            qk_raw=d["qk_raw"],
+            v_raw=d["v_raw"],
+            conv_weight=d["conv_weight"],
+            conv_pool=d["conv_pool"],
+        )
+
+    # 9. PLA_BYPASS_EXEC=1 (snapshotted at extension import time) must be side-effect free
+    bypass_script = (
+        "import torch\n"
+        "from pla.prefill.flashkdapro import flashkda_fwd\n"
+        "T, H = 32, 4\n"
+        "qk_raw = torch.randn(T, 2 * H * 64, device='cuda', dtype=torch.bfloat16)\n"
+        "v_raw = torch.randn(T, H * 128, device='cuda', dtype=torch.bfloat16)\n"
+        "w = torch.randn(H * 256, 4, device='cuda', dtype=torch.float32)\n"
+        "pool = torch.full((2, 3, H * 256), -4.0, device='cuda', dtype=torch.bfloat16)\n"
+        "pool_before = pool.clone()\n"
+        "g = torch.randn(T, H, 64, device='cuda', dtype=torch.bfloat16)\n"
+        "beta = torch.randn(T, H, device='cuda', dtype=torch.bfloat16)\n"
+        "a_log = torch.zeros(H, device='cuda', dtype=torch.float32)\n"
+        "dt_bias = torch.zeros(H, 64, device='cuda', dtype=torch.float32)\n"
+        "out = torch.full((T, H, 128), -3.0, device='cuda', dtype=torch.bfloat16)\n"
+        "out_before = out.clone()\n"
+        "cu = torch.tensor([0, 16, 32], device='cuda', dtype=torch.int32)\n"
+        "flashkda_fwd(None, None, None, g=g, beta=beta, A_log=a_log, dt_bias=dt_bias, "
+        "out=out, cu_seqlens=cu, qk_raw=qk_raw, v_raw=v_raw, conv_weight=w, conv_pool=pool)\n"
+        "torch.cuda.synchronize()\n"
+        "torch.testing.assert_close(out, out_before, atol=0, rtol=0)\n"
+        "torch.testing.assert_close(pool, pool_before, atol=0, rtol=0)\n"
+    )
+    env = dict(os.environ)
+    env["PLA_BYPASS_EXEC"] = "1"
+    env["PYTHONPATH"] = os.pathsep.join(p for p in sys.path if p)
+    res = subprocess.run(
+        [sys.executable, "-c", bypass_script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"PLA_BYPASS_EXEC subprocess failed:\n{res.stdout}\n{res.stderr}"
+
+    # 10. T == 0 empty batch must be rejected cleanly
+    cu_zero = torch.tensor([0, 0], device="cuda", dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="positive T"):
+        flashkda_fwd(
+            None,
+            None,
+            None,
+            g=d["g"][:0],
+            beta=d["beta"][:0],
+            A_log=d["a_log"],
+            dt_bias=d["dt_bias"],
+            out=out[:0],
+            cu_seqlens=cu_zero,
+            qk_raw=d["qk_raw"][:0],
+            v_raw=d["v_raw"][:0],
+            conv_weight=d["conv_weight"],
+            conv_pool=d["conv_pool"],
+        )
+
+    # 11. PLA_SANITY_CHECK=1 must reject duplicate writable state_indices slots
+    dup_idx = torch.tensor([0, 0], device="cuda", dtype=torch.int32)
+    monkeypatch.setenv("PLA_SANITY_CHECK", "1")
+    with pytest.raises(RuntimeError, match="duplicate writable"):
+        flashkda_fwd(
+            None,
+            None,
+            None,
+            g=d["g"],
+            beta=d["beta"],
+            A_log=d["a_log"],
+            dt_bias=d["dt_bias"],
+            out=out,
+            cu_seqlens=d["cu"],
+            state_indices=dup_idx,
+            qk_raw=d["qk_raw"],
+            v_raw=d["v_raw"],
+            conv_weight=d["conv_weight"],
+            conv_pool=d["conv_pool"],
+        )
+    monkeypatch.delenv("PLA_SANITY_CHECK", raising=False)
