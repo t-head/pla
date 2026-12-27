@@ -79,6 +79,26 @@ void launch_tc01_decode(const Params& p, hggcStream_t stream) {
   tc01_decode_kernel<State, Group><<<dim3(Group, p.batch, p.value_heads), 128, 0, stream>>>(p);
 }
 
+bool launch_tc01_fp32_stream(const CachedVerify& p, hggcStream_t stream) {
+  const int64_t rows = int64_t(p.batch) * p.value_heads;
+  if (p.state.dtype != F32 || rows < 128 || p.batch > 65535 || p.value_heads > 65535)
+    return false;
+  const dim3 grid(p.value_heads, p.batch);
+  switch (p.max_steps) {
+    case 1:
+      tc01_fp32_stream_kernel<1, 4><<<grid, 128, 0, stream>>>(p);
+      return true;
+    case 3:
+      tc01_fp32_stream_kernel<3, 4><<<grid, 128, 0, stream>>>(p);
+      return true;
+    case 4:
+      tc01_fp32_stream_kernel<4, 4><<<grid, 128, 0, stream>>>(p);
+      return true;
+    default:
+      return false;
+  }
+}
+
 template <class State, class Params>
 void launch_fixed_steps(const Params& p, int steps, hggcStream_t stream) {
   switch (steps) {
@@ -136,6 +156,7 @@ bool launch_cached_ppu10(const CachedVerify& p, hggcStream_t stream) {
       p.starts.data || !p.tf32 || p.norm_policy != 2 ||
       (reinterpret_cast<uintptr_t>(p.state.data) & 15u) != 0 || (p.state.stride[0] & 7))
     return false;
+  if (launch_tc01_fp32_stream(p, stream)) return true;
   // The eight-row projection tile fits three keys and three queries.
   // Use the strided view so the live history count and bank stay on device.
   if (p.max_steps == 3 && p.state.dtype == F32) {

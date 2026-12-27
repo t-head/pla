@@ -587,6 +587,141 @@ __global__ __launch_bounds__(128) void materialize_cached_bf16_fma_kernel(Materi
   }
 }
 
+// Pure SIMT FP32-accumulate FMA kernel for packed FP32 cached materialization.
+// Avoids TensorCell MMA routing (runs on all 64 generic CUs on 810E instead of 20 TC CUs).
+template <int PASS_ROWS = 4>
+__global__ __launch_bounds__(128, 8) void materialize_cached_fp32_fma_kernel(Materialize p) {
+  constexpr int K = 128, V = 128, T = 16;
+  constexpr int ROWS_PER_ITER = 4;  // 1 warp = 1 V row (32 lanes x float4 = 128 floats)
+  static_assert(V % (ROWS_PER_ITER * PASS_ROWS) == 0);
+  constexpr int PASSES = V / (ROWS_PER_ITER * PASS_ROWS);
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int k_col = lane * 4;
+
+  const int n_writes = *static_cast<const int32_t*>(p.n_items.data);
+  assert(n_writes >= 0 && n_writes <= p.batch);
+  if (n_writes <= 0 || n_writes > p.batch) return;
+  const unsigned heads = p.layers * p.value_heads;
+  const unsigned work = unsigned(n_writes) * heads;
+  if (work == 0) return;
+
+  __shared__ __align__(16) float k_smem[T * K];
+  __shared__ __align__(16) float u_smem[T * V];
+  __shared__ float w_smem[T + 1];
+
+  const int k_row = tid >> 4;          // 0..7 (16 threads/row x 8 BF16 = 128)
+  const int k_c = (tid & 15) * 8;
+  const int u_row = tid >> 5;          // 0..3 (32 threads/row x 4 BF16 = 128)
+  const int u_c = (tid & 31) * 4;
+
+  for (unsigned i = blockIdx.x; i < work; i += gridDim.x) {
+    const int row = i / heads;
+    const int head = i % heads;
+    const int32_t* item = static_cast<const int32_t*>(p.items.data) + 4 * row;
+    const int slot = item[1];
+    if (slot <= p.null_slot) continue;
+    const int count = item[2];
+    const int bank = item[3];
+    assert(slot >= 0 && slot < p.state_slots && slot < p.replay_slots);
+    assert(count >= 0 && count <= T && bank >= 0 && bank < 2);
+    if (count == 0) continue;
+
+    const int layer = head / p.value_heads;
+    const int hv = head % p.value_heads;
+    const int h = hv / (p.value_heads / p.heads);
+    const int64_t history = (int64_t(layer) * p.replay_slots + slot) * 2 + bank;
+    const int64_t gate_base = (history * p.value_heads + hv) * T;
+    const BF* kptr = static_cast<const BF*>(p.keys.data) + (history * T * p.heads + h) * K;
+    const BF* uptr = static_cast<const BF*>(p.values.data) + (history * T * p.value_heads + hv) * V;
+    float* state = static_cast<float*>(p.state.data) + layer * p.state.stride[0] +
+                   slot * p.state.stride[1] + int64_t(hv) * V * K;
+
+    if (tid <= T) {
+      const float last = read<float>(p.gates, gate_base + count - 1);
+      w_smem[tid] = (tid == T) ? expf(last)
+                               : (tid < count ? expf(last - read<float>(p.gates, gate_base + tid)) : 0.f);
+    }
+    #pragma unroll
+    for (int s = 0; s < T; s += 8) {
+      const int t = s + k_row;
+      if (t < count) {
+        float kv[8];
+        load_bf16x8(kptr + int64_t(t) * p.heads * K + k_c, kv);
+        *reinterpret_cast<float4*>(k_smem + t * K + k_c) = make_float4(kv[0], kv[1], kv[2], kv[3]);
+        *reinterpret_cast<float4*>(k_smem + t * K + k_c + 4) = make_float4(kv[4], kv[5], kv[6], kv[7]);
+      }
+    }
+    __syncthreads();
+
+    #pragma unroll 1
+    for (int s = 0; s < 4; ++s) {
+      const int u_t = s * 4 + u_row;
+      if (u_t < count) {
+        float uv[4];
+        load_bf16x4(uptr + int64_t(u_t) * p.value_heads * V + u_c, uv);
+        const float u_w = w_smem[u_t];
+        *reinterpret_cast<float4*>(u_smem + u_t * V + u_c) =
+            make_float4(uv[0] * u_w, uv[1] * u_w, uv[2] * u_w, uv[3] * u_w);
+      }
+    }
+    const float decay = w_smem[T];
+    __syncthreads();
+
+    #pragma unroll 1
+    for (int pass = 0; pass < PASSES; ++pass) {
+      float4 old_raw[PASS_ROWS];
+      #pragma unroll
+      for (int r = 0; r < PASS_ROWS; ++r) {
+        const int rv = (pass * PASS_ROWS + r) * ROWS_PER_ITER + warp;
+        old_raw[r] = *reinterpret_cast<const float4*>(state + int64_t(rv) * K + k_col);
+      }
+      float acc[PASS_ROWS][4]{};
+      if (count == T) {
+        #pragma unroll 2
+        for (int t = 0; t < T; ++t) {
+          const float4 kv = *reinterpret_cast<const float4*>(k_smem + t * K + k_col);
+          #pragma unroll
+          for (int r = 0; r < PASS_ROWS; ++r) {
+            const int rv = (pass * PASS_ROWS + r) * ROWS_PER_ITER + warp;
+            const float uv = u_smem[t * V + rv];
+            acc[r][0] = fmaf(uv, kv.x, acc[r][0]);
+            acc[r][1] = fmaf(uv, kv.y, acc[r][1]);
+            acc[r][2] = fmaf(uv, kv.z, acc[r][2]);
+            acc[r][3] = fmaf(uv, kv.w, acc[r][3]);
+          }
+        }
+      } else {
+        for (int t = 0; t < count; ++t) {
+          const float4 kv = *reinterpret_cast<const float4*>(k_smem + t * K + k_col);
+          #pragma unroll
+          for (int r = 0; r < PASS_ROWS; ++r) {
+            const int rv = (pass * PASS_ROWS + r) * ROWS_PER_ITER + warp;
+            const float uv = u_smem[t * V + rv];
+            acc[r][0] = fmaf(uv, kv.x, acc[r][0]);
+            acc[r][1] = fmaf(uv, kv.y, acc[r][1]);
+            acc[r][2] = fmaf(uv, kv.z, acc[r][2]);
+            acc[r][3] = fmaf(uv, kv.w, acc[r][3]);
+          }
+        }
+      }
+      #pragma unroll
+      for (int r = 0; r < PASS_ROWS; ++r) {
+        const float4 out = make_float4(
+            fmaf(old_raw[r].x, decay, acc[r][0]),
+            fmaf(old_raw[r].y, decay, acc[r][1]),
+            fmaf(old_raw[r].z, decay, acc[r][2]),
+            fmaf(old_raw[r].w, decay, acc[r][3]));
+        const int rv = (pass * PASS_ROWS + r) * ROWS_PER_ITER + warp;
+        __stcs(reinterpret_cast<float4*>(state + int64_t(rv) * K + k_col), out);
+      }
+    }
+    if (i + gridDim.x < work) __syncthreads();
+  }
+}
+
 template <class S, int V, bool General = false>
 void launch_cached_tiles(const Materialize& p, unsigned heads, hggcStream_t stream, bool is_890p = false) {
   // Bound launch overhead on empty steps while keeping dense updates parallel.
@@ -596,51 +731,16 @@ void launch_cached_tiles(const Materialize& p, unsigned heads, hggcStream_t stre
   if constexpr (!General && V == 32 && std::is_same_v<S, float>) {
     if (packed_materialize_layout(p)) {
       if (is_890p) {
-        materialize_cached_kernel<S, V, General, true, 0, false><<<grid, 128, 0, stream>>>(p);
+        if (heads <= 384u) {
+          const dim3 tiles(1u, p.batch, p.layers * p.value_heads);
+          materialize_cached_kernel<S, V, General, true, 1><<<tiles, 128, 0, stream>>>(p);
+        } else {
+          materialize_cached_kernel<S, V, General, true, 0, false><<<grid, 128, 0, stream>>>(p);
+        }
         return;
       }
-      const unsigned row_heads = p.layers * p.value_heads;
-      constexpr unsigned persistent_blocks = 768;
-      // At capacity, 2^18 heads read and write 32 GiB of FP32 state.
-      // Keep the shorter loops on the original schedule.
-      constexpr unsigned stream_threshold = 1u << 18;
-      if (heads < 128) {
-        const unsigned packed_grid = (p.value_dim / V) * heads;
-        materialize_cached_kernel<S, V, General, true, 0, true, false><<<packed_grid, 128, 0, stream>>>(p);
-      } else if (heads <= 256 && p.batch < 16) {
-        const dim3 tiles(1u, p.batch, row_heads);
-        materialize_cached_kernel<S, V, General, true, 1><<<tiles, 128, 0, stream>>>(p);
-      } else if (heads > 256 && heads <= 512 && p.batch <= 16) {
-        if (p.batch > 2) {
-          const dim3 tiles(2u, p.batch, row_heads);
-          materialize_cached_kernel<S, V, General, true, 2, true, true><<<tiles, 128, 0, stream>>>(p);
-        } else if (p.batch == 1 && heads <= 384) {
-          const dim3 tiles(2u, p.value_heads, p.layers);
-          materialize_cached_kernel<S, V, General, true, 2><<<tiles, 128, 0, stream>>>(p);
-        } else {
-          const dim3 tiles(1u, p.batch, row_heads);
-          materialize_cached_kernel<S, V, General, true, 1><<<tiles, 128, 0, stream>>>(p);
-        }
-      } else if (heads <= 512) {
-        if (p.batch <= 64 && heads <= 256)
-          materialize_cached_kernel<S, V, General, true, 0, true, false><<<256u, 128, 0, stream>>>(p);
-        else
-          materialize_cached_kernel<S, V, General, true, 0, false, false><<<256u, 128, 0, stream>>>(p);
-      } else if (heads <= 2560 && p.batch < 32) {
-        const dim3 tiles(1u, p.batch, row_heads);
-        materialize_cached_kernel<S, V, General, true, 1><<<tiles, 128, 0, stream>>>(p);
-      } else if (row_heads >= 128 && row_heads <= 256 && p.batch <= 64) {
-        // One active row uses two CTAs per head. Dense replays reuse each
-        // head's keys for all V tiles and process two rows per grid stride.
-        const dim3 pairs(2u, p.value_heads, p.layers);
-        materialize_cached_kernel<S, V, General, true, 0, true, false, true><<<pairs, 128, 0, stream>>>(p);
-      } else if (heads >= stream_threshold && row_heads > persistent_blocks / 2) {
-        materialize_cached_kernel<S, V, General, true, 0, true, true, false, true>
-            <<<persistent_blocks, 128, 0, stream>>>(p);
-      } else {
-        materialize_cached_kernel<S, V, General, true, 0, true, true>
-            <<<persistent_blocks, 128, 0, stream>>>(p);
-      }
+      const unsigned fma_grid = heads < 1024u ? heads : 1024u;
+      materialize_cached_fp32_fma_kernel<4><<<fma_grid, 128, 0, stream>>>(p);
       return;
     }
   }
