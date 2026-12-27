@@ -3105,7 +3105,9 @@ void flashkda_conv_fwd(
     if (is_varlen) {
         int valid_tokens = -1;
         bool launch_padding = true;
-        if (raw_cu_seqlens_opt.has_value()) {
+        // During Graph capture, always capture the padding kernel with valid_tokens=-1
+        // so replays read the live device cu_seqlens[N] endpoint if sequence lengths shrink.
+        if (!capturing && raw_cu_seqlens_opt.has_value()) {
             const auto& raw_cu = raw_cu_seqlens_opt.value();
             if (raw_cu.size() == size_t(N + 1)) {
                 const int64_t endpoint = raw_cu.back();

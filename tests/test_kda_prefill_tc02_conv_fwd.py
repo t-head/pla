@@ -653,6 +653,44 @@ def test_fused_graph_capture_and_replay():
         torch.testing.assert_close(state_graph, state_eager, atol=0, rtol=0)
         torch.testing.assert_close(pool_graph, pool_eager, atol=0, rtol=0)
 
+    # Replay with a shortened cu_seqlens endpoint (80 -> 64) even though capture
+    # used trusted raw_cu_seqlens=(0, 32, 80) with zero suffix padding.
+    short_cu = torch.tensor([0, 32, 64], device="cuda", dtype=torch.int32)
+    out_short_eager = torch.full_like(out_eager, -7.0)
+    state_short_eager = d["state_pool"].clone()
+    pool_short_eager = d["conv_pool"].clone()
+    flashkda_fwd(
+        None,
+        None,
+        None,
+        g=d["g"],
+        beta=d["beta"],
+        A_log=d["a_log"],
+        dt_bias=d["dt_bias"],
+        out=out_short_eager,
+        cu_seqlens=short_cu,
+        state_pool=state_short_eager,
+        state_indices=d["idx"],
+        raw_cu_seqlens=(0, 32, 64),
+        qk_raw=d["qk_raw"],
+        v_raw=d["v_raw"],
+        conv_weight=d["conv_weight"],
+        conv_pool=pool_short_eager,
+        has_initial_state=d["has_init"],
+    )
+    torch.cuda.synchronize()
+
+    d["cu"].copy_(short_cu)
+    state_graph.copy_(d["state_pool"])
+    pool_graph.copy_(d["conv_pool"])
+    out_graph.fill_(-7.0)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.all(out_graph[64:] == 0)
+    torch.testing.assert_close(out_graph, out_short_eager, atol=0, rtol=0)
+    torch.testing.assert_close(state_graph, state_short_eager, atol=0, rtol=0)
+    torch.testing.assert_close(pool_graph, pool_short_eager, atol=0, rtol=0)
+
 
 def test_fused_graph_capture_int64_and_staged_isolation(monkeypatch):
     """Graph capture with int64 cu_seqlens (sanity off) and misaligned pools must not sync or touch unowned/empty slots."""
