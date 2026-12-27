@@ -39,11 +39,13 @@ struct Dim64ConvArguments {
     const float* conv_weight;
     void* conv_pool;
     const bool* has_initial_state;
+    const int32_t* conv_indices;
     void* v_conv;
     int64_t stride_qk_tok;
     int64_t stride_v_tok;
     int64_t stride_pool_slot;
     int64_t stride_pool_row;
+    int pool_slots;
 };
 
 int launch_dim64(const ConditionedArguments& args, hggcStream_t stream,

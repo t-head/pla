@@ -185,11 +185,18 @@ def flashkda_fwd(
     """
     if (track_state is None) != (track_chunk_idx is None):
         raise ValueError("track_state and track_chunk_idx must be supplied together")
-    fused_conv = qk_raw is not None
+    fused_conv = any(
+        x is not None
+        for x in (qk_raw, v_raw, conv_weight, conv_pool, has_initial_state)
+    )
     if fused_conv:
-        if v_raw is None or conv_weight is None or conv_pool is None:
+        if qk_raw is None or v_raw is None or conv_weight is None or conv_pool is None:
             raise ValueError(
                 "fused conv requires qk_raw, v_raw, conv_weight, and conv_pool"
+            )
+        if q is not None or k is not None or v is not None:
+            raise ValueError(
+                "q, k, and v must be None when fused conv inputs are supplied"
             )
         if track_state is not None:
             raise ValueError("fused conv does not support track_state")
@@ -198,6 +205,23 @@ def flashkda_fwd(
         capability = torch.cuda.get_device_capability(g.device)
         if capability != (8, 9):
             raise ValueError("FlashKDA fused conv requires TC02")
+        for name, tensor in (
+            ("qk_raw", qk_raw), ("v_raw", v_raw),
+            ("conv_weight", conv_weight), ("conv_pool", conv_pool),
+            ("beta", beta), ("A_log", A_log), ("dt_bias", dt_bias), ("out", out),
+        ):
+            if tensor.device != g.device:
+                raise ValueError(f"{name} must be on {g.device}, got {tensor.device}")
+        for name, tensor in (
+            ("has_initial_state", has_initial_state),
+            ("initial_state", initial_state),
+            ("final_state", final_state),
+            ("cu_seqlens", cu_seqlens),
+            ("state_pool", state_pool),
+            ("state_indices", state_indices),
+        ):
+            if tensor is not None and tensor.device != g.device:
+                raise ValueError(f"{name} must be on {g.device}, got {tensor.device}")
         if state_pool is not None:
             if initial_state is not None or final_state is not None:
                 raise ValueError(
@@ -226,6 +250,10 @@ def flashkda_fwd(
             initial_state, final_state, cu32, state_indices, raw_cu_seqlens,
         )
         return
+    if q is None or k is None or v is None:
+        raise ValueError(
+            "q, k, and v are required unless fused conv inputs are supplied"
+        )
     if not q.is_cuda:
         raise ValueError("q must be a CUDA tensor")
     capability = torch.cuda.get_device_capability(q.device)

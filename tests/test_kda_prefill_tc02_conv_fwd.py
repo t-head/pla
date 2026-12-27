@@ -1,0 +1,621 @@
+# Copyright (c) 2022-2026 T-Head (Shanghai) Semiconductor Co., Ltd.
+# SPDX-License-Identifier: BSD-3-Clause
+"""Regression tests for fused split-(qk, v) causal_conv1d + TC02 DK=64 KDA prefill."""
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from pla.prefill.flashkdapro import flashkda_fwd
+
+
+def _is_tc02():
+    if not torch.cuda.is_available():
+        return False
+    return torch.cuda.get_device_capability(0) == (8, 9)
+
+
+pytestmark = pytest.mark.skipif(
+    not _is_tc02(), reason="TC02 (sm89 / PPU1.5) device required"
+)
+
+
+def _ref_causal_conv1d_split(
+    qk_raw: torch.Tensor,
+    v_raw: torch.Tensor,
+    conv_weight: torch.Tensor,
+    conv_pool: torch.Tensor,
+    cu_seqlens: list[int],
+    has_initial_state: list[bool] | None,
+    state_indices: list[int] | None,
+):
+    """Exact BF16-I/O FP32-compute reference for split-(qk, v) W=4 causal_conv1d + SiLU."""
+    T = qk_raw.size(0)
+    qk_dim = qk_raw.size(1)
+    v_dim = v_raw.size(1)
+    H = v_dim // 128
+    q_dim = H * 64
+    D = qk_dim + v_dim
+    assert qk_dim == 2 * q_dim and D == H * 256
+
+    x_full = torch.cat([qk_raw, v_raw], dim=1).float()  # [T, D]
+    w = conv_weight.float()  # [D, 4]
+    pool_out = conv_pool.clone()
+    y_full = torch.zeros((T, D), device=qk_raw.device, dtype=torch.bfloat16)
+
+    N = len(cu_seqlens) - 1
+    pool_slots = conv_pool.size(0)
+    for s in range(N):
+        bos, eos = cu_seqlens[s], cu_seqlens[s + 1]
+        seqlen = eos - bos
+        if seqlen <= 0:
+            continue
+        slot = state_indices[s] if state_indices is not None else s
+        use_init = (
+            bool(has_initial_state[s]) if has_initial_state is not None else False
+        )
+        valid_slot = 0 <= slot < pool_slots
+        if use_init and valid_slot:
+            init3 = pool_out[slot].float()  # [3, D]
+        else:
+            init3 = torch.zeros((3, D), device=qk_raw.device, dtype=torch.float32)
+
+        seq_x = x_full[bos:eos]  # [seqlen, D]
+        padded = torch.cat([init3, seq_x], dim=0)  # [seqlen + 3, D]
+        # Depthwise W=4 conv + SiLU
+        y = (
+            padded[0:seqlen] * w[:, 0]
+            + padded[1 : seqlen + 1] * w[:, 1]
+            + padded[2 : seqlen + 2] * w[:, 2]
+            + padded[3 : seqlen + 3] * w[:, 3]
+        )
+        y = F.silu(y).to(torch.bfloat16)
+        y_full[bos:eos] = y
+
+        if valid_slot:
+            # Update conv_pool tail with last 3 raw BF16 tokens (shifting init3 when seqlen < 3)
+            tail_src = torch.cat(
+                [init3.to(torch.bfloat16), torch.cat([qk_raw[bos:eos], v_raw[bos:eos]], dim=1)],
+                dim=0,
+            )[-3:]
+            pool_out[slot] = tail_src
+
+    q = y_full[:, :q_dim].view(T, H, 64).contiguous()
+    k = y_full[:, q_dim:qk_dim].view(T, H, 64).contiguous()
+    v = y_full[:, qk_dim:].view(T, H, 128).contiguous()
+    return q, k, v, pool_out
+
+
+def _make_inputs(
+    seqlens: list[int],
+    heads: int,
+    *,
+    pad_tokens: int = 0,
+    pool_slots: int | None = None,
+    state_indices: list[int] | None = None,
+    has_initial_state: list[bool] | None = None,
+    with_recurrent_state: bool = True,
+    seed: int = 2026,
+):
+    torch.manual_seed(seed)
+    dev = torch.device("cuda")
+    cu_list = [0]
+    for l in seqlens:
+        cu_list.append(cu_list[-1] + l)
+    valid_t = cu_list[-1]
+    T = valid_t + pad_tokens
+    N = len(seqlens)
+    slots = pool_slots if pool_slots is not None else max(N, 1)
+
+    qk_raw = (torch.randn(T, 2 * heads * 64, device=dev) * 0.25).to(torch.bfloat16)
+    v_raw = (torch.randn(T, heads * 128, device=dev) * 0.25).to(torch.bfloat16)
+    conv_weight = (torch.randn(heads * 256, 4, device=dev) * 0.2).to(torch.float32)
+    conv_pool = (torch.randn(slots, 3, heads * 256, device=dev) * 0.25).to(
+        torch.bfloat16
+    )
+    g = (-1.5 + torch.randn(T, heads, 64, device=dev) * 0.5).to(torch.bfloat16)
+    beta = (torch.randn(T, heads, device=dev) * 0.5).to(torch.bfloat16)
+    a_log = (torch.randn(heads, device=dev) * 0.2).to(torch.float32)
+    dt_bias = (torch.randn(heads, 64, device=dev) * 0.2).to(torch.float32)
+
+    cu = torch.tensor(cu_list, device=dev, dtype=torch.int32)
+    idx = (
+        torch.tensor(state_indices, device=dev, dtype=torch.int32)
+        if state_indices is not None
+        else None
+    )
+    has_init = (
+        torch.tensor(has_initial_state, device=dev, dtype=torch.bool)
+        if has_initial_state is not None
+        else None
+    )
+    state_pool = (
+        (torch.randn(slots, heads, 128, 64, device=dev) * 0.1).to(torch.float32)
+        if with_recurrent_state
+        else None
+    )
+    return dict(
+        qk_raw=qk_raw,
+        v_raw=v_raw,
+        conv_weight=conv_weight,
+        conv_pool=conv_pool,
+        g=g,
+        beta=beta,
+        a_log=a_log,
+        dt_bias=dt_bias,
+        cu=cu,
+        cu_list=cu_list,
+        idx=idx,
+        has_init=has_init,
+        state_pool=state_pool,
+    )
+
+
+def _assert_close_outputs(out_fused, out_ref, state_fused=None, state_ref=None):
+    torch.testing.assert_close(out_fused, out_ref, atol=2.5e-2, rtol=2.5e-2)
+    if state_fused is not None and state_ref is not None:
+        torch.testing.assert_close(state_fused, state_ref, atol=2.5e-2, rtol=2.5e-2)
+
+
+@pytest.mark.parametrize("heads", [4, 16, 64])
+@pytest.mark.parametrize(
+    "seqlens,has_init_flags,pad_tokens",
+    [
+        ([1, 2, 3, 17], [True, False, True, False], 0),
+        ([0, 15, 0, 33, 2], [False, True, True, False, True], 7),
+        ([64, 128], [True, True], 0),
+    ],
+)
+def test_fused_matches_unfused_varlen_and_conv_pool(
+    heads, seqlens, has_init_flags, pad_tokens
+):
+    N = len(seqlens)
+    slots = N + 2
+    state_indices = list(range(slots - 1, slots - 1 - N, -1))
+    d = _make_inputs(
+        seqlens,
+        heads,
+        pad_tokens=pad_tokens,
+        pool_slots=slots,
+        state_indices=state_indices,
+        has_initial_state=has_init_flags,
+        seed=100 + heads + sum(seqlens),
+    )
+    q_ref, k_ref, v_ref, pool_ref = _ref_causal_conv1d_split(
+        d["qk_raw"],
+        d["v_raw"],
+        d["conv_weight"],
+        d["conv_pool"],
+        d["cu_list"],
+        has_init_flags,
+        state_indices,
+    )
+
+    # Unfused reference
+    T = d["g"].size(0)
+    out_ref = torch.full((T, heads, 128), -7.0, device="cuda", dtype=torch.bfloat16)
+    state_ref = d["state_pool"].clone()
+    flashkda_fwd(
+        q_ref,
+        k_ref,
+        v_ref,
+        d["g"],
+        d["beta"],
+        d["a_log"],
+        d["dt_bias"],
+        out_ref,
+        cu_seqlens=d["cu"],
+        state_pool=state_ref,
+        state_indices=d["idx"],
+        raw_cu_seqlens=tuple(d["cu_list"]),
+    )
+
+    # Fused path
+    out_fused = torch.full((T, heads, 128), -7.0, device="cuda", dtype=torch.bfloat16)
+    state_fused = d["state_pool"].clone()
+    pool_fused = d["conv_pool"].clone()
+    flashkda_fwd(
+        None,
+        None,
+        None,
+        g=d["g"],
+        beta=d["beta"],
+        A_log=d["a_log"],
+        dt_bias=d["dt_bias"],
+        out=out_fused,
+        cu_seqlens=d["cu"],
+        state_pool=state_fused,
+        state_indices=d["idx"],
+        raw_cu_seqlens=tuple(d["cu_list"]),
+        qk_raw=d["qk_raw"],
+        v_raw=d["v_raw"],
+        conv_weight=d["conv_weight"],
+        conv_pool=pool_fused,
+        has_initial_state=d["has_init"],
+    )
+    torch.cuda.synchronize()
+
+    # Exact conv_pool update (including untouched slots)
+    torch.testing.assert_close(pool_fused, pool_ref, atol=0, rtol=0)
+    # Suffix padding must be zeroed
+    if pad_tokens > 0:
+        assert torch.all(out_fused[d["cu_list"][-1] :] == 0)
+    _assert_close_outputs(out_fused, out_ref, state_fused, state_ref)
+
+
+def test_fused_negative_and_oob_conv_slots():
+    """Negative slots and out-of-range slots must not corrupt conv_pool or crash."""
+    heads = 8
+    seqlens = [17, 5, 21]
+    slots = 2
+    # Slot 1 valid; slot -1 negative; slot 99 out-of-bounds for conv_pool (capacity 2)
+    conv_indices = [1, -1, 99]
+    has_init = [True, True, True]
+    d = _make_inputs(
+        seqlens,
+        heads,
+        pool_slots=slots,
+        state_indices=conv_indices,
+        has_initial_state=has_init,
+        with_recurrent_state=False,
+        seed=303,
+    )
+    q_ref, k_ref, v_ref, pool_ref = _ref_causal_conv1d_split(
+        d["qk_raw"],
+        d["v_raw"],
+        d["conv_weight"],
+        d["conv_pool"],
+        d["cu_list"],
+        has_init,
+        conv_indices,
+    )
+
+    T = d["g"].size(0)
+    out_ref = torch.empty((T, heads, 128), device="cuda", dtype=torch.bfloat16)
+    flashkda_fwd(
+        q_ref,
+        k_ref,
+        v_ref,
+        d["g"],
+        d["beta"],
+        d["a_log"],
+        d["dt_bias"],
+        out_ref,
+        cu_seqlens=d["cu"],
+        raw_cu_seqlens=tuple(d["cu_list"]),
+    )
+
+    out_fused = torch.empty((T, heads, 128), device="cuda", dtype=torch.bfloat16)
+    pool_fused = d["conv_pool"].clone()
+    flashkda_fwd(
+        None,
+        None,
+        None,
+        g=d["g"],
+        beta=d["beta"],
+        A_log=d["a_log"],
+        dt_bias=d["dt_bias"],
+        out=out_fused,
+        cu_seqlens=d["cu"],
+        state_indices=d["idx"],
+        raw_cu_seqlens=tuple(d["cu_list"]),
+        qk_raw=d["qk_raw"],
+        v_raw=d["v_raw"],
+        conv_weight=d["conv_weight"],
+        conv_pool=pool_fused,
+        has_initial_state=d["has_init"],
+    )
+    torch.cuda.synchronize()
+    # Slot 0 untouched, slot 1 updated identically, no illegal memory access
+    torch.testing.assert_close(pool_fused, pool_ref, atol=0, rtol=0)
+    _assert_close_outputs(out_fused, out_ref)
+
+
+def test_fused_misaligned_and_strided_views():
+    """Contiguous offset views and odd-stride pool/state views must stage safely."""
+    heads = 8
+    seqlens = [19, 25]
+    slots = 3
+    state_indices = [2, 0]
+    has_init = [True, False]
+    d = _make_inputs(
+        seqlens,
+        heads,
+        pool_slots=slots,
+        state_indices=state_indices,
+        has_initial_state=has_init,
+        seed=404,
+    )
+    T = d["g"].size(0)
+
+    # Golden fused result on aligned contiguous inputs
+    out_gold = torch.empty((T, heads, 128), device="cuda", dtype=torch.bfloat16)
+    state_gold = d["state_pool"].clone()
+    pool_gold = d["conv_pool"].clone()
+    flashkda_fwd(
+        None,
+        None,
+        None,
+        g=d["g"],
+        beta=d["beta"],
+        A_log=d["a_log"],
+        dt_bias=d["dt_bias"],
+        out=out_gold,
+        cu_seqlens=d["cu"],
+        state_pool=state_gold,
+        state_indices=d["idx"],
+        raw_cu_seqlens=tuple(d["cu_list"]),
+        qk_raw=d["qk_raw"],
+        v_raw=d["v_raw"],
+        conv_weight=d["conv_weight"],
+        conv_pool=pool_gold,
+        has_initial_state=d["has_init"],
+    )
+
+    def _offset_view(t: torch.Tensor, elem_off: int = 1):
+        buf = torch.full(
+            (t.numel() + elem_off + 7,), -9, device=t.device, dtype=t.dtype
+        )
+        v = buf[elem_off : elem_off + t.numel()].view_as(t)
+        v.copy_(t)
+        return buf, v
+
+    _, qk_off = _offset_view(d["qk_raw"], 1)
+    _, v_off = _offset_view(d["v_raw"], 1)
+    _, w_off = _offset_view(d["conv_weight"], 1)
+    _, g_off = _offset_view(d["g"], 1)
+    out_buf, out_off = _offset_view(torch.zeros_like(out_gold), 1)
+    # Odd-stride conv_pool (stride(1) = H*256 + 1, odd!)
+    pool_padded = torch.full(
+        (slots, 3, heads * 256 + 1), -5, device="cuda", dtype=torch.bfloat16
+    )
+    pool_strided = pool_padded[:, :, : heads * 256]
+    pool_strided.copy_(d["conv_pool"])
+    # Misaligned offset recurrent state pool
+    state_buf, state_off = _offset_view(d["state_pool"], 1)
+    # Strided beta (sliced from wider tensor)
+    beta_wide = torch.zeros((T, heads + 3), device="cuda", dtype=torch.bfloat16)
+    beta_wide[:, :heads].copy_(d["beta"])
+    beta_strided = beta_wide[:, :heads]
+
+    flashkda_fwd(
+        None,
+        None,
+        None,
+        g=g_off,
+        beta=beta_strided,
+        A_log=d["a_log"],
+        dt_bias=d["dt_bias"],
+        out=out_off,
+        cu_seqlens=d["cu"],
+        state_pool=state_off,
+        state_indices=d["idx"],
+        raw_cu_seqlens=tuple(d["cu_list"]),
+        qk_raw=qk_off,
+        v_raw=v_off,
+        conv_weight=w_off,
+        conv_pool=pool_strided,
+        has_initial_state=d["has_init"],
+    )
+    torch.cuda.synchronize()
+
+    torch.testing.assert_close(out_off, out_gold, atol=0, rtol=0)
+    torch.testing.assert_close(pool_strided, pool_gold, atol=0, rtol=0)
+    torch.testing.assert_close(state_off, state_gold, atol=0, rtol=0)
+    # Canary elements around offset/strided views untouched
+    assert torch.all(out_buf[:1] == -9) and torch.all(out_buf[1 + out_gold.numel() :] == -9)
+    assert torch.all(pool_padded[:, :, -1] == -5)
+    assert torch.all(state_buf[:1] == -9)
+
+
+def test_fused_graph_capture_and_replay():
+    """Fused conv_prepare + scan must be Graph capture & replay safe."""
+    heads = 16
+    seqlens = [32, 48]
+    slots = 2
+    state_indices = [1, 0]
+    has_init = [True, False]
+    d = _make_inputs(
+        seqlens,
+        heads,
+        pool_slots=slots,
+        state_indices=state_indices,
+        has_initial_state=has_init,
+        seed=505,
+    )
+    T = d["g"].size(0)
+    out_eager = torch.empty((T, heads, 128), device="cuda", dtype=torch.bfloat16)
+    state_eager = d["state_pool"].clone()
+    pool_eager = d["conv_pool"].clone()
+
+    # Warmup / eager reference
+    flashkda_fwd(
+        None,
+        None,
+        None,
+        g=d["g"],
+        beta=d["beta"],
+        A_log=d["a_log"],
+        dt_bias=d["dt_bias"],
+        out=out_eager,
+        cu_seqlens=d["cu"],
+        state_pool=state_eager,
+        state_indices=d["idx"],
+        raw_cu_seqlens=tuple(d["cu_list"]),
+        qk_raw=d["qk_raw"],
+        v_raw=d["v_raw"],
+        conv_weight=d["conv_weight"],
+        conv_pool=pool_eager,
+        has_initial_state=d["has_init"],
+    )
+    torch.cuda.synchronize()
+
+    out_graph = torch.empty_like(out_eager)
+    state_graph = d["state_pool"].clone()
+    pool_graph = d["conv_pool"].clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        flashkda_fwd(
+            None,
+            None,
+            None,
+            g=d["g"],
+            beta=d["beta"],
+            A_log=d["a_log"],
+            dt_bias=d["dt_bias"],
+            out=out_graph,
+            cu_seqlens=d["cu"],
+            state_pool=state_graph,
+            state_indices=d["idx"],
+            raw_cu_seqlens=tuple(d["cu_list"]),
+            qk_raw=d["qk_raw"],
+            v_raw=d["v_raw"],
+            conv_weight=d["conv_weight"],
+            conv_pool=pool_graph,
+            has_initial_state=d["has_init"],
+        )
+
+    for _ in range(3):
+        state_graph.copy_(d["state_pool"])
+        pool_graph.copy_(d["conv_pool"])
+        out_graph.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out_graph, out_eager, atol=0, rtol=0)
+        torch.testing.assert_close(state_graph, state_eager, atol=0, rtol=0)
+        torch.testing.assert_close(pool_graph, pool_eager, atol=0, rtol=0)
+
+
+def test_fused_validation_errors(monkeypatch):
+    """Contract checks: partial fused inputs, bad beta, small pool, aliases, repair opt-in."""
+    heads = 4
+    d = _make_inputs([16, 16], heads, pool_slots=2, seed=606)
+    T = d["g"].size(0)
+    out = torch.empty((T, heads, 128), device="cuda", dtype=torch.bfloat16)
+
+    # 1. Partial fused inputs (missing qk_raw) must raise ValueError, not silently run unfused
+    with pytest.raises(ValueError, match="fused conv requires"):
+        flashkda_fwd(
+            None,
+            None,
+            None,
+            g=d["g"],
+            beta=d["beta"],
+            A_log=d["a_log"],
+            dt_bias=d["dt_bias"],
+            out=out,
+            v_raw=d["v_raw"],
+            conv_weight=d["conv_weight"],
+            conv_pool=d["conv_pool"],
+        )
+
+    # 2. Missing ordinary q/k/v when unfused
+    with pytest.raises(ValueError, match="q, k, and v are required"):
+        flashkda_fwd(
+            None,
+            None,
+            None,
+            g=d["g"],
+            beta=d["beta"],
+            A_log=d["a_log"],
+            dt_bias=d["dt_bias"],
+            out=out,
+        )
+
+    # 3. Bad beta dtype
+    with pytest.raises(RuntimeError, match="beta"):
+        flashkda_fwd(
+            None,
+            None,
+            None,
+            g=d["g"],
+            beta=d["beta"].float(),
+            A_log=d["a_log"],
+            dt_bias=d["dt_bias"],
+            out=out,
+            cu_seqlens=d["cu"],
+            qk_raw=d["qk_raw"],
+            v_raw=d["v_raw"],
+            conv_weight=d["conv_weight"],
+            conv_pool=d["conv_pool"],
+        )
+
+    # 4. Unindexed conv_pool smaller than N=2
+    tiny_pool = d["conv_pool"][:1].contiguous()
+    with pytest.raises(RuntimeError, match="conv_pool"):
+        flashkda_fwd(
+            None,
+            None,
+            None,
+            g=d["g"],
+            beta=d["beta"],
+            A_log=d["a_log"],
+            dt_bias=d["dt_bias"],
+            out=out,
+            cu_seqlens=d["cu"],
+            qk_raw=d["qk_raw"],
+            v_raw=d["v_raw"],
+            conv_weight=d["conv_weight"],
+            conv_pool=tiny_pool,
+        )
+
+    # 5. Aliasing out with v_raw storage
+    out_alias = d["v_raw"].view(T, heads, 128)
+    with pytest.raises(RuntimeError, match="share storage"):
+        flashkda_fwd(
+            None,
+            None,
+            None,
+            g=d["g"],
+            beta=d["beta"],
+            A_log=d["a_log"],
+            dt_bias=d["dt_bias"],
+            out=out_alias,
+            cu_seqlens=d["cu"],
+            qk_raw=d["qk_raw"],
+            v_raw=d["v_raw"],
+            conv_weight=d["conv_weight"],
+            conv_pool=d["conv_pool"],
+        )
+
+    # 6. Overlapping non-identical initial/final states
+    big_state = torch.randn(3, heads, 128, 64, device="cuda", dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="alias"):
+        flashkda_fwd(
+            None,
+            None,
+            None,
+            g=d["g"],
+            beta=d["beta"],
+            A_log=d["a_log"],
+            dt_bias=d["dt_bias"],
+            out=out,
+            cu_seqlens=d["cu"],
+            initial_state=big_state[:2],
+            final_state=big_state[1:],
+            qk_raw=d["qk_raw"],
+            v_raw=d["v_raw"],
+            conv_weight=d["conv_weight"],
+            conv_pool=d["conv_pool"],
+        )
+
+    # 7. PLA_FLASHKDA_TC02_DIM64_REPAIR=1 must be rejected BEFORE modifying conv_pool
+    pool_before = d["conv_pool"].clone()
+    monkeypatch.setenv("PLA_FLASHKDA_TC02_DIM64_REPAIR", "1")
+    with pytest.raises(RuntimeError, match="PLA_FLASHKDA_TC02_DIM64_REPAIR"):
+        flashkda_fwd(
+            None,
+            None,
+            None,
+            g=d["g"],
+            beta=d["beta"],
+            A_log=d["a_log"],
+            dt_bias=d["dt_bias"],
+            out=out,
+            cu_seqlens=d["cu"],
+            qk_raw=d["qk_raw"],
+            v_raw=d["v_raw"],
+            conv_weight=d["conv_weight"],
+            conv_pool=d["conv_pool"],
+        )
+    torch.testing.assert_close(d["conv_pool"], pool_before, atol=0, rtol=0)

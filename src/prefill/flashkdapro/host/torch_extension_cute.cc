@@ -2685,102 +2685,197 @@ void flashkda_conv_fwd(
     c10::optional<torch::Tensor> cu_seqlens_opt,
     c10::optional<torch::Tensor> state_indices_opt,
     c10::optional<std::vector<int64_t>> raw_cu_seqlens_opt) {
-    TORCH_CHECK(flashkda::host_runtime::current_architecture() ==
-                flashkda::host_runtime::PpuArchitecture::kTc02,
-                "flashkda_conv_fwd requires TC02");
-    TORCH_CHECK(lower_bound == -5.0, "flashkda_conv_fwd requires lower_bound == -5.0");
-    TORCH_CHECK(g.is_cuda() && g.dtype() == torch::kBFloat16 && g.dim() == 3 && g.size(2) == 64,
+    TORCH_CHECK(g.is_cuda() && g.scalar_type() == torch::kBFloat16 && g.dim() == 3 && g.size(2) == 64,
                 "g must be bf16 CUDA [T, H, 64]");
     const c10::cuda::CUDAGuard device_guard(g.device());
+    TORCH_CHECK(flashkda::host_runtime::current_architecture() ==
+                flashkda::host_runtime::PpuArchitecture::kTc02 && cp_cu_count() == 39,
+                "flashkda_conv_fwd requires 39-CU TC02");
+    TORCH_CHECK(lower_bound == -5.0 && std::isfinite(static_cast<float>(scale)),
+                "flashkda_conv_fwd requires lower_bound == -5.0 and a finite FP32 scale");
+    const char* dim64_repair_env = std::getenv("PLA_FLASHKDA_TC02_DIM64_REPAIR");
+    TORCH_CHECK(!(dim64_repair_env && std::string_view(dim64_repair_env) == "1"),
+                "flashkda_conv_fwd does not support PLA_FLASHKDA_TC02_DIM64_REPAIR=1");
 
-    const int T = int(g.size(0));
-    const int H = int(g.size(1));
-    TORCH_CHECK(H == 4 || H == 8 || H == 16 || H == 32 || H == 64,
-                "flashkda_conv_fwd requires H in {4, 8, 16, 32, 64}, got ", H);
-    if (T == 0) return;
+    const int64_t T64 = g.size(0);
+    const int64_t H64 = g.size(1);
+    TORCH_CHECK(H64 == 4 || H64 == 8 || H64 == 16 || H64 == 32 || H64 == 64,
+                "flashkda_conv_fwd requires H in {4, 8, 16, 32, 64}, got ", H64);
+    const int H = int(H64);
+    const auto device = g.device();
 
-    TORCH_CHECK(qk_raw.is_cuda() && qk_raw.device() == g.device()
-                    && qk_raw.dtype() == torch::kBFloat16 && qk_raw.dim() == 2
-                    && qk_raw.size(0) == T && qk_raw.size(1) == 2 * H * 64
+    TORCH_CHECK(qk_raw.is_cuda() && qk_raw.device() == device
+                    && qk_raw.scalar_type() == torch::kBFloat16 && qk_raw.dim() == 2
+                    && qk_raw.size(0) == T64 && qk_raw.size(1) == 2 * H64 * 64
                     && qk_raw.stride(1) == 1,
-                "qk_raw must be bf16 CUDA [T, 2*H*64] with stride(1)==1");
-    TORCH_CHECK(v_raw.is_cuda() && v_raw.device() == g.device()
-                    && v_raw.dtype() == torch::kBFloat16 && v_raw.dim() == 2
-                    && v_raw.size(0) == T && v_raw.size(1) == H * 128
+                "qk_raw must be bf16 CUDA [T, 2*H*64] with stride(1)==1 on g.device");
+    TORCH_CHECK(v_raw.is_cuda() && v_raw.device() == device
+                    && v_raw.scalar_type() == torch::kBFloat16 && v_raw.dim() == 2
+                    && v_raw.size(0) == T64 && v_raw.size(1) == H64 * 128
                     && v_raw.stride(1) == 1,
-                "v_raw must be bf16 CUDA [T, H*128] with stride(1)==1");
-    TORCH_CHECK(conv_weight.is_cuda() && conv_weight.device() == g.device()
-                    && conv_weight.dtype() == torch::kFloat32 && conv_weight.dim() == 2
-                    && conv_weight.size(0) == H * 256 && conv_weight.size(1) == 4,
-                "conv_weight must be fp32 CUDA [H*256, 4]");
-    TORCH_CHECK(conv_pool.is_cuda() && conv_pool.device() == g.device()
-                    && conv_pool.dtype() == torch::kBFloat16 && conv_pool.dim() == 3
-                    && conv_pool.size(1) == 3 && conv_pool.size(2) == H * 256
-                    && conv_pool.stride(2) == 1,
-                "conv_pool must be bf16 CUDA [slots, 3, H*256] with stride(2)==1");
-    TORCH_CHECK(out.is_cuda() && out.device() == g.device()
-                    && out.dtype() == torch::kBFloat16 && out.is_contiguous()
-                    && out.dim() == 3 && out.size(0) == T && out.size(1) == H && out.size(2) == 128,
-                "out must be contiguous bf16 CUDA [T, H, 128]");
-
-    if (qk_raw.stride(0) % 8 != 0 || (reinterpret_cast<uintptr_t>(qk_raw.data_ptr()) & 15) != 0)
-        qk_raw = qk_raw.contiguous();
-    if (v_raw.stride(0) % 8 != 0 || (reinterpret_cast<uintptr_t>(v_raw.data_ptr()) & 15) != 0)
-        v_raw = v_raw.contiguous();
-    if (!conv_weight.is_contiguous()) conv_weight = conv_weight.contiguous();
-    if (!g.is_contiguous()) g = g.contiguous();
-    if (beta.dim() != 2 || beta.stride(1) != 1 || beta.stride(0) > std::numeric_limits<int>::max())
-        beta = beta.contiguous();
-    A_log = A_log.reshape({H}).to(torch::kFloat32).contiguous();
-    dt_bias = dt_bias.reshape({H, 64}).to(torch::kFloat32).contiguous();
-
-    bool is_varlen = cu_seqlens_opt.has_value();
-    int N = 1;
-    const int32_t* cu = nullptr;
-    torch::Tensor cu_t;
-    if (is_varlen) {
-        cu_t = cu_seqlens_opt.value();
-        if (cu_t.dtype() == torch::kLong) cu_t = cu_t.to(torch::kInt32);
-        if (!cu_t.is_contiguous()) cu_t = cu_t.contiguous();
-        TORCH_CHECK(cu_t.is_cuda() && cu_t.device() == g.device()
-                        && cu_t.dtype() == torch::kInt32 && cu_t.dim() == 1 && cu_t.numel() >= 2,
-                    "cu_seqlens must be int32 CUDA [N+1]");
-        N = int(cu_t.numel()) - 1;
-        cu = cu_t.data_ptr<int32_t>();
-    }
-
-    torch::Tensor has_init_t;
-    const bool* has_init_ptr = nullptr;
-    if (has_initial_state_opt.has_value()) {
-        has_init_t = has_initial_state_opt.value();
-        if (!has_init_t.is_contiguous()) has_init_t = has_init_t.contiguous();
-        TORCH_CHECK(has_init_t.is_cuda() && has_init_t.device() == g.device()
-                        && has_init_t.dtype() == torch::kBool && has_init_t.dim() == 1
-                        && has_init_t.numel() >= N,
-                    "has_initial_state must be bool CUDA [N]");
-        has_init_ptr = has_init_t.data_ptr<bool>();
-    }
+                "v_raw must be bf16 CUDA [T, H*128] with stride(1)==1 on g.device");
+    TORCH_CHECK(conv_weight.is_cuda() && conv_weight.device() == device
+                    && conv_weight.scalar_type() == torch::kFloat32 && conv_weight.dim() == 2
+                    && conv_weight.size(0) == H64 * 256 && conv_weight.size(1) == 4,
+                "conv_weight must be fp32 CUDA [H*256, 4] on g.device");
+    TORCH_CHECK(conv_pool.is_cuda() && conv_pool.device() == device
+                    && conv_pool.scalar_type() == torch::kBFloat16 && conv_pool.dim() == 3
+                    && conv_pool.size(0) > 0 && conv_pool.size(0) <= INT32_MAX
+                    && conv_pool.size(1) == 3 && conv_pool.size(2) == H64 * 256
+                    && conv_pool.stride(2) == 1 && conv_pool.stride(1) >= H64 * 256
+                    && (conv_pool.size(0) <= 1 || conv_pool.stride(0) >= 3 * conv_pool.stride(1)),
+                "conv_pool must be non-overlapping bf16 CUDA [slots, 3, H*256] with stride(2)==1 on g.device");
+    TORCH_CHECK(beta.is_cuda() && beta.device() == device
+                    && beta.scalar_type() == torch::kBFloat16 && beta.dim() == 2
+                    && beta.size(0) == T64 && beta.size(1) == H64,
+                "beta must be bf16 CUDA [T, H] on g.device");
+    TORCH_CHECK(A_log.is_cuda() && A_log.device() == device
+                    && (A_log.scalar_type() == torch::kFloat32 || A_log.scalar_type() == torch::kBFloat16)
+                    && A_log.numel() == H64,
+                "A_log must be CUDA [H] (fp32/bf16) on g.device");
+    TORCH_CHECK(dt_bias.is_cuda() && dt_bias.device() == device
+                    && (dt_bias.scalar_type() == torch::kFloat32 || dt_bias.scalar_type() == torch::kBFloat16)
+                    && dt_bias.numel() == H64 * 64,
+                "dt_bias must be CUDA [H, 64] (fp32/bf16) on g.device");
+    TORCH_CHECK(out.is_cuda() && out.device() == device
+                    && out.scalar_type() == torch::kBFloat16 && out.is_contiguous()
+                    && out.dim() == 3 && out.size(0) == T64 && out.size(1) == H64 && out.size(2) == 128,
+                "out must be contiguous bf16 CUDA [T, H, 128] on g.device");
 
     torch::Tensor initial = initial_state_opt.value_or(torch::Tensor());
     torch::Tensor final_s = final_state_opt.value_or(torch::Tensor());
     torch::Tensor indices = state_indices_opt.value_or(torch::Tensor());
+    torch::Tensor cu_t = cu_seqlens_opt.value_or(torch::Tensor());
+    torch::Tensor has_init_t = has_initial_state_opt.value_or(torch::Tensor());
+
+    const bool is_varlen = cu_t.defined();
+    int64_t N64 = 1;
+    if (is_varlen) {
+        TORCH_CHECK(cu_t.is_cuda() && cu_t.device() == device
+                        && (cu_t.scalar_type() == torch::kInt32 || cu_t.scalar_type() == torch::kLong)
+                        && cu_t.dim() == 1 && cu_t.numel() >= 2,
+                    "cu_seqlens must be int32/int64 CUDA [N+1] on g.device");
+        N64 = cu_t.numel() - 1;
+    }
+    TORCH_CHECK(N64 >= 1 && (T64 + 15 * N64) / 16 <= INT32_MAX && N64 * H64 <= INT32_MAX / 32,
+                "flashkda_conv_fwd batch/token geometry overflows int32");
+    const int T = int(T64);
+    const int N = int(N64);
+
+    if (has_init_t.defined()) {
+        TORCH_CHECK(has_init_t.is_cuda() && has_init_t.device() == device
+                        && has_init_t.scalar_type() == torch::kBool && has_init_t.dim() == 1
+                        && has_init_t.numel() >= N64,
+                    "has_initial_state must be bool CUDA [N] on g.device");
+    }
+
     const bool indexed_state = indices.defined();
     if (indexed_state) {
-        if (!indices.is_contiguous()) indices = indices.contiguous();
-        TORCH_CHECK(indices.is_cuda() && indices.device() == g.device()
-                        && indices.dtype() == torch::kInt32 && indices.dim() == 1
-                        && indices.numel() >= N,
-                    "state_indices must be int32 CUDA [N]");
+        TORCH_CHECK(indices.is_cuda() && indices.device() == device
+                        && indices.scalar_type() == torch::kInt32 && indices.dim() == 1
+                        && indices.numel() == N64,
+                    "state_indices must be int32 CUDA [N] on g.device");
+    } else {
+        TORCH_CHECK(conv_pool.size(0) >= N64,
+                    "conv_pool must have at least N slots when state_indices is not provided");
     }
+
     for (const auto* st : {&initial, &final_s}) {
         if (st->defined()) {
-            TORCH_CHECK(st->is_cuda() && st->device() == g.device()
-                            && st->dtype() == torch::kFloat32 && st->is_contiguous()
-                            && st->dim() == 4 && st->size(1) == H
-                            && st->size(2) == 128 && st->size(3) == 64,
-                        "DK=64 fused conv states must be contiguous fp32 [slots/N, H, 128, 64]");
+            TORCH_CHECK(st->is_cuda() && st->device() == device
+                            && st->scalar_type() == torch::kFloat32
+                            && st->dim() == 4 && st->size(0) > 0 && st->size(0) <= INT32_MAX
+                            && (indexed_state || st->size(0) == N64)
+                            && st->size(1) == H64 && st->size(2) == 128 && st->size(3) == 64,
+                        "DK=64 fused conv states must be fp32 CUDA [slots/N, H, 128, 64] on g.device");
         }
     }
+
+    // Validate aliases on original caller views before any staging clones/gathers.
+    flashkda::layout::check_aliases(
+        {&qk_raw, &v_raw, &conv_weight, &g, &beta, &A_log, &dt_bias},
+        out, initial, final_s);
+    for (const auto* x : {&qk_raw, &v_raw, &conv_weight, &has_init_t, &g, &beta,
+                          &A_log, &dt_bias, &out, &initial, &final_s}) {
+        TORCH_CHECK(!flashkda::layout::same_storage(conv_pool, *x),
+                    "conv_pool must not share storage with any other input, output, or state");
+    }
+    if (has_init_t.defined()) {
+        TORCH_CHECK(!flashkda::layout::same_storage(has_init_t, out) &&
+                        !flashkda::layout::same_storage(has_init_t, final_s),
+                    "has_initial_state must not share storage with writable output or state");
+    }
+
+    if (T == 0) return;
+
+    // Record all original caller allocations on the launch stream before staging replaces views.
+    const auto cuda_stream = c10::cuda::getCurrentCUDAStream(g.get_device());
+    flashkda::layout::record_tensors(
+        {&qk_raw, &v_raw, &conv_weight, &conv_pool, &has_init_t, &g, &beta, &A_log, &dt_bias},
+        cuda_stream);
+    flashkda::layout::record_tensors(
+        {&out, &initial, &final_s, &cu_t, &indices},
+        cuda_stream);
+
+    // Stage misaligned/strided inputs into 16B-aligned contiguous buffers (no-op on aligned views).
+    auto needs_raw_stage = [](const torch::Tensor& x) {
+        const int64_t s = x.size(0) > 1 ? x.stride(0) : x.size(1);
+        return s < x.size(1) || (s % 8) != 0 ||
+               (reinterpret_cast<uintptr_t>(x.data_ptr()) & 15) != 0;
+    };
+    if (needs_raw_stage(qk_raw)) qk_raw = qk_raw.clone(at::MemoryFormat::Contiguous);
+    if (needs_raw_stage(v_raw)) v_raw = v_raw.clone(at::MemoryFormat::Contiguous);
+    flashkda::layout::stage_dense(conv_weight, 16);
+    flashkda::layout::stage_dense(g, 16);
+    if (!flashkda::layout::beta_native(beta))
+        beta = beta.clone(at::MemoryFormat::Contiguous);
+    if (A_log.scalar_type() != torch::kFloat32) A_log = A_log.to(torch::kFloat32);
+    flashkda::layout::stage_dense(A_log, 4);
+    A_log = A_log.reshape({H});
+    if (dt_bias.scalar_type() != torch::kFloat32) dt_bias = dt_bias.to(torch::kFloat32);
+    flashkda::layout::stage_dense(dt_bias, 16);
+    dt_bias = dt_bias.reshape({H, 64});
+
+    // Stage misaligned/odd-stride conv_pool views so uint32_t reads/writes stay 4B aligned.
+    torch::Tensor conv_pool_target;
+    const bool pool_aligned =
+        (reinterpret_cast<uintptr_t>(conv_pool.data_ptr()) & 3) == 0 &&
+        (conv_pool.size(0) <= 1 || (conv_pool.stride(0) & 1) == 0) &&
+        (conv_pool.stride(1) & 1) == 0;
+    if (!pool_aligned) {
+        conv_pool_target = conv_pool;
+        conv_pool = conv_pool.clone(at::MemoryFormat::Contiguous);
+    }
+
+    // Stage misaligned BF16 output views for scan_fast's uint4 stores.
+    torch::Tensor output_target;
+    if (!flashkda::layout::dense(out, 16)) {
+        output_target = out;
+        out = out.clone(at::MemoryFormat::Contiguous);
+    }
+
+    // Normalize metadata tensors and protect them against aliasing with writable buffers.
+    auto preserve_metadata = [&](torch::Tensor& meta) {
+        if (!meta.defined()) return;
+        const bool alias = flashkda::layout::same_storage(meta, out) ||
+                           flashkda::layout::same_storage(meta, final_s) ||
+                           flashkda::layout::same_storage(meta, conv_pool);
+        if (alias || !meta.is_contiguous())
+            meta = meta.clone(at::MemoryFormat::Contiguous);
+    };
+    if (is_varlen) {
+        if (cu_t.scalar_type() == torch::kLong) cu_t = cu_t.to(torch::kInt32);
+        preserve_metadata(cu_t);
+    }
+    if (has_init_t.defined()) preserve_metadata(has_init_t);
+    if (indexed_state) preserve_metadata(indices);
+
+    // Keep caller's state_indices for conv_pool even if stage_states gathers/scatters recurrent states.
+    torch::Tensor conv_indices_t = indices;
+    auto staged = flashkda::layout::stage_states("flashkda_conv_fwd", initial, final_s, indices, out);
+
+    const int32_t* cu = is_varlen ? cu_t.data_ptr<int32_t>() : nullptr;
+    const bool* has_init_ptr = has_init_t.defined() ? has_init_t.data_ptr<bool>() : nullptr;
 
     flashkda::ConditionedArguments cond{};
     cond.q = nullptr;
@@ -2794,7 +2889,7 @@ void flashkda_conv_fwd(
     cond.initial_state = initial.defined() ? initial.data_ptr() : nullptr;
     cond.final_state = final_s.defined() ? final_s.data_ptr() : nullptr;
     cond.cu = cu;
-    cond.indices = indexed_state ? indices.data_ptr<int32_t>() : nullptr;
+    cond.indices = indices.defined() ? indices.data_ptr<int32_t>() : nullptr;
     cond.tokens = T;
     cond.heads = H;
     cond.sequences = N;
@@ -2815,11 +2910,13 @@ void flashkda_conv_fwd(
     conv_args.conv_weight = conv_weight.data_ptr<float>();
     conv_args.conv_pool = conv_pool.data_ptr();
     conv_args.has_initial_state = has_init_ptr;
+    conv_args.conv_indices = conv_indices_t.defined() ? conv_indices_t.data_ptr<int32_t>() : nullptr;
     conv_args.v_conv = nullptr;
-    conv_args.stride_qk_tok = qk_raw.stride(0);
-    conv_args.stride_v_tok = v_raw.stride(0);
-    conv_args.stride_pool_slot = conv_pool.stride(0);
+    conv_args.stride_qk_tok = qk_raw.size(0) > 1 ? qk_raw.stride(0) : qk_raw.size(1);
+    conv_args.stride_v_tok = v_raw.size(0) > 1 ? v_raw.stride(0) : v_raw.size(1);
+    conv_args.stride_pool_slot = conv_pool.size(0) > 1 ? conv_pool.stride(0) : conv_pool.size(1) * conv_pool.size(2);
     conv_args.stride_pool_row = conv_pool.stride(1);
+    conv_args.pool_slots = int(conv_pool.size(0));
 
     const int tiles = flashkda::dim64_tile_count(T, N);
     auto workspace = torch::empty(
@@ -2848,6 +2945,9 @@ void flashkda_conv_fwd(
     const int err = flashkda::launch_dim64_conv(
         cond, conv_args, stream, workspace.data_ptr(), tiles);
     TORCH_CHECK(err == int(hggcSuccess), "FlashKDA DK=64 fused conv launch failed: ", err);
+    staged.publish();
+    if (conv_pool_target.defined()) conv_pool_target.copy_(conv_pool);
+    if (output_target.defined()) output_target.copy_(out);
 }
 
 // flashkda_cp_stages: debug view of the CP pipeline's first two passes.  Runs

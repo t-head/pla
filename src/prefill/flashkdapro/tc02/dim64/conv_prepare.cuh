@@ -182,7 +182,8 @@ void conv_prepare(ConditionedArguments a, Dim64ConvArguments conv,
 
     // Overlap conv weight loads + conv_pool initial state read + tail state update.
     const int col = lane * 2;
-    const int slot_id = a.indices ? a.indices[seq_id] : seq_id;
+    const int32_t* conv_idx = conv.conv_indices ? conv.conv_indices : a.indices;
+    const int slot_id = conv_idx ? conv_idx[seq_id] : seq_id;
     const bool has_init = conv.has_initial_state ? conv.has_initial_state[seq_id] : false;
 
     int global_ch = 0;
@@ -207,7 +208,7 @@ void conv_prepare(ConditionedArguments a, Dim64ConvArguments conv,
     load_conv_weights_pair(conv.conv_weight, global_ch, w0, w1, w2, w3);
 
     uint32_t ic0 = 0u, ic1 = 0u, ic2 = 0u;
-    if (local == 0 && conv_pool && slot_id >= 0) {
+    if (local == 0 && conv_pool && slot_id >= 0 && slot_id < conv.pool_slots) {
         BF16* state_base = conv_pool + int64_t(slot_id) * conv.stride_pool_slot + global_ch;
         if (has_init) {
             ic0 = *reinterpret_cast<const uint32_t*>(state_base + 0 * conv.stride_pool_row);
