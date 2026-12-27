@@ -36,6 +36,17 @@ Both ops are implemented entirely in C++/CUDA (``src/decode``):
     Recurrent KDA from raw gate/beta inputs. Signature-compatible with vLLM's
     Triton ``fused_recurrent_kda``, plus a trailing ``is_sglang`` switch so
     sglang can share the entry point. Used for speculative decoding only.
+    TC02 also supports DK=64, DV=128 with BF16 or FP16 activations and raw
+    gates, FP32 A_log, dt_bias and state [slots,H,128,64]. A 2D vLLM slot
+    table records one state per step. For DK=64, the table and accepted
+    counts may include extra graph rows after the requests described by
+    cu_seqlens. A 1D table commits the final state.
+    Active requests must have disjoint state slots. The output and state
+    must use separate, non-overlapping storage from each other and all inputs.
+    For DK=64 vLLM tables, nonpositive destination IDs skip that write.
+    An out-of-range positive destination invalidates the request before
+    any state write. The kernel zeros that request's output. Eager sanity
+    checks raise instead when enabled.
 
 ``fused_kda_decode_mega_forward``
     Single-kernel KDA decode exposing the ``torch.ops._C.fused_kda_decode``
@@ -58,10 +69,12 @@ import torch  # noqa: F401
 from .._C import fused_recurrent_kda
 from .._C import fused_kda_decode_mega_forward
 
+KDA_VERIFY_SUPPORTS_TC02_DK64 = True
 KDA_MEGA_SUPPORTS_TC02_DK64 = True
 KDA_MEGA_SUPPORTS_TC02_DK64_SPLIT = True
 
 __all__ = [
+    'KDA_VERIFY_SUPPORTS_TC02_DK64',
     'KDA_MEGA_SUPPORTS_TC02_DK64',
     'KDA_MEGA_SUPPORTS_TC02_DK64_SPLIT',
     'fused_recurrent_kda',

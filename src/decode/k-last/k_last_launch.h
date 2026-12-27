@@ -62,6 +62,29 @@ KLastDecodePlan k_last_decode_plan(int device, int batch, int heads, bool bf16_s
                                    int fallback_rows);
 void launch_k_last_decode(const KLastDecodeArgs& args, KLastDecodePlan plan, hggcStream_t stream);
 
+// Metadata may mix int32 and int64 on the same call, e.g. after cumsum.
+// Preserve the original widths so graph replay does not need cast kernels.
+struct KdaIndexView {
+    const void* data;
+    bool wide;
+};
+
+// Indexed KDA takes strided outputs and mixed-width metadata directly.
+struct KdaIndexed64Args {
+    const void *q, *k, *v, *g, *beta;
+    const float *a_log, *bias;
+    float* state;
+    void* out;
+    KdaIndexView offsets, indices, accepted;
+    int64_t q_row, k_row, v_row, g_row, beta_row, out_row;
+    int64_t state_slot, index_row, slots, columns;
+    int tokens, heads, batch;
+    float lower_bound;
+    bool is_sglang, fp16;
+};
+
+void launch_kda_indexed64(const KdaIndexed64Args& args, hggcStream_t stream);
+
 // The dense chain owns a private FP32 state; storage dtype applies only to
 // initial reads and checkpoint writes. Pool pitches remain caller supplied.
 struct KLastVerifyArgs {
