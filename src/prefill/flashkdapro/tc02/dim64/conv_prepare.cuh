@@ -183,9 +183,9 @@ void conv_prepare(ConditionedArguments a, Dim64ConvArguments conv,
     cp_async_fence_all();
 
     // Overlap conv weight loads + conv_pool initial state read + tail state update.
+    // Use conv.conv_indices exclusively (nullptr means sequence-ordered [0..N-1] scratch).
     const int col = lane * 2;
-    const int32_t* conv_idx = conv.conv_indices ? conv.conv_indices : a.indices;
-    const int slot_id = conv_idx ? conv_idx[seq_id] : seq_id;
+    const int slot_id = conv.conv_indices ? conv.conv_indices[seq_id] : seq_id;
     const bool has_init = conv.has_initial_state ? conv.has_initial_state[seq_id] : false;
 
     int global_ch = 0;

@@ -2813,6 +2813,31 @@ void flashkda_conv_fwd(
                         "DK=64 fused conv states must be fp32 CUDA [slots/N, H, 128, 64] on g.device");
         }
     }
+    if (final_s.defined()) {
+        auto is_non_overlapping = [](const torch::Tensor& t) {
+            std::vector<std::pair<int64_t, int64_t>> dims;
+            dims.reserve(t.dim());
+            for (int64_t d = 0; d < t.dim(); ++d) {
+                const int64_t sz = t.size(d);
+                if (sz <= 1) continue;
+                const int64_t st = t.stride(d);
+                if (st == 0 || st == std::numeric_limits<int64_t>::min()) return false;
+                dims.emplace_back(st < 0 ? -st : st, sz);
+            }
+            std::sort(dims.begin(), dims.end());
+            int64_t max_offset = 0;
+            for (const auto& [abs_st, sz] : dims) {
+                if (abs_st <= max_offset) return false;
+                const int64_t span = sz - 1;
+                if (abs_st > (std::numeric_limits<int64_t>::max() - max_offset) / span)
+                    return false;
+                max_offset += span * abs_st;
+            }
+            return true;
+        };
+        TORCH_CHECK(is_non_overlapping(final_s),
+                    "final_state / state_pool must not have internally overlapping elements");
+    }
 
     // Validate aliases on original caller views before any staging clones/gathers.
     flashkda::layout::check_aliases(

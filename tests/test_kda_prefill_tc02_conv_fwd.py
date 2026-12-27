@@ -485,6 +485,96 @@ def test_fused_misaligned_and_strided_views():
     assert torch.all(pool_padded[:, :, -1] == -5)
     assert torch.all(state_buf[:1] == -9)
 
+    # Independently staged odd-stride conv_pool with DENSE aligned state_pool
+    # and non-identity state_indices=[2, 0]: conv_prepare must index sequence-ordered
+    # conv scratch via seq_id rather than falling back to a.indices.
+    pool_indep_pad = torch.full(
+        (slots, 3, heads * 256 + 1), -5, device="cuda", dtype=torch.bfloat16
+    )
+    pool_indep = pool_indep_pad[:, :, : heads * 256]
+    pool_indep.copy_(d["conv_pool"])
+    state_dense = d["state_pool"].clone()
+    out_indep = torch.empty_like(out_gold)
+    flashkda_fwd(
+        None,
+        None,
+        None,
+        g=d["g"],
+        beta=d["beta"],
+        A_log=d["a_log"],
+        dt_bias=d["dt_bias"],
+        out=out_indep,
+        cu_seqlens=d["cu"],
+        state_pool=state_dense,
+        state_indices=d["idx"],
+        raw_cu_seqlens=tuple(d["cu_list"]),
+        qk_raw=d["qk_raw"],
+        v_raw=d["v_raw"],
+        conv_weight=d["conv_weight"],
+        conv_pool=pool_indep,
+        has_initial_state=d["has_init"],
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out_indep, out_gold, atol=0, rtol=0)
+    torch.testing.assert_close(pool_indep, pool_gold, atol=0, rtol=0)
+    torch.testing.assert_close(state_dense, state_gold, atol=0, rtol=0)
+    assert torch.all(pool_indep_pad[:, :, -1] == -5)
+
+    # Broadcast read-only initial_state (zero slot stride) with non-overlapping strided final_state
+    init_single = torch.randn(1, heads, 128, 64, device="cuda", dtype=torch.float32) * 0.2
+    init_bcast = init_single.expand(len(seqlens), heads, 128, 64)
+    init_dense = init_bcast.contiguous()
+    final_gold = torch.empty((len(seqlens), heads, 128, 64), device="cuda", dtype=torch.float32)
+    out_bcast_gold = torch.empty_like(out_gold)
+    pool_bcast_gold = d["conv_pool"].clone()
+    flashkda_fwd(
+        None,
+        None,
+        None,
+        g=d["g"],
+        beta=d["beta"],
+        A_log=d["a_log"],
+        dt_bias=d["dt_bias"],
+        out=out_bcast_gold,
+        cu_seqlens=d["cu"],
+        initial_state=init_dense,
+        final_state=final_gold,
+        qk_raw=d["qk_raw"],
+        v_raw=d["v_raw"],
+        conv_weight=d["conv_weight"],
+        conv_pool=pool_bcast_gold,
+        has_initial_state=d["has_init"],
+    )
+    final_wide = torch.full(
+        (len(seqlens), heads + 2, 128, 64), -7.0, device="cuda", dtype=torch.float32
+    )
+    final_strided = final_wide[:, :heads, :, :]
+    out_bcast = torch.empty_like(out_gold)
+    pool_bcast = d["conv_pool"].clone()
+    flashkda_fwd(
+        None,
+        None,
+        None,
+        g=d["g"],
+        beta=d["beta"],
+        A_log=d["a_log"],
+        dt_bias=d["dt_bias"],
+        out=out_bcast,
+        cu_seqlens=d["cu"],
+        initial_state=init_bcast,
+        final_state=final_strided,
+        qk_raw=d["qk_raw"],
+        v_raw=d["v_raw"],
+        conv_weight=d["conv_weight"],
+        conv_pool=pool_bcast,
+        has_initial_state=d["has_init"],
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out_bcast, out_bcast_gold, atol=0, rtol=0)
+    torch.testing.assert_close(final_strided, final_gold, atol=0, rtol=0)
+    torch.testing.assert_close(pool_bcast, pool_bcast_gold, atol=0, rtol=0)
+    assert torch.all(final_wide[:, heads:, :, :] == -7.0)
+
 
 def test_fused_graph_capture_and_replay():
     """Fused conv_prepare + scan must be Graph capture & replay safe."""
@@ -931,3 +1021,43 @@ def test_fused_validation_errors(monkeypatch):
             conv_pool=d["conv_pool"],
         )
     monkeypatch.delenv("PLA_SANITY_CHECK", raising=False)
+
+    # 12. Internally overlapping writable final_state / state_pool views must be rejected
+    expanded_state = torch.randn(1, heads, 128, 64, device="cuda", dtype=torch.float32).expand(
+        2, heads, 128, 64
+    )
+    with pytest.raises(RuntimeError, match="overlapping"):
+        flashkda_fwd(
+            None,
+            None,
+            None,
+            g=d["g"],
+            beta=d["beta"],
+            A_log=d["a_log"],
+            dt_bias=d["dt_bias"],
+            out=out,
+            cu_seqlens=d["cu"],
+            final_state=expanded_state,
+            qk_raw=d["qk_raw"],
+            v_raw=d["v_raw"],
+            conv_weight=d["conv_weight"],
+            conv_pool=d["conv_pool"],
+        )
+    with pytest.raises(RuntimeError, match="overlapping"):
+        flashkda_fwd(
+            None,
+            None,
+            None,
+            g=d["g"],
+            beta=d["beta"],
+            A_log=d["a_log"],
+            dt_bias=d["dt_bias"],
+            out=out,
+            cu_seqlens=d["cu"],
+            state_pool=expanded_state,
+            state_indices=torch.tensor([0, 1], device="cuda", dtype=torch.int32),
+            qk_raw=d["qk_raw"],
+            v_raw=d["v_raw"],
+            conv_weight=d["conv_weight"],
+            conv_pool=d["conv_pool"],
+        )
