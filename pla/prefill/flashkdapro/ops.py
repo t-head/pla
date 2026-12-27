@@ -249,13 +249,14 @@ def flashkda_fwd(
             if cu_seqlens.dtype not in (torch.int32, torch.int64):
                 raise ValueError("cu_seqlens must be int32 or int64")
             if cu_seqlens.dtype == torch.int64:
-                if not _is_stream_capturing(g):
-                    endpoint = int(cu_seqlens[-1].item())
-                    i32 = torch.iinfo(torch.int32)
-                    if endpoint < i32.min or endpoint > i32.max:
-                        raise ValueError(
-                            f"cu_seqlens endpoint {endpoint} exceeds int32 range"
-                        )
+                i32 = torch.iinfo(torch.int32)
+                if raw_cu_seqlens is not None and len(raw_cu_seqlens) == cu_seqlens.numel():
+                    if any(v < i32.min or v > i32.max for v in raw_cu_seqlens):
+                        raise ValueError("cu_seqlens values exceed int32 range")
+                elif not _is_stream_capturing(g):
+                    out_of_range = (cu_seqlens < i32.min) | (cu_seqlens > i32.max)
+                    if bool(out_of_range.any().item()):
+                        raise ValueError("cu_seqlens values exceed int32 range")
                 cu32 = cu_seqlens.to(torch.int32).contiguous()
             else:
                 cu32 = cu_seqlens.contiguous()

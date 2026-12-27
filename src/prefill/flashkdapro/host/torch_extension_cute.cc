@@ -2815,6 +2815,7 @@ void flashkda_conv_fwd(
     }
     if (final_s.defined()) {
         auto is_non_overlapping = [](const torch::Tensor& t) {
+            // Fast path: standard non-interleaved strided/permuted/padded views.
             std::vector<std::pair<int64_t, int64_t>> dims;
             dims.reserve(t.dim());
             for (int64_t d = 0; d < t.dim(); ++d) {
@@ -2826,12 +2827,52 @@ void flashkda_conv_fwd(
             }
             std::sort(dims.begin(), dims.end());
             int64_t max_offset = 0;
+            bool nested_ok = true;
             for (const auto& [abs_st, sz] : dims) {
-                if (abs_st <= max_offset) return false;
+                if (abs_st <= max_offset) {
+                    nested_ok = false;
+                    break;
+                }
                 const int64_t span = sz - 1;
-                if (abs_st > (std::numeric_limits<int64_t>::max() - max_offset) / span)
-                    return false;
+                if (abs_st > (std::numeric_limits<int64_t>::max() - max_offset) / span) {
+                    nested_ok = false;
+                    break;
+                }
                 max_offset += span * abs_st;
+            }
+            if (nested_ok) return true;
+
+            // Exact O(H) check for interleaved [slots, H, 128, 64] block layouts where
+            // inner [128, 64] elements are non-overlapping and every distinct (slot, head)
+            // block interval [base, base + inner_span] is disjoint.
+            const int64_t slots = t.size(0);
+            const int64_t heads = t.size(1);
+            const __int128 s0 = t.stride(0);
+            const __int128 s1 = t.stride(1);
+            const __int128 s2 = t.stride(2);
+            const __int128 s3 = t.stride(3);
+            const __int128 abs2 = s2 < 0 ? -s2 : s2;
+            const __int128 abs3 = s3 < 0 ? -s3 : s3;
+            const bool inner_ok =
+                (abs3 > 0 && abs2 > __int128(63) * abs3) ||
+                (abs2 > 0 && abs3 > __int128(127) * abs2);
+            if (!inner_ok) return false;
+            const __int128 inner_span = __int128(127) * abs2 + __int128(63) * abs3;
+            auto abs128 = [](__int128 x) { return x < 0 ? -x : x; };
+            if (slots > 1 && abs128(s0) <= inner_span) return false;
+            if (heads > 1 && abs128(s1) <= inner_span) return false;
+            if (slots > 1 && heads > 1) {
+                const __int128 max_ds = slots - 1;
+                for (int64_t dh = 1; dh < heads; ++dh) {
+                    const __int128 target = -__int128(dh) * s1;
+                    const __int128 q = target / s0;
+                    for (__int128 cand = q - 1; cand <= q + 1; ++cand) {
+                        __int128 ds = cand;
+                        if (ds < -max_ds) ds = -max_ds;
+                        if (ds > max_ds) ds = max_ds;
+                        if (abs128(ds * s0 + __int128(dh) * s1) <= inner_span) return false;
+                    }
+                }
             }
             return true;
         };
@@ -2880,7 +2921,14 @@ void flashkda_conv_fwd(
     };
     if (is_varlen) {
         if (cu_t.scalar_type() == torch::kLong) {
-            if (!capturing) {
+            if (raw_cu_seqlens_opt.has_value() &&
+                raw_cu_seqlens_opt->size() == size_t(N64 + 1)) {
+                for (int64_t v : *raw_cu_seqlens_opt) {
+                    TORCH_CHECK(v >= std::numeric_limits<int32_t>::min() &&
+                                v <= std::numeric_limits<int32_t>::max(),
+                                "cu_seqlens value ", v, " exceeds int32 range");
+                }
+            } else if (!capturing) {
                 const auto host = cu_t.to(torch::kCPU).contiguous();
                 const int64_t* p = host.data_ptr<int64_t>();
                 for (int64_t i = 0; i < host.numel(); ++i) {

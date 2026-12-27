@@ -907,24 +907,32 @@ def test_fused_validation_errors(monkeypatch):
     torch.testing.assert_close(d["conv_pool"], pool_before, atol=0, rtol=0)
     monkeypatch.delenv("PLA_FLASHKDA_TC02_DIM64_REPAIR", raising=False)
 
-    # 8. Overflowing int64 cu_seqlens must be rejected before narrowing
-    bad_cu = torch.tensor([0, 16, (1 << 32) + 32], device="cuda", dtype=torch.int64)
-    with pytest.raises(ValueError, match="exceeds? int32 range"):
-        flashkda_fwd(
-            None,
-            None,
-            None,
-            g=d["g"],
-            beta=d["beta"],
-            A_log=d["a_log"],
-            dt_bias=d["dt_bias"],
-            out=out,
-            cu_seqlens=bad_cu,
-            qk_raw=d["qk_raw"],
-            v_raw=d["v_raw"],
-            conv_weight=d["conv_weight"],
-            conv_pool=d["conv_pool"],
-        )
+    # 8. Overflowing int64 cu_seqlens (both endpoint and interior entries, and via raw_cu_seqlens) must be rejected
+    for bad_cu, raw_cu in (
+        (torch.tensor([0, 16, (1 << 32) + 32], device="cuda", dtype=torch.int64), None),
+        (torch.tensor([0, (1 << 32) + 16, 32], device="cuda", dtype=torch.int64), None),
+        (
+            torch.tensor([0, 16, 32], device="cuda", dtype=torch.int64),
+            (0, (1 << 32) + 16, 32),
+        ),
+    ):
+        with pytest.raises(ValueError, match="exceeds? int32 range"):
+            flashkda_fwd(
+                None,
+                None,
+                None,
+                g=d["g"],
+                beta=d["beta"],
+                A_log=d["a_log"],
+                dt_bias=d["dt_bias"],
+                out=out,
+                cu_seqlens=bad_cu,
+                raw_cu_seqlens=raw_cu,
+                qk_raw=d["qk_raw"],
+                v_raw=d["v_raw"],
+                conv_weight=d["conv_weight"],
+                conv_pool=d["conv_pool"],
+            )
 
     # 9. PLA_BYPASS_EXEC=1 (snapshotted at extension import time) must be side-effect free
     bypass_script = (
@@ -1061,3 +1069,74 @@ def test_fused_validation_errors(monkeypatch):
             conv_weight=d["conv_weight"],
             conv_pool=d["conv_pool"],
         )
+
+    # Interleaved [4, 4, 128, 64] with strides (16384, 24576, 64, 1) collides at slot=3,h=0 vs slot=0,h=2
+    interleaved_buf = torch.zeros(16 * 8192, device="cuda", dtype=torch.float32)
+    colliding_pool = interleaved_buf.as_strided((4, heads, 128, 64), (16384, 24576, 64, 1))
+    with pytest.raises(RuntimeError, match="overlapping"):
+        flashkda_fwd(
+            None,
+            None,
+            None,
+            g=d["g"],
+            beta=d["beta"],
+            A_log=d["a_log"],
+            dt_bias=d["dt_bias"],
+            out=out,
+            cu_seqlens=d["cu"],
+            state_pool=colliding_pool,
+            state_indices=torch.tensor([0, 1], device="cuda", dtype=torch.int32),
+            qk_raw=d["qk_raw"],
+            v_raw=d["v_raw"],
+            conv_weight=d["conv_weight"],
+            conv_pool=d["conv_pool"],
+        )
+
+    # Interleaved [3, 4, 128, 64] with strides (16384, 24576, 64, 1) is strictly non-overlapping and must succeed
+    valid_pool = interleaved_buf.as_strided((3, heads, 128, 64), (16384, 24576, 64, 1))
+    ref_pool = torch.randn(3, heads, 128, 64, device="cuda", dtype=torch.float32) * 0.2
+    valid_pool.copy_(ref_pool)
+    idx_ilv = torch.tensor([2, 0], device="cuda", dtype=torch.int32)
+    out_ilv_ref = torch.empty_like(out)
+    pool_ilv_init = torch.randn(3, 3, heads * 256, device="cuda", dtype=torch.bfloat16) * 0.2
+    pool_ilv_ref = pool_ilv_init.clone()
+    flashkda_fwd(
+        None,
+        None,
+        None,
+        g=d["g"],
+        beta=d["beta"],
+        A_log=d["a_log"],
+        dt_bias=d["dt_bias"],
+        out=out_ilv_ref,
+        cu_seqlens=d["cu"],
+        state_pool=ref_pool,
+        state_indices=idx_ilv,
+        qk_raw=d["qk_raw"],
+        v_raw=d["v_raw"],
+        conv_weight=d["conv_weight"],
+        conv_pool=pool_ilv_ref,
+    )
+    out_ilv = torch.empty_like(out)
+    pool_ilv = pool_ilv_init.clone()
+    flashkda_fwd(
+        None,
+        None,
+        None,
+        g=d["g"],
+        beta=d["beta"],
+        A_log=d["a_log"],
+        dt_bias=d["dt_bias"],
+        out=out_ilv,
+        cu_seqlens=d["cu"],
+        state_pool=valid_pool,
+        state_indices=idx_ilv,
+        qk_raw=d["qk_raw"],
+        v_raw=d["v_raw"],
+        conv_weight=d["conv_weight"],
+        conv_pool=pool_ilv,
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out_ilv, out_ilv_ref, atol=0, rtol=0)
+    torch.testing.assert_close(valid_pool, ref_pool, atol=0, rtol=0)
+    torch.testing.assert_close(pool_ilv, pool_ilv_ref, atol=0, rtol=0)
