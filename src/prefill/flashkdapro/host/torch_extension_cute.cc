@@ -2881,9 +2881,9 @@ void flashkda_conv_fwd(
         const int64_t conv_cap = conv_pool.size(0);
         const int64_t state_cap = final_s.defined() ? final_s.size(0) : 0;
         for (int64_t i = 0; i < N64; ++i) {
-            if (is_varlen && cu_vals[i] == cu_vals[i + 1]) continue;
             const int64_t s = slot_vals[i];
-            if (s >= 0 && s < conv_cap)
+            const bool nonempty = !is_varlen || cu_vals[i] < cu_vals[i + 1];
+            if (nonempty && s >= 0 && s < conv_cap)
                 sanity.check(seen_conv.insert(s).second,
                              "state_indices duplicate writable conv_pool slot at sequence ", i);
             if (final_s.defined() && s >= 0 && s < state_cap)
@@ -2915,16 +2915,34 @@ void flashkda_conv_fwd(
     flashkda::layout::stage_dense(dt_bias, 16);
     dt_bias = dt_bias.reshape({H, 64});
 
-    // Stage misaligned/odd-stride conv_pool views so uint32_t reads/writes stay 4B aligned.
-    // Publish only the valid slots touched by this call so disjoint concurrent slots stay intact.
+    const int32_t* cu = is_varlen ? cu_t.data_ptr<int32_t>() : nullptr;
+    const bool* has_init_ptr = has_init_t.defined() ? has_init_t.data_ptr<bool>() : nullptr;
+
+    // Stage misaligned/odd-stride conv_pool views into a compact [N, 3, H*256] scratch buffer
+    // via a device-side masked gather/scatter so invalid indices and empty sequences never
+    // read or overwrite unowned slots in either eager or Graph capture/replay modes.
+    torch::Tensor conv_indices_t = indices;
     torch::Tensor conv_pool_target;
+    torch::Tensor conv_publish_indices;
     const bool pool_aligned =
         (reinterpret_cast<uintptr_t>(conv_pool.data_ptr()) & 3) == 0 &&
         (conv_pool.size(0) <= 1 || (conv_pool.stride(0) & 1) == 0) &&
         (conv_pool.stride(1) & 1) == 0;
     if (!pool_aligned) {
         conv_pool_target = conv_pool;
-        conv_pool = conv_pool.clone(at::MemoryFormat::Contiguous);
+        conv_publish_indices = conv_indices_t;
+        conv_pool = torch::empty({N, 3, H * 256}, conv_pool_target.options());
+        const int gerr = flashkda::launch_dim64_gather_conv_pool_slots(
+            conv_pool_target.data_ptr(), conv_pool.data_ptr(),
+            conv_publish_indices.defined() ? conv_publish_indices.data_ptr<int32_t>() : nullptr,
+            cu, has_init_ptr,
+            N, int(conv_pool_target.size(0)), H * 256,
+            conv_pool_target.size(0) > 1 ? conv_pool_target.stride(0) : 0,
+            conv_pool_target.stride(1),
+            stream);
+        TORCH_CHECK(gerr == int(hggcSuccess),
+                    "FlashKDA DK=64 conv_pool gather failed: ", gerr);
+        conv_indices_t = torch::Tensor();
     }
 
     // Stage misaligned BF16 output views for scan_fast's uint4 stores.
@@ -2934,45 +2952,36 @@ void flashkda_conv_fwd(
         out = out.clone(at::MemoryFormat::Contiguous);
     }
 
-    // Stage misaligned/strided recurrent states while preserving negative/OOB slot skip semantics
-    // and keeping caller's state_indices intact for conv_pool.
-    torch::Tensor conv_indices_t = indices;
+    // Stage misaligned/strided recurrent states via device-side masked gather/scatter
+    // (zero host sync, Graph-safe, skips invalid slots without touching slot 0).
     torch::Tensor state_target;
     torch::Tensor state_scratch;
     torch::Tensor state_publish_indices;
     const bool initial_dense = !initial.defined() || flashkda::layout::dense(initial, 16);
     const bool final_dense = !final_s.defined() || flashkda::layout::dense(final_s, 16);
     if (!initial_dense || !final_dense) {
-        if (indexed_state) {
-            state_publish_indices = indices.to(torch::kLong);
-            if (initial.defined()) {
-                const auto valid = (state_publish_indices >= 0) &
-                                   (state_publish_indices < initial.size(0));
-                const auto safe_idx = state_publish_indices.clamp(0, initial.size(0) - 1);
-                initial = torch::where(
-                    valid.view({N, 1, 1, 1}),
-                    initial.index_select(0, safe_idx),
-                    torch::zeros({N, H, 128, 64}, initial.options()));
-            }
-            if (final_s.defined()) {
-                state_target = final_s;
-                state_scratch = torch::empty({N, H, 128, 64}, final_s.options());
-                final_s = state_scratch;
-            }
-            indices = torch::Tensor();
-        } else {
-            if (initial.defined() && !initial_dense)
-                initial = initial.clone(at::MemoryFormat::Contiguous);
-            if (final_s.defined() && !final_dense) {
-                state_target = final_s;
-                state_scratch = torch::empty({N, H, 128, 64}, final_s.options());
-                final_s = state_scratch;
-            }
+        state_publish_indices = indices;
+        const int32_t* st_idx_ptr =
+            state_publish_indices.defined() ? state_publish_indices.data_ptr<int32_t>() : nullptr;
+        if (initial.defined()) {
+            torch::Tensor init_scratch = torch::empty({N, H, 128, 64}, initial.options());
+            const int gerr = flashkda::launch_dim64_gather_state_slots(
+                initial.data_ptr<float>(), init_scratch.data_ptr<float>(), st_idx_ptr,
+                N, int(initial.size(0)), H,
+                initial.size(0) > 1 ? initial.stride(0) : 0,
+                initial.stride(1), initial.stride(2), initial.stride(3),
+                stream);
+            TORCH_CHECK(gerr == int(hggcSuccess),
+                        "FlashKDA DK=64 initial_state gather failed: ", gerr);
+            initial = std::move(init_scratch);
         }
+        if (final_s.defined()) {
+            state_target = final_s;
+            state_scratch = torch::empty({N, H, 128, 64}, final_s.options());
+            final_s = state_scratch;
+        }
+        indices = torch::Tensor();
     }
-
-    const int32_t* cu = is_varlen ? cu_t.data_ptr<int32_t>() : nullptr;
-    const bool* has_init_ptr = has_init_t.defined() ? has_init_t.data_ptr<bool>() : nullptr;
 
     flashkda::ConditionedArguments cond{};
     cond.q = nullptr;
@@ -3043,48 +3052,26 @@ void flashkda_conv_fwd(
     TORCH_CHECK(err == int(hggcSuccess), "FlashKDA DK=64 fused conv launch failed: ", err);
 
     if (state_target.defined()) {
-        if (state_publish_indices.defined()) {
-            const auto valid = (state_publish_indices >= 0) &
-                               (state_publish_indices < state_target.size(0));
-            if (!capturing) {
-                const auto valid_pos = torch::nonzero(valid).view({-1});
-                if (valid_pos.numel() > 0) {
-                    const auto dst_idx = state_publish_indices.index_select(0, valid_pos);
-                    state_target.index_copy_(0, dst_idx, state_scratch.index_select(0, valid_pos));
-                }
-            } else {
-                const auto safe_idx = torch::where(
-                    valid, state_publish_indices, torch::zeros_like(state_publish_indices));
-                const auto mask0 = (state_publish_indices == 0).view({N, 1, 1, 1});
-                const auto slot0_val = torch::where(
-                    mask0.any(),
-                    torch::where(mask0, state_scratch, torch::zeros_like(state_scratch)).sum(0),
-                    state_target.select(0, 0).clone());
-                const auto updated = torch::where(
-                    valid.view({N, 1, 1, 1}), state_scratch, slot0_val.unsqueeze(0));
-                state_target.index_copy_(0, safe_idx, updated);
-            }
-        } else {
-            state_target.copy_(state_scratch);
-        }
+        const int serr = flashkda::launch_dim64_scatter_state_slots(
+            state_scratch.data_ptr<float>(), state_target.data_ptr<float>(),
+            state_publish_indices.defined() ? state_publish_indices.data_ptr<int32_t>() : nullptr,
+            N, int(state_target.size(0)), H,
+            state_target.size(0) > 1 ? state_target.stride(0) : 0,
+            state_target.stride(1), state_target.stride(2), state_target.stride(3),
+            stream);
+        TORCH_CHECK(serr == int(hggcSuccess),
+                    "FlashKDA DK=64 final_state scatter failed: ", serr);
     }
     if (conv_pool_target.defined()) {
-        if (!indexed_state) {
-            conv_pool_target.narrow(0, 0, N).copy_(conv_pool.narrow(0, 0, N));
-        } else {
-            const auto idx_l = conv_indices_t.to(torch::kLong);
-            const auto valid = (idx_l >= 0) & (idx_l < conv_pool_target.size(0));
-            if (!capturing) {
-                const auto valid_idx = idx_l.masked_select(valid);
-                if (valid_idx.numel() > 0)
-                    conv_pool_target.index_copy_(0, valid_idx, conv_pool.index_select(0, valid_idx));
-            } else {
-                // conv_pool was cloned from conv_pool_target, so slot 0 already holds its exact
-                // final value (updated if any sequence targeted slot 0, untouched otherwise).
-                const auto safe_idx = torch::where(valid, idx_l, torch::zeros_like(idx_l));
-                conv_pool_target.index_copy_(0, safe_idx, conv_pool.index_select(0, safe_idx));
-            }
-        }
+        const int serr = flashkda::launch_dim64_scatter_conv_pool_slots(
+            conv_pool.data_ptr(), conv_pool_target.data_ptr(),
+            conv_publish_indices.defined() ? conv_publish_indices.data_ptr<int32_t>() : nullptr,
+            cu, N, int(conv_pool_target.size(0)), H * 256,
+            conv_pool_target.size(0) > 1 ? conv_pool_target.stride(0) : 0,
+            conv_pool_target.stride(1),
+            stream);
+        TORCH_CHECK(serr == int(hggcSuccess),
+                    "FlashKDA DK=64 conv_pool scatter failed: ", serr);
     }
     if (output_target.defined()) output_target.copy_(out);
 }

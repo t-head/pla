@@ -564,6 +564,124 @@ def test_fused_graph_capture_and_replay():
         torch.testing.assert_close(pool_graph, pool_eager, atol=0, rtol=0)
 
 
+def test_fused_graph_capture_int64_and_staged_isolation(monkeypatch):
+    """Graph capture with int64 cu_seqlens (sanity off) and misaligned pools must not sync or touch unowned/empty slots."""
+    monkeypatch.delenv("PLA_SANITY_CHECK", raising=False)
+    heads = 8
+    # seq 0 is empty (slot 2), seq 1 is nonempty (slot 1), seq 2 has invalid slot (-1); slot 0 is unowned.
+    seqlens = [0, 24, 16]
+    slots = 3
+    state_indices = [2, 1, -1]
+    has_init = [True, True, True]
+    d = _make_inputs(
+        seqlens,
+        heads,
+        pool_slots=slots,
+        state_indices=state_indices,
+        has_initial_state=has_init,
+        seed=515,
+    )
+    T = d["g"].size(0)
+    cu64 = d["cu"].to(torch.int64)
+
+    # Golden eager reference on aligned pools
+    out_gold = torch.empty((T, heads, 128), device="cuda", dtype=torch.bfloat16)
+    state_gold = d["state_pool"].clone()
+    pool_gold = d["conv_pool"].clone()
+    flashkda_fwd(
+        None,
+        None,
+        None,
+        g=d["g"],
+        beta=d["beta"],
+        A_log=d["a_log"],
+        dt_bias=d["dt_bias"],
+        out=out_gold,
+        cu_seqlens=cu64,
+        state_pool=state_gold,
+        state_indices=d["idx"],
+        qk_raw=d["qk_raw"],
+        v_raw=d["v_raw"],
+        conv_weight=d["conv_weight"],
+        conv_pool=pool_gold,
+        has_initial_state=d["has_init"],
+    )
+    torch.cuda.synchronize()
+
+    # Misaligned state_pool + odd-stride conv_pool captured under Graph with int64 cu_seqlens
+    state_buf = torch.full((state_gold.numel() + 5,), -9.0, device="cuda", dtype=torch.float32)
+    state_off = state_buf[1 : 1 + state_gold.numel()].view_as(state_gold)
+    state_off.copy_(d["state_pool"])
+    pool_pad = torch.full((slots, 3, heads * 256 + 1), -5, device="cuda", dtype=torch.bfloat16)
+    pool_off = pool_pad[:, :, : heads * 256]
+    pool_off.copy_(d["conv_pool"])
+    out_graph = torch.empty_like(out_gold)
+
+    # Warmup once before capture
+    flashkda_fwd(
+        None,
+        None,
+        None,
+        g=d["g"],
+        beta=d["beta"],
+        A_log=d["a_log"],
+        dt_bias=d["dt_bias"],
+        out=out_graph,
+        cu_seqlens=cu64,
+        state_pool=state_off,
+        state_indices=d["idx"],
+        qk_raw=d["qk_raw"],
+        v_raw=d["v_raw"],
+        conv_weight=d["conv_weight"],
+        conv_pool=pool_off,
+        has_initial_state=d["has_init"],
+    )
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        flashkda_fwd(
+            None,
+            None,
+            None,
+            g=d["g"],
+            beta=d["beta"],
+            A_log=d["a_log"],
+            dt_bias=d["dt_bias"],
+            out=out_graph,
+            cu_seqlens=cu64,
+            state_pool=state_off,
+            state_indices=d["idx"],
+            qk_raw=d["qk_raw"],
+            v_raw=d["v_raw"],
+            conv_weight=d["conv_weight"],
+            conv_pool=pool_off,
+            has_initial_state=d["has_init"],
+        )
+
+    # Replay with sentinel values placed in unowned slot 0 and empty-sequence conv slot 2
+    state_off.copy_(d["state_pool"])
+    pool_off.copy_(d["conv_pool"])
+    state_off[0].fill_(42.0)
+    pool_off[0].fill_(42.0)
+    pool_off[2].fill_(37.0)
+    out_graph.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+
+    # Unowned slot 0 must never be overwritten by invalid index -1 during Graph replay
+    assert torch.all(state_off[0] == 42.0)
+    assert torch.all(pool_off[0] == 42.0)
+    # Empty sequence's conv_pool slot 2 must never be overwritten during Graph replay
+    assert torch.all(pool_off[2] == 37.0)
+    # Owned nonempty slot 1 and output match golden reference
+    torch.testing.assert_close(out_graph, out_gold, atol=0, rtol=0)
+    torch.testing.assert_close(state_off[1], state_gold[1], atol=0, rtol=0)
+    torch.testing.assert_close(state_off[2], state_gold[2], atol=0, rtol=0)
+    torch.testing.assert_close(pool_off[1], pool_gold[1], atol=0, rtol=0)
+    assert torch.all(state_buf[:1] == -9.0) and torch.all(pool_pad[:, :, -1] == -5)
+
+
 def test_fused_validation_errors(monkeypatch):
     """Contract checks: partial fused inputs, bad beta, small pool, aliases, repair opt-in."""
     heads = 4
@@ -701,7 +819,7 @@ def test_fused_validation_errors(monkeypatch):
 
     # 8. Overflowing int64 cu_seqlens must be rejected before narrowing
     bad_cu = torch.tensor([0, 16, (1 << 32) + 32], device="cuda", dtype=torch.int64)
-    with pytest.raises(ValueError, match="exceed int32 range"):
+    with pytest.raises(ValueError, match="exceeds? int32 range"):
         flashkda_fwd(
             None,
             None,
@@ -772,7 +890,8 @@ def test_fused_validation_errors(monkeypatch):
             conv_pool=d["conv_pool"],
         )
 
-    # 11. PLA_SANITY_CHECK=1 must reject duplicate writable state_indices slots
+    # 11. PLA_SANITY_CHECK=1 must reject duplicate writable state_indices slots,
+    # including empty + nonempty sequences targeting the same final_state slot.
     dup_idx = torch.tensor([0, 0], device="cuda", dtype=torch.int32)
     monkeypatch.setenv("PLA_SANITY_CHECK", "1")
     with pytest.raises(RuntimeError, match="duplicate writable"):
@@ -786,6 +905,25 @@ def test_fused_validation_errors(monkeypatch):
             dt_bias=d["dt_bias"],
             out=out,
             cu_seqlens=d["cu"],
+            state_indices=dup_idx,
+            qk_raw=d["qk_raw"],
+            v_raw=d["v_raw"],
+            conv_weight=d["conv_weight"],
+            conv_pool=d["conv_pool"],
+        )
+    cu_empty_dup = torch.tensor([0, 0, T], device="cuda", dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="duplicate writable final_state"):
+        flashkda_fwd(
+            None,
+            None,
+            None,
+            g=d["g"],
+            beta=d["beta"],
+            A_log=d["a_log"],
+            dt_bias=d["dt_bias"],
+            out=out,
+            cu_seqlens=cu_empty_dup,
+            state_pool=d["state_pool"],
             state_indices=dup_idx,
             qk_raw=d["qk_raw"],
             v_raw=d["v_raw"],

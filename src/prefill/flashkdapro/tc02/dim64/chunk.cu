@@ -172,3 +172,148 @@ int flashkda::launch_dim64_conv(const ConditionedArguments& a_in,
     }
     return int(hggcGetLastError());
 }
+
+namespace flashkda::dim64 {
+
+__global__ __launch_bounds__(256)
+void gather_state_slots_kernel(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    const int32_t* __restrict__ indices,
+    int slots, int heads,
+    int64_t s0, int64_t s1, int64_t s2, int64_t s3) {
+#if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 150
+    const int seq = blockIdx.x;
+    const int head = blockIdx.y;
+    const int slot = indices ? indices[seq] : seq;
+    const bool valid = slot >= 0 && slot < slots;
+    float* out = dst + (int64_t(seq) * heads + head) * (128 * 64);
+    const int64_t base = valid ? (int64_t(slot) * s0 + int64_t(head) * s1) : 0;
+    for (int idx = threadIdx.x; idx < 128 * 64; idx += blockDim.x) {
+        if (valid) {
+            const int r = idx >> 6;
+            const int c = idx & 63;
+            out[idx] = src[base + int64_t(r) * s2 + int64_t(c) * s3];
+        } else {
+            out[idx] = 0.0f;
+        }
+    }
+#endif
+}
+
+__global__ __launch_bounds__(256)
+void scatter_state_slots_kernel(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    const int32_t* __restrict__ indices,
+    int slots, int heads,
+    int64_t d0, int64_t d1, int64_t d2, int64_t d3) {
+#if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 150
+    const int seq = blockIdx.x;
+    const int head = blockIdx.y;
+    const int slot = indices ? indices[seq] : seq;
+    if (slot < 0 || slot >= slots) return;
+    const float* in = src + (int64_t(seq) * heads + head) * (128 * 64);
+    const int64_t base = int64_t(slot) * d0 + int64_t(head) * d1;
+    for (int idx = threadIdx.x; idx < 128 * 64; idx += blockDim.x) {
+        const int r = idx >> 6;
+        const int c = idx & 63;
+        dst[base + int64_t(r) * d2 + int64_t(c) * d3] = in[idx];
+    }
+#endif
+}
+
+__global__ __launch_bounds__(256)
+void gather_conv_pool_slots_kernel(
+    const BF16* __restrict__ src,
+    BF16* __restrict__ dst,
+    const int32_t* __restrict__ indices,
+    const int32_t* __restrict__ cu,
+    const bool* __restrict__ has_init,
+    int slots, int channels,
+    int64_t s0, int64_t s1) {
+#if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 150
+    const int seq = blockIdx.x;
+    const int row = blockIdx.y;
+    const bool nonempty = !cu || cu[seq] < cu[seq + 1];
+    const int slot = indices ? indices[seq] : seq;
+    const bool valid = nonempty && slot >= 0 && slot < slots && (!has_init || has_init[seq]);
+    BF16* out = dst + (int64_t(seq) * 3 + row) * channels;
+    const int64_t base = valid ? (int64_t(slot) * s0 + int64_t(row) * s1) : 0;
+    for (int c = threadIdx.x; c < channels; c += blockDim.x) {
+        out[c] = valid ? src[base + c] : BF16(0.0f);
+    }
+#endif
+}
+
+__global__ __launch_bounds__(256)
+void scatter_conv_pool_slots_kernel(
+    const BF16* __restrict__ src,
+    BF16* __restrict__ dst,
+    const int32_t* __restrict__ indices,
+    const int32_t* __restrict__ cu,
+    int slots, int channels,
+    int64_t d0, int64_t d1) {
+#if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 150
+    const int seq = blockIdx.x;
+    const int row = blockIdx.y;
+    if (cu && cu[seq] >= cu[seq + 1]) return;
+    const int slot = indices ? indices[seq] : seq;
+    if (slot < 0 || slot >= slots) return;
+    const BF16* in = src + (int64_t(seq) * 3 + row) * channels;
+    BF16* out = dst + int64_t(slot) * d0 + int64_t(row) * d1;
+    for (int c = threadIdx.x; c < channels; c += blockDim.x) {
+        out[c] = in[c];
+    }
+#endif
+}
+
+} // namespace flashkda::dim64
+
+int flashkda::launch_dim64_gather_state_slots(
+    const float* src, float* dst, const int32_t* indices,
+    int sequences, int slots, int heads,
+    int64_t s0, int64_t s1, int64_t s2, int64_t s3,
+    hggcStream_t stream) {
+    if (sequences <= 0 || heads <= 0) return int(hggcSuccess);
+    dim64::gather_state_slots_kernel<<<dim3(sequences, heads), 256, 0, stream>>>(
+        src, dst, indices, slots, heads, s0, s1, s2, s3);
+    return int(hggcGetLastError());
+}
+
+int flashkda::launch_dim64_scatter_state_slots(
+    const float* src, float* dst, const int32_t* indices,
+    int sequences, int slots, int heads,
+    int64_t d0, int64_t d1, int64_t d2, int64_t d3,
+    hggcStream_t stream) {
+    if (sequences <= 0 || heads <= 0) return int(hggcSuccess);
+    dim64::scatter_state_slots_kernel<<<dim3(sequences, heads), 256, 0, stream>>>(
+        src, dst, indices, slots, heads, d0, d1, d2, d3);
+    return int(hggcGetLastError());
+}
+
+int flashkda::launch_dim64_gather_conv_pool_slots(
+    const void* src, void* dst, const int32_t* indices,
+    const int32_t* cu, const bool* has_init,
+    int sequences, int slots, int channels,
+    int64_t s0, int64_t s1,
+    hggcStream_t stream) {
+    if (sequences <= 0 || channels <= 0) return int(hggcSuccess);
+    dim64::gather_conv_pool_slots_kernel<<<dim3(sequences, 3), 256, 0, stream>>>(
+        static_cast<const dim64::BF16*>(src), static_cast<dim64::BF16*>(dst),
+        indices, cu, has_init, slots, channels, s0, s1);
+    return int(hggcGetLastError());
+}
+
+int flashkda::launch_dim64_scatter_conv_pool_slots(
+    const void* src, void* dst, const int32_t* indices,
+    const int32_t* cu,
+    int sequences, int slots, int channels,
+    int64_t d0, int64_t d1,
+    hggcStream_t stream) {
+    if (sequences <= 0 || channels <= 0) return int(hggcSuccess);
+    dim64::scatter_conv_pool_slots_kernel<<<dim3(sequences, 3), 256, 0, stream>>>(
+        static_cast<const dim64::BF16*>(src), static_cast<dim64::BF16*>(dst),
+        indices, cu, slots, channels, d0, d1);
+    return int(hggcGetLastError());
+}

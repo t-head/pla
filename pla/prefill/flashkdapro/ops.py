@@ -72,6 +72,14 @@ DV = 128
 FLASHKDA_SUPPORTS_TC02_DK64_FUSED_CONV = True
 
 
+def _is_stream_capturing(reference: torch.Tensor) -> bool:
+    """Query actual stream capture status regardless of PLA_SANITY_CHECK."""
+    if not reference.is_cuda:
+        return False
+    with torch.cuda.device(reference.device):
+        return bool(torch.cuda.is_current_stream_capturing())
+
+
 def flashkda_fwd(
     q: Optional[torch.Tensor],             # [total_tokens, H, DK] bf16 (None if fused conv)
     k: Optional[torch.Tensor],             # [total_tokens, H, DK] bf16 (None if fused conv)
@@ -241,13 +249,12 @@ def flashkda_fwd(
             if cu_seqlens.dtype not in (torch.int32, torch.int64):
                 raise ValueError("cu_seqlens must be int32 or int64")
             if cu_seqlens.dtype == torch.int64:
-                if not _sanity.capturing(g):
+                if not _is_stream_capturing(g):
+                    endpoint = int(cu_seqlens[-1].item())
                     i32 = torch.iinfo(torch.int32)
-                    lo = int(cu_seqlens.min().item())
-                    hi = int(cu_seqlens.max().item())
-                    if lo < i32.min or hi > i32.max:
+                    if endpoint < i32.min or endpoint > i32.max:
                         raise ValueError(
-                            f"cu_seqlens values [{lo}, {hi}] exceed int32 range"
+                            f"cu_seqlens endpoint {endpoint} exceeds int32 range"
                         )
                 cu32 = cu_seqlens.to(torch.int32).contiguous()
             else:

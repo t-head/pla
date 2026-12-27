@@ -56,4 +56,33 @@ int launch_dim64_conv(const ConditionedArguments& args,
                       const Dim64ConvArguments& conv,
                       hggcStream_t stream,
                       void* workspace, int tiles);
+
+// Device-side masked gather/scatter helpers for misaligned/strided fallback views.
+// Zero host synchronization, Graph-capture/replay safe, and never read/write
+// invalid or empty-sequence destination slots.
+int launch_dim64_gather_state_slots(
+    const float* src, float* dst, const int32_t* indices,
+    int sequences, int slots, int heads,
+    int64_t s0, int64_t s1, int64_t s2, int64_t s3,
+    hggcStream_t stream);
+
+int launch_dim64_scatter_state_slots(
+    const float* src, float* dst, const int32_t* indices,
+    int sequences, int slots, int heads,
+    int64_t d0, int64_t d1, int64_t d2, int64_t d3,
+    hggcStream_t stream);
+
+int launch_dim64_gather_conv_pool_slots(
+    const void* src, void* dst, const int32_t* indices,
+    const int32_t* cu, const bool* has_init,
+    int sequences, int slots, int channels,
+    int64_t s0, int64_t s1,
+    hggcStream_t stream);
+
+int launch_dim64_scatter_conv_pool_slots(
+    const void* src, void* dst, const int32_t* indices,
+    const int32_t* cu,
+    int sequences, int slots, int channels,
+    int64_t d0, int64_t d1,
+    hggcStream_t stream);
 } // namespace flashkda
