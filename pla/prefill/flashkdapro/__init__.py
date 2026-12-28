@@ -36,8 +36,9 @@ tc02 keeps the original extension. All compute stages are orchestrated inside th
 tensors, lives in :mod:`pla.prefill.flashkdapro.private`, and is not part of the public API.
 """
 
-from .ops import flashkda_fwd
+from .ops import FLASHKDA_SUPPORTS_TC02_DK64_FUSED_CONV, flashkda_fwd
 
 __all__ = [
+    'FLASHKDA_SUPPORTS_TC02_DK64_FUSED_CONV',
     'flashkda_fwd',
 ]

@@ -2671,6 +2671,502 @@ void flashkda_fwd(
     if (output_target.defined()) output_target.copy_(out);
 }
 
+// Fused split-(qk, v) causal_conv1d (W=4, no bias, SiLU) + TC02 DK=64 prepare + scan.
+void flashkda_conv_fwd(
+    torch::Tensor qk_raw, torch::Tensor v_raw,
+    torch::Tensor conv_weight, torch::Tensor conv_pool,
+    c10::optional<torch::Tensor> has_initial_state_opt,
+    torch::Tensor g, torch::Tensor beta,
+    torch::Tensor A_log, torch::Tensor dt_bias,
+    torch::Tensor out,
+    double scale, double lower_bound,
+    c10::optional<torch::Tensor> initial_state_opt,
+    c10::optional<torch::Tensor> final_state_opt,
+    c10::optional<torch::Tensor> cu_seqlens_opt,
+    c10::optional<torch::Tensor> state_indices_opt,
+    c10::optional<std::vector<int64_t>> raw_cu_seqlens_opt) {
+    if (pla::bypass::enabled()) {
+        const c10::cuda::OptionalCUDAGuard guard(g.is_cuda()
+            ? c10::optional<c10::Device>(g.device()) : c10::nullopt);
+        if (pla::instrument::show_params()) pla::instrument::dump_metadata("flashkda_conv_fwd",
+            {{"qk_raw", &qk_raw}, {"v_raw", &v_raw},
+             {"conv_weight", &conv_weight}, {"conv_pool", &conv_pool},
+             {"has_initial_state", has_initial_state_opt.has_value() ? &has_initial_state_opt.value() : nullptr},
+             {"g", &g}, {"beta", &beta}, {"A_log", &A_log}, {"dt_bias", &dt_bias}, {"out", &out},
+             {"initial_state", initial_state_opt.has_value() ? &initial_state_opt.value() : nullptr},
+             {"final_state", final_state_opt.has_value() ? &final_state_opt.value() : nullptr},
+             {"cu_seqlens", cu_seqlens_opt.has_value() ? &cu_seqlens_opt.value() : nullptr},
+             {"state_indices", state_indices_opt.has_value() ? &state_indices_opt.value() : nullptr}},
+            "scale=" + std::to_string(scale) + " lower_bound=" + std::to_string(lower_bound));
+        if (pla::instrument::show_params()) pla::instrument::dump_case(
+            cu_seqlens_opt.has_value() ? cu_seqlens_opt->numel() - 1 : 1,
+            g.size(0), 64, 128, g.size(1), g.size(1),
+            get_dtype_string(g), true,
+            cu_seqlens_opt.has_value() ? &cu_seqlens_opt.value() : nullptr,
+            static_cast<float>(lower_bound), true);
+        return;
+    }
+
+    TORCH_CHECK(g.is_cuda() && g.scalar_type() == torch::kBFloat16 && g.dim() == 3 && g.size(2) == 64,
+                "g must be bf16 CUDA [T, H, 64]");
+    const c10::cuda::CUDAGuard device_guard(g.device());
+    TORCH_CHECK(flashkda::host_runtime::current_architecture() ==
+                flashkda::host_runtime::PpuArchitecture::kTc02 && cp_cu_count() == 39,
+                "flashkda_conv_fwd requires 39-CU TC02");
+    TORCH_CHECK(lower_bound == -5.0 && std::isfinite(static_cast<float>(scale)),
+                "flashkda_conv_fwd requires lower_bound == -5.0 and a finite FP32 scale");
+    const char* dim64_repair_env = std::getenv("PLA_FLASHKDA_TC02_DIM64_REPAIR");
+    TORCH_CHECK(!(dim64_repair_env && std::string_view(dim64_repair_env) == "1"),
+                "flashkda_conv_fwd does not support PLA_FLASHKDA_TC02_DIM64_REPAIR=1");
+
+    const int64_t T64 = g.size(0);
+    const int64_t H64 = g.size(1);
+    TORCH_CHECK(T64 > 0, "flashkda_conv_fwd requires positive T");
+    TORCH_CHECK(H64 == 4 || H64 == 8 || H64 == 16 || H64 == 32 || H64 == 64,
+                "flashkda_conv_fwd requires H in {4, 8, 16, 32, 64}, got ", H64);
+    const int H = int(H64);
+    const auto device = g.device();
+
+    TORCH_CHECK(qk_raw.is_cuda() && qk_raw.device() == device
+                    && qk_raw.scalar_type() == torch::kBFloat16 && qk_raw.dim() == 2
+                    && qk_raw.size(0) == T64 && qk_raw.size(1) == 2 * H64 * 64
+                    && qk_raw.stride(1) == 1,
+                "qk_raw must be bf16 CUDA [T, 2*H*64] with stride(1)==1 on g.device");
+    TORCH_CHECK(v_raw.is_cuda() && v_raw.device() == device
+                    && v_raw.scalar_type() == torch::kBFloat16 && v_raw.dim() == 2
+                    && v_raw.size(0) == T64 && v_raw.size(1) == H64 * 128
+                    && v_raw.stride(1) == 1,
+                "v_raw must be bf16 CUDA [T, H*128] with stride(1)==1 on g.device");
+    TORCH_CHECK(conv_weight.is_cuda() && conv_weight.device() == device
+                    && conv_weight.scalar_type() == torch::kFloat32 && conv_weight.dim() == 2
+                    && conv_weight.size(0) == H64 * 256 && conv_weight.size(1) == 4,
+                "conv_weight must be fp32 CUDA [H*256, 4] on g.device");
+    TORCH_CHECK(conv_pool.is_cuda() && conv_pool.device() == device
+                    && conv_pool.scalar_type() == torch::kBFloat16 && conv_pool.dim() == 3
+                    && conv_pool.size(0) > 0 && conv_pool.size(0) <= INT32_MAX
+                    && conv_pool.size(1) == 3 && conv_pool.size(2) == H64 * 256
+                    && conv_pool.stride(2) == 1 && conv_pool.stride(1) >= H64 * 256
+                    && (conv_pool.size(0) <= 1 || conv_pool.stride(0) >= 2 * conv_pool.stride(1) + H64 * 256),
+                "conv_pool must be non-overlapping bf16 CUDA [slots, 3, H*256] with stride(2)==1 on g.device");
+    TORCH_CHECK(beta.is_cuda() && beta.device() == device
+                    && beta.scalar_type() == torch::kBFloat16 && beta.dim() == 2
+                    && beta.size(0) == T64 && beta.size(1) == H64,
+                "beta must be bf16 CUDA [T, H] on g.device");
+    TORCH_CHECK(A_log.is_cuda() && A_log.device() == device
+                    && (A_log.scalar_type() == torch::kFloat32 || A_log.scalar_type() == torch::kBFloat16)
+                    && A_log.numel() == H64,
+                "A_log must be CUDA [H] (fp32/bf16) on g.device");
+    TORCH_CHECK(dt_bias.is_cuda() && dt_bias.device() == device
+                    && (dt_bias.scalar_type() == torch::kFloat32 || dt_bias.scalar_type() == torch::kBFloat16)
+                    && dt_bias.numel() == H64 * 64,
+                "dt_bias must be CUDA [H, 64] (fp32/bf16) on g.device");
+    TORCH_CHECK(out.is_cuda() && out.device() == device
+                    && out.scalar_type() == torch::kBFloat16 && out.is_contiguous()
+                    && out.dim() == 3 && out.size(0) == T64 && out.size(1) == H64 && out.size(2) == 128,
+                "out must be contiguous bf16 CUDA [T, H, 128] on g.device");
+
+    torch::Tensor initial = initial_state_opt.value_or(torch::Tensor());
+    torch::Tensor final_s = final_state_opt.value_or(torch::Tensor());
+    torch::Tensor indices = state_indices_opt.value_or(torch::Tensor());
+    torch::Tensor cu_t = cu_seqlens_opt.value_or(torch::Tensor());
+    torch::Tensor has_init_t = has_initial_state_opt.value_or(torch::Tensor());
+
+    const bool is_varlen = cu_t.defined();
+    int64_t N64 = 1;
+    if (is_varlen) {
+        TORCH_CHECK(cu_t.is_cuda() && cu_t.device() == device
+                        && (cu_t.scalar_type() == torch::kInt32 || cu_t.scalar_type() == torch::kLong)
+                        && cu_t.dim() == 1 && cu_t.numel() >= 2,
+                    "cu_seqlens must be int32/int64 CUDA [N+1] on g.device");
+        N64 = cu_t.numel() - 1;
+    }
+    TORCH_CHECK(N64 >= 1 && (T64 + 15 * N64) / 16 <= INT32_MAX && N64 * H64 <= INT32_MAX / 32,
+                "flashkda_conv_fwd batch/token geometry overflows int32");
+    const int T = int(T64);
+    const int N = int(N64);
+
+    if (has_init_t.defined()) {
+        TORCH_CHECK(has_init_t.is_cuda() && has_init_t.device() == device
+                        && has_init_t.scalar_type() == torch::kBool && has_init_t.dim() == 1
+                        && has_init_t.numel() >= N64,
+                    "has_initial_state must be bool CUDA [N] on g.device");
+    }
+
+    const bool indexed_state = indices.defined();
+    if (indexed_state) {
+        TORCH_CHECK(indices.is_cuda() && indices.device() == device
+                        && indices.scalar_type() == torch::kInt32 && indices.dim() == 1
+                        && indices.numel() == N64,
+                    "state_indices must be int32 CUDA [N] on g.device");
+    } else {
+        TORCH_CHECK(conv_pool.size(0) >= N64,
+                    "conv_pool must have at least N slots when state_indices is not provided");
+    }
+
+    for (const auto* st : {&initial, &final_s}) {
+        if (st->defined()) {
+            TORCH_CHECK(st->is_cuda() && st->device() == device
+                            && st->scalar_type() == torch::kFloat32
+                            && st->dim() == 4 && st->size(0) > 0 && st->size(0) <= INT32_MAX
+                            && (indexed_state || st->size(0) == N64)
+                            && st->size(1) == H64 && st->size(2) == 128 && st->size(3) == 64,
+                        "DK=64 fused conv states must be fp32 CUDA [slots/N, H, 128, 64] on g.device");
+        }
+    }
+    if (final_s.defined()) {
+        auto is_non_overlapping = [](const torch::Tensor& t) {
+            // Fast path: standard non-interleaved strided/permuted/padded views.
+            std::vector<std::pair<int64_t, int64_t>> dims;
+            dims.reserve(t.dim());
+            for (int64_t d = 0; d < t.dim(); ++d) {
+                const int64_t sz = t.size(d);
+                if (sz <= 1) continue;
+                const int64_t st = t.stride(d);
+                if (st == 0 || st == std::numeric_limits<int64_t>::min()) return false;
+                dims.emplace_back(st < 0 ? -st : st, sz);
+            }
+            std::sort(dims.begin(), dims.end());
+            int64_t max_offset = 0;
+            bool nested_ok = true;
+            for (const auto& [abs_st, sz] : dims) {
+                if (abs_st <= max_offset) {
+                    nested_ok = false;
+                    break;
+                }
+                const int64_t span = sz - 1;
+                if (abs_st > (std::numeric_limits<int64_t>::max() - max_offset) / span) {
+                    nested_ok = false;
+                    break;
+                }
+                max_offset += span * abs_st;
+            }
+            if (nested_ok) return true;
+
+            // Exact O(H) check for interleaved [slots, H, 128, 64] block layouts where
+            // inner [128, 64] elements are non-overlapping and every distinct (slot, head)
+            // block interval [base, base + inner_span] is disjoint.
+            const int64_t slots = t.size(0);
+            const int64_t heads = t.size(1);
+            const __int128 s0 = t.stride(0);
+            const __int128 s1 = t.stride(1);
+            const __int128 s2 = t.stride(2);
+            const __int128 s3 = t.stride(3);
+            const __int128 abs2 = s2 < 0 ? -s2 : s2;
+            const __int128 abs3 = s3 < 0 ? -s3 : s3;
+            const bool inner_ok =
+                (abs3 > 0 && abs2 > __int128(63) * abs3) ||
+                (abs2 > 0 && abs3 > __int128(127) * abs2);
+            if (!inner_ok) return false;
+            const __int128 inner_span = __int128(127) * abs2 + __int128(63) * abs3;
+            auto abs128 = [](__int128 x) { return x < 0 ? -x : x; };
+            if (slots > 1 && abs128(s0) <= inner_span) return false;
+            if (heads > 1 && abs128(s1) <= inner_span) return false;
+            if (slots > 1 && heads > 1) {
+                const __int128 max_ds = slots - 1;
+                for (int64_t dh = 1; dh < heads; ++dh) {
+                    const __int128 target = -__int128(dh) * s1;
+                    const __int128 q = target / s0;
+                    for (__int128 cand = q - 1; cand <= q + 1; ++cand) {
+                        __int128 ds = cand;
+                        if (ds < -max_ds) ds = -max_ds;
+                        if (ds > max_ds) ds = max_ds;
+                        if (abs128(ds * s0 + __int128(dh) * s1) <= inner_span) return false;
+                    }
+                }
+            }
+            return true;
+        };
+        TORCH_CHECK(is_non_overlapping(final_s),
+                    "final_state / state_pool must not have internally overlapping elements");
+    }
+
+    // Validate aliases on original caller views before any staging clones/gathers.
+    flashkda::layout::check_aliases(
+        {&qk_raw, &v_raw, &conv_weight, &g, &beta, &A_log, &dt_bias},
+        out, initial, final_s);
+    for (const auto* x : {&qk_raw, &v_raw, &conv_weight, &has_init_t, &g, &beta,
+                          &A_log, &dt_bias, &out, &initial, &final_s}) {
+        TORCH_CHECK(!flashkda::layout::same_storage(conv_pool, *x),
+                    "conv_pool must not share storage with any other input, output, or state");
+    }
+    if (has_init_t.defined()) {
+        TORCH_CHECK(!flashkda::layout::same_storage(has_init_t, out) &&
+                        !flashkda::layout::same_storage(has_init_t, final_s),
+                    "has_initial_state must not share storage with writable output or state");
+    }
+
+    // Record all original caller allocations on the launch stream before staging replaces views.
+    const auto cuda_stream = c10::cuda::getCurrentCUDAStream(g.get_device());
+    const auto stream = pla::current_stream(g.get_device());
+    flashkda::layout::record_tensors(
+        {&qk_raw, &v_raw, &conv_weight, &conv_pool, &has_init_t, &g, &beta, &A_log, &dt_bias},
+        cuda_stream);
+    flashkda::layout::record_tensors(
+        {&out, &initial, &final_s, &cu_t, &indices},
+        cuda_stream);
+
+    // Query capture state once for safe eager-only checks/narrowing.
+    hggcStreamCaptureStatus cap_status = hggcStreamCaptureStatusNone;
+    const bool capturing = (hggcStreamIsCapturing(stream, &cap_status) == hggcSuccess) &&
+                           (cap_status != hggcStreamCaptureStatusNone);
+
+    // Normalize metadata tensors, checking int64 range before narrowing and protecting against aliases.
+    auto preserve_metadata = [&](torch::Tensor& meta) {
+        if (!meta.defined()) return;
+        const bool alias = flashkda::layout::same_storage(meta, out) ||
+                           flashkda::layout::same_storage(meta, final_s) ||
+                           flashkda::layout::same_storage(meta, conv_pool);
+        if (alias || !meta.is_contiguous())
+            meta = meta.clone(at::MemoryFormat::Contiguous);
+    };
+    if (is_varlen) preserve_metadata(cu_t);
+    if (has_init_t.defined()) preserve_metadata(has_init_t);
+    if (indexed_state) preserve_metadata(indices);
+
+    // Sanity-only metadata validation before int64 narrowing, pool gather, or compute kernels.
+    // Skips device value reads automatically during Graph capture via sanity.values_enabled().
+    const pla::sanity::Context sanity("flashkda_conv_fwd", g);
+    if (sanity) {
+        std::vector<int64_t> cu_vals;
+        if (is_varlen) {
+            cu_vals = sp::offsets(sanity, cu_t, T64, "cu_seqlens", /*allow_i64=*/true);
+        } else {
+            cu_vals = {0, T64};
+        }
+        if (raw_cu_seqlens_opt.has_value()) {
+            sanity.check(raw_cu_seqlens_opt->size() == size_t(N64 + 1),
+                         "raw_cu_seqlens must have N+1 entries");
+            sp::offset_values(sanity, *raw_cu_seqlens_opt, T64, "raw_cu_seqlens");
+            if (sanity.values_enabled())
+                sanity.check(cu_vals == *raw_cu_seqlens_opt,
+                             "raw_cu_seqlens must equal device cu_seqlens");
+        }
+        if (sanity.values_enabled() && indexed_state) {
+            const auto slot_vals = sanity.integers(indices);
+            std::set<int64_t> seen_conv, seen_state;
+            const int64_t conv_cap = conv_pool.size(0);
+            const int64_t state_cap = final_s.defined() ? final_s.size(0) : 0;
+            for (int64_t i = 0; i < N64; ++i) {
+                const int64_t s = slot_vals[i];
+                const bool nonempty = !is_varlen || cu_vals[i] < cu_vals[i + 1];
+                if (nonempty && s >= 0 && s < conv_cap)
+                    sanity.check(seen_conv.insert(s).second,
+                                 "state_indices duplicate writable conv_pool slot at sequence ", i);
+                if (final_s.defined() && s >= 0 && s < state_cap)
+                    sanity.check(seen_state.insert(s).second,
+                                 "state_indices duplicate writable final_state slot at sequence ", i);
+            }
+        }
+    }
+
+    if (is_varlen && cu_t.scalar_type() == torch::kLong) {
+        TORCH_CHECK(!capturing,
+                    "flashkda_conv_fwd Graph capture requires int32 cu_seqlens");
+        if (raw_cu_seqlens_opt.has_value() &&
+            raw_cu_seqlens_opt->size() == size_t(N64 + 1)) {
+            for (int64_t v : *raw_cu_seqlens_opt) {
+                TORCH_CHECK(v >= std::numeric_limits<int32_t>::min() &&
+                            v <= std::numeric_limits<int32_t>::max(),
+                            "cu_seqlens value ", v, " exceeds int32 range");
+            }
+        } else {
+            const auto host = cu_t.to(torch::kCPU).contiguous();
+            const int64_t* p = host.data_ptr<int64_t>();
+            for (int64_t i = 0; i < host.numel(); ++i) {
+                TORCH_CHECK(p[i] >= std::numeric_limits<int32_t>::min() &&
+                            p[i] <= std::numeric_limits<int32_t>::max(),
+                            "cu_seqlens value ", p[i], " exceeds int32 range");
+            }
+        }
+        cu_t = cu_t.to(torch::kInt32);
+    }
+
+    const pla::instrument::PrefillRange profile_range(
+        N, T, 64, 128, H, H, get_dtype_string(g), true,
+        is_varlen ? &cu_t : nullptr, static_cast<float>(lower_bound));
+
+    // Stage misaligned/strided inputs into 16B-aligned contiguous buffers (no-op on aligned views).
+    auto needs_raw_stage = [](const torch::Tensor& x) {
+        const int64_t s = x.size(0) > 1 ? x.stride(0) : x.size(1);
+        return s < x.size(1) || (s % 8) != 0 ||
+               (reinterpret_cast<uintptr_t>(x.data_ptr()) & 15) != 0;
+    };
+    if (needs_raw_stage(qk_raw)) qk_raw = qk_raw.clone(at::MemoryFormat::Contiguous);
+    if (needs_raw_stage(v_raw)) v_raw = v_raw.clone(at::MemoryFormat::Contiguous);
+    flashkda::layout::stage_dense(conv_weight, 16);
+    flashkda::layout::stage_dense(g, 16);
+    if (!flashkda::layout::beta_native(beta))
+        beta = beta.clone(at::MemoryFormat::Contiguous);
+    if (A_log.scalar_type() != torch::kFloat32) A_log = A_log.to(torch::kFloat32);
+    flashkda::layout::stage_dense(A_log, 4);
+    A_log = A_log.reshape({H});
+    if (dt_bias.scalar_type() != torch::kFloat32) dt_bias = dt_bias.to(torch::kFloat32);
+    flashkda::layout::stage_dense(dt_bias, 16);
+    dt_bias = dt_bias.reshape({H, 64});
+
+    const int32_t* cu = is_varlen ? cu_t.data_ptr<int32_t>() : nullptr;
+    const bool* has_init_ptr = has_init_t.defined() ? has_init_t.data_ptr<bool>() : nullptr;
+
+    // Stage misaligned/odd-stride conv_pool views into a compact [N, 3, H*256] scratch buffer
+    // via a device-side masked gather/scatter so invalid indices and empty sequences never
+    // read or overwrite unowned slots in either eager or Graph capture/replay modes.
+    torch::Tensor conv_indices_t = indices;
+    torch::Tensor conv_pool_target;
+    torch::Tensor conv_publish_indices;
+    const bool pool_aligned =
+        (reinterpret_cast<uintptr_t>(conv_pool.data_ptr()) & 3) == 0 &&
+        (conv_pool.size(0) <= 1 || (conv_pool.stride(0) & 1) == 0) &&
+        (conv_pool.stride(1) & 1) == 0;
+    if (!pool_aligned) {
+        conv_pool_target = conv_pool;
+        conv_publish_indices = conv_indices_t;
+        conv_pool = torch::empty({N, 3, H * 256}, conv_pool_target.options());
+        const int gerr = flashkda::launch_dim64_gather_conv_pool_slots(
+            conv_pool_target.data_ptr(), conv_pool.data_ptr(),
+            conv_publish_indices.defined() ? conv_publish_indices.data_ptr<int32_t>() : nullptr,
+            cu, has_init_ptr,
+            N, int(conv_pool_target.size(0)), H * 256,
+            conv_pool_target.size(0) > 1 ? conv_pool_target.stride(0) : 0,
+            conv_pool_target.stride(1),
+            stream);
+        TORCH_CHECK(gerr == int(hggcSuccess),
+                    "FlashKDA DK=64 conv_pool gather failed: ", gerr);
+        conv_indices_t = torch::Tensor();
+    }
+
+    // Stage misaligned BF16 output views for scan_fast's uint4 stores.
+    torch::Tensor output_target;
+    if (!flashkda::layout::dense(out, 16)) {
+        output_target = out;
+        out = out.clone(at::MemoryFormat::Contiguous);
+    }
+
+    // Stage misaligned/strided recurrent states via device-side masked gather/scatter
+    // (zero host sync, Graph-safe, skips invalid slots without touching slot 0).
+    torch::Tensor state_target;
+    torch::Tensor state_scratch;
+    torch::Tensor state_publish_indices;
+    const bool initial_dense = !initial.defined() || flashkda::layout::dense(initial, 16);
+    const bool final_dense = !final_s.defined() || flashkda::layout::dense(final_s, 16);
+    if (!initial_dense || !final_dense) {
+        state_publish_indices = indices;
+        const int32_t* st_idx_ptr =
+            state_publish_indices.defined() ? state_publish_indices.data_ptr<int32_t>() : nullptr;
+        if (initial.defined()) {
+            torch::Tensor init_scratch = torch::empty({N, H, 128, 64}, initial.options());
+            const int gerr = flashkda::launch_dim64_gather_state_slots(
+                initial.data_ptr<float>(), init_scratch.data_ptr<float>(), st_idx_ptr,
+                N, int(initial.size(0)), H,
+                initial.size(0) > 1 ? initial.stride(0) : 0,
+                initial.stride(1), initial.stride(2), initial.stride(3),
+                stream);
+            TORCH_CHECK(gerr == int(hggcSuccess),
+                        "FlashKDA DK=64 initial_state gather failed: ", gerr);
+            initial = std::move(init_scratch);
+        }
+        if (final_s.defined()) {
+            state_target = final_s;
+            state_scratch = torch::empty({N, H, 128, 64}, final_s.options());
+            final_s = state_scratch;
+        }
+        indices = torch::Tensor();
+    }
+
+    flashkda::ConditionedArguments cond{};
+    cond.q = nullptr;
+    cond.k = nullptr;
+    cond.v = nullptr;
+    cond.g = g.data_ptr();
+    cond.beta = beta.data_ptr();
+    cond.a_log = A_log.data_ptr<float>();
+    cond.dt_bias = dt_bias.data_ptr<float>();
+    cond.out = out.data_ptr();
+    cond.initial_state = initial.defined() ? initial.data_ptr() : nullptr;
+    cond.final_state = final_s.defined() ? final_s.data_ptr() : nullptr;
+    cond.cu = cu;
+    cond.indices = indices.defined() ? indices.data_ptr<int32_t>() : nullptr;
+    cond.tokens = T;
+    cond.heads = H;
+    cond.sequences = N;
+    cond.beta_stride = int(beta.stride(0));
+    cond.q_stride = int64_t(H) * 64;
+    cond.k_stride = int64_t(H) * 64;
+    cond.v_stride = int64_t(H) * 128;
+    cond.initial_slots = initial.defined() ? int(initial.size(0)) : 0;
+    cond.final_slots = final_s.defined() ? int(final_s.size(0)) : 0;
+    cond.state_fp32 = true;
+    cond.fla_normalization = false;
+    cond.scale = scale;
+    cond.lower_bound = lower_bound;
+
+    flashkda::Dim64ConvArguments conv_args{};
+    conv_args.qk_raw = qk_raw.data_ptr();
+    conv_args.v_raw = v_raw.data_ptr();
+    conv_args.conv_weight = conv_weight.data_ptr<float>();
+    conv_args.conv_pool = conv_pool.data_ptr();
+    conv_args.has_initial_state = has_init_ptr;
+    conv_args.conv_indices = conv_indices_t.defined() ? conv_indices_t.data_ptr<int32_t>() : nullptr;
+    conv_args.v_conv = nullptr;
+    conv_args.stride_qk_tok = qk_raw.size(0) > 1 ? qk_raw.stride(0) : qk_raw.size(1);
+    conv_args.stride_v_tok = v_raw.size(0) > 1 ? v_raw.stride(0) : v_raw.size(1);
+    conv_args.stride_pool_slot = conv_pool.size(0) > 1 ? conv_pool.stride(0) : conv_pool.size(1) * conv_pool.size(2);
+    conv_args.stride_pool_row = conv_pool.stride(1);
+    conv_args.pool_slots = int(conv_pool.size(0));
+
+    const int tiles = flashkda::dim64_tile_count(T, N);
+    auto workspace = torch::empty(
+        {int64_t(flashkda::dim64_conv_workspace_bytes(T, H, N))},
+        g.options().dtype(torch::kByte));
+
+    if (is_varlen) {
+        int valid_tokens = -1;
+        bool launch_padding = true;
+        // During Graph capture, always capture the padding kernel with valid_tokens=-1
+        // so replays read the live device cu_seqlens[N] endpoint if sequence lengths shrink.
+        if (!capturing && raw_cu_seqlens_opt.has_value()) {
+            const auto& raw_cu = raw_cu_seqlens_opt.value();
+            if (raw_cu.size() == size_t(N + 1)) {
+                const int64_t endpoint = raw_cu.back();
+                launch_padding = endpoint >= 0 && endpoint < T;
+                if (launch_padding) valid_tokens = int(endpoint);
+            }
+        }
+        if (launch_padding) {
+            launch_flashkda_zero_padded_output_tail(
+                reinterpret_cast<void*>(out.data_ptr<at::BFloat16>()),
+                T, H, N, cu, valid_tokens, stream);
+        }
+    }
+
+    const int err = flashkda::launch_dim64_conv(
+        cond, conv_args, stream, workspace.data_ptr(), tiles);
+    TORCH_CHECK(err == int(hggcSuccess), "FlashKDA DK=64 fused conv launch failed: ", err);
+
+    if (state_target.defined()) {
+        const int serr = flashkda::launch_dim64_scatter_state_slots(
+            state_scratch.data_ptr<float>(), state_target.data_ptr<float>(),
+            state_publish_indices.defined() ? state_publish_indices.data_ptr<int32_t>() : nullptr,
+            N, int(state_target.size(0)), H,
+            state_target.size(0) > 1 ? state_target.stride(0) : 0,
+            state_target.stride(1), state_target.stride(2), state_target.stride(3),
+            stream);
+        TORCH_CHECK(serr == int(hggcSuccess),
+                    "FlashKDA DK=64 final_state scatter failed: ", serr);
+    }
+    if (conv_pool_target.defined()) {
+        const int serr = flashkda::launch_dim64_scatter_conv_pool_slots(
+            conv_pool.data_ptr(), conv_pool_target.data_ptr(),
+            conv_publish_indices.defined() ? conv_publish_indices.data_ptr<int32_t>() : nullptr,
+            cu, N, int(conv_pool_target.size(0)), H * 256,
+            conv_pool_target.size(0) > 1 ? conv_pool_target.stride(0) : 0,
+            conv_pool_target.stride(1),
+            stream);
+        TORCH_CHECK(serr == int(hggcSuccess),
+                    "FlashKDA DK=64 conv_pool scatter failed: ", serr);
+    }
+    if (output_target.defined()) output_target.copy_(out);
+}
+
 // flashkda_cp_stages: debug view of the CP pipeline's first two passes.  Runs
 // K1 + pre_scan + merge and stops, returning {chain_state, carries}.  The carry
 // of segment i must equal the serial final_state of the prefix ending at that
@@ -2948,6 +3444,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
               c10::optional<std::vector<int64_t>>(),
           py::arg("track_state") = c10::optional<torch::Tensor>(),
           py::arg("track_chunk_idx") = c10::optional<torch::Tensor>());
+    m.def("flashkda_conv_fwd", &flashkda_conv_fwd,
+          "FlashKDA TC02 DK=64 fused split-(qk, v) causal_conv1d + prepare + scan",
+          py::arg("qk_raw"), py::arg("v_raw"),
+          py::arg("conv_weight"), py::arg("conv_pool"),
+          py::arg("has_initial_state") = c10::optional<torch::Tensor>(),
+          py::arg("g"), py::arg("beta"),
+          py::arg("A_log"), py::arg("dt_bias"),
+          py::arg("out"), py::arg("scale"), py::arg("lower_bound"),
+          py::arg("initial_state") = c10::optional<torch::Tensor>(),
+          py::arg("final_state") = c10::optional<torch::Tensor>(),
+          py::arg("cu_seqlens") = c10::optional<torch::Tensor>(),
+          py::arg("state_indices") = c10::optional<torch::Tensor>(),
+          py::arg("raw_cu_seqlens") =
+              c10::optional<std::vector<int64_t>>());
     m.def("flashkda_cp_plan", &flashkda_cp_plan,
           "Probe CP dispatch. The measured schedule assumes the qualified indexed FP32 input contract.",
           py::arg("T_total"), py::arg("H"),
