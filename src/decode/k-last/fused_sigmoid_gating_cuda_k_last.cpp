@@ -516,6 +516,10 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last(
             lower_bound.has_value(), use_qk_l2norm_in_kernel, is_sglang_val,
             !disable_state_update && !vllm_spec, mtp_verify,
             q.scalar_type() == at::kHalf, state_dtype == at::kBFloat16};
+        if (pla::launch_kda_chain64_vllm_fast(args, pla::current_stream())) {
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            return o;
+        }
         pla::launch_kda_chain64(args, pla::current_stream());
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return o;

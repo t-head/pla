@@ -136,6 +136,15 @@ Active requests must own disjoint slots. Four-column tables with at most
 with or without a gate lower bound. Other layouts use the general kernel.
 Check `pla.decode.kda.KDA_VERIFY_SUPPORTS_TC02_DK64` for API support.
 
+For `pla.decode.fused_sigmoid_gating_delta_rule_forward_k_last` with linear vLLM
+slot tables (`is_sglang=False`, 2D `initial_state_indices`), BF16 activations,
+an FP32 state pool, FP32 `dt_bias`/`A_log`, a lower bound and QK L2 norm, chains
+of at most 16 steps select a register-resident kernel that precomputes
+normalized Q/K and gate decay once per CTA. Other layouts keep the general
+`kda_chain64` kernel. Set `PLA_KDA_CHAIN64_VLLM_IMPL=chain64` to force the
+general kernel. See `tests/test_kda_chain64_vllm.py` and
+`scripts/decode/bench_kda_chain64_vllm.py`.
+
 ### KDA prefill state precision
 
 TC02 KDA prefill retains an FP32 master state. BF16 inputs and BF16 MMA operands
