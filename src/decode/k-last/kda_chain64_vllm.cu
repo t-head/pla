@@ -39,11 +39,14 @@
  *   - BF16 activations, FP32 state pool, FP32 dt_bias, FP32 A_log;
  *   - lower-bound safe gate and QK L2 norm enabled.
  *
- * Each CTA owns one (request b, head h, 64-row V tile) and keeps a BV=64 slice
- * of the FP32 recurrent state in registers with KS=NT/BV=8 lanes per V row
- * (8 state floats per thread). Q/K normalization, decay and beta are computed
- * once in a parallel prologue into shared memory, so the recurrent steps run
- * with zero block barriers and only two 8-lane shuffle reductions per step.
+ * Each CTA (512 threads) owns one whole (request b, head h) state tile
+ * (BV=128 V rows, KS=4 lanes per V row, 16 state floats per thread) on a
+ * (H, B) grid. Q/K normalization, decay and beta are computed once in a
+ * parallel prologue into shared memory, while initial state fragments are
+ * issued from global memory before the prologue barriers to overlap HBM read
+ * latency. Recurrent steps run with zero block barriers and write-through
+ * (__stwt) float4 snapshots to avoid L2 write-allocate pollution when most
+ * draft snapshots are not read back.
  */
 
 #include "pla_sdk_builtins.h"
@@ -59,19 +62,18 @@
 namespace pla {
 namespace k_last {
 
-template <int BV, int NT, int TMAX>
-__global__ void __launch_bounds__(NT)
+template <int TMAX>
+__global__ void __launch_bounds__(512)
 kda_chain64_vllm_kernel(const KdaChain64Args p) {
+    constexpr int BV = 128, NT = 512;
     constexpr int K = 64, V = 128;
-    constexpr int KS = NT / BV;       // lanes cooperating on one V row
-    constexpr int W = K / KS;         // state floats per thread
-    constexpr int WF = W / 4;         // float4 vectors per thread
-    constexpr int NV = V / BV;        // V tiles per (b, h)
+    constexpr int KS = NT / BV;       // lanes cooperating on one V row (4)
+    constexpr int W = K / KS;         // state floats per thread (16)
+    constexpr int WF = W / 4;         // float4 vectors per thread (4)
     static_assert(K % KS == 0 && (K / KS) % 4 == 0, "state fragment must tile float4");
 
     const int h = blockIdx.x;
-    const int b = blockIdx.y / NV;
-    const int z = blockIdx.y % NV;
+    const int b = blockIdx.y;
     const int tid = threadIdx.x;
     if (b >= p.batch) return;
 
@@ -84,16 +86,15 @@ kda_chain64_vllm_kernel(const KdaChain64Args p) {
     const int seqlen = int(max(int64_t(0),
         min(min(end_raw - bos_raw, int64_t(p.steps)), cap)));
 
-    __shared__ float sm_q[TMAX][K];
-    __shared__ float sm_k[TMAX][K];
-    __shared__ float sm_eg[TMAX][K];
+    __shared__ __align__(16) float sm_q[TMAX][K];
+    __shared__ __align__(16) float sm_k[TMAX][K];
+    __shared__ __align__(16) float sm_eg[TMAX][K];
     __shared__ float sm_beta[TMAX];
     __shared__ float sm_wsum[16][2][2];
 
     const int lane_in_row = tid % KS;
     const int row_in_cta = tid / KS;
-    const int v_idx = z * BV + row_in_cta;
-    const auto* vp = static_cast<const __ppu_bfloat16*>(p.v) + bos * p.vs + int64_t(h) * V + v_idx;
+    const int v_idx = row_in_cta;
     auto* op = static_cast<__ppu_bfloat16*>(p.out) + bos * (int64_t(p.heads) * V) + int64_t(h) * V + v_idx;
 
     const int accepted = p.accepted ? p.accepted[b] : 1;
@@ -106,6 +107,19 @@ kda_chain64_vllm_kernel(const KdaChain64Args p) {
             for (int t = 0; t < seqlen; ++t) op[int64_t(t) * p.heads * V] = __ppu_bfloat16(0.f);
         }
         return;
+    }
+
+    float s_reg[W];
+    auto* state = static_cast<float*>(p.state);
+    {
+        const float* src = state + init_slot * p.state_pitch + (int64_t(h) * V + v_idx) * K;
+        #pragma unroll
+        for (int u = 0; u < WF; ++u) {
+            const int koff = (u * KS + lane_in_row) * 4;
+            const float4 val = *reinterpret_cast<const float4*>(src + koff);
+            s_reg[u * 4] = val.x; s_reg[u * 4 + 1] = val.y;
+            s_reg[u * 4 + 2] = val.z; s_reg[u * 4 + 3] = val.w;
+        }
     }
 
     const auto* qp = static_cast<const __ppu_bfloat16*>(p.q);
@@ -124,7 +138,7 @@ kda_chain64_vllm_kernel(const KdaChain64Args p) {
     #pragma unroll
     for (int t = p_grp; t < TMAX; t += (NT >> 6)) {
         const bool valid = t < seqlen;
-        const int64_t tok = min(max(bos + t, int64_t(0)), int64_t(tokens) - 1);
+        const int64_t tok = min(max(bos + t, 0L), int64_t(tokens) - 1);
         const float qv = valid ? float(qp[tok * p.qs + h * K + p_k]) : 0.f;
         const float kv = valid ? float(kp[tok * p.ks + h * K + p_k]) : 0.f;
         const float gv = valid ? float(gp[tok * p.gs + h * K + p_k]) : 0.f;
@@ -161,19 +175,6 @@ kda_chain64_vllm_kernel(const KdaChain64Args p) {
     }
     __syncthreads();
 
-    float s_reg[W];
-    auto* state = static_cast<float*>(p.state);
-    {
-        const float* src = state + init_slot * p.state_pitch + (int64_t(h) * V + v_idx) * K;
-        #pragma unroll
-        for (int u = 0; u < WF; ++u) {
-            const int koff = (u * KS + lane_in_row) * 4;
-            const float4 val = *reinterpret_cast<const float4*>(src + koff);
-            s_reg[u * 4] = val.x; s_reg[u * 4 + 1] = val.y;
-            s_reg[u * 4 + 2] = val.z; s_reg[u * 4 + 3] = val.w;
-        }
-    }
-
     #pragma unroll
     for (int t = 0; t < TMAX; ++t) {
         if (t >= seqlen) break;
@@ -192,7 +193,7 @@ kda_chain64_vllm_kernel(const KdaChain64Args p) {
         for (int off = KS / 2; off > 0; off >>= 1)
             delta += __shfl_xor_sync(0xffffffff, delta, off);
 
-        const float vv = (float(vp[int64_t(t) * p.vs]) - delta) * sm_beta[t];
+        const float vv = (float(static_cast<const __ppu_bfloat16*>(p.v)[(bos + t) * p.vs + int64_t(h) * V + v_idx]) - delta) * sm_beta[t];
         float outv = 0.f;
         #pragma unroll
         for (int u = 0; u < WF; ++u) {
@@ -218,8 +219,12 @@ kda_chain64_vllm_kernel(const KdaChain64Args p) {
             #pragma unroll
             for (int u = 0; u < WF; ++u) {
                 const int koff = (u * KS + lane_in_row) * 4;
-                *reinterpret_cast<float4*>(dst + koff) =
-                    make_float4(s_reg[u * 4], s_reg[u * 4 + 1], s_reg[u * 4 + 2], s_reg[u * 4 + 3]);
+                const float4 val = make_float4(s_reg[u * 4], s_reg[u * 4 + 1], s_reg[u * 4 + 2], s_reg[u * 4 + 3]);
+#ifdef __HGGC_ARCH__
+                __stwt(reinterpret_cast<uint4*>(dst + koff), *reinterpret_cast<const uint4*>(&val));
+#else
+                *(float4*)(dst + koff) = val;
+#endif
             }
         }
     }
@@ -251,13 +256,13 @@ bool launch_kda_chain64_vllm_fast(const KdaChain64Args& args, hggcStream_t strea
         return false;
     }
 
-    const dim3 grid(args.heads, args.batch * 2);
+    const dim3 grid(args.heads, args.batch);
     if (args.steps <= 4) {
-        k_last::kda_chain64_vllm_kernel<64, 512, 4><<<grid, 512, 0, stream>>>(args);
+        k_last::kda_chain64_vllm_kernel<4><<<grid, 512, 0, stream>>>(args);
     } else if (args.steps <= 8) {
-        k_last::kda_chain64_vllm_kernel<64, 512, 8><<<grid, 512, 0, stream>>>(args);
+        k_last::kda_chain64_vllm_kernel<8><<<grid, 512, 0, stream>>>(args);
     } else {
-        k_last::kda_chain64_vllm_kernel<64, 512, 16><<<grid, 512, 0, stream>>>(args);
+        k_last::kda_chain64_vllm_kernel<16><<<grid, 512, 0, stream>>>(args);
     }
     return true;
 }
