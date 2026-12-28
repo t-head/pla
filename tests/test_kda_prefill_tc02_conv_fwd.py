@@ -692,8 +692,8 @@ def test_fused_graph_capture_and_replay():
     torch.testing.assert_close(pool_graph, pool_short_eager, atol=0, rtol=0)
 
 
-def test_fused_graph_capture_int64_and_staged_isolation(monkeypatch):
-    """Graph capture with int64 cu_seqlens (sanity off) and misaligned pools must not sync or touch unowned/empty slots."""
+def test_fused_graph_capture_staged_isolation_and_int64_rejection(monkeypatch):
+    """Graph capture must isolate unowned/empty staged slots and reject int64 cu_seqlens."""
     monkeypatch.delenv("PLA_SANITY_CHECK", raising=False)
     heads = 8
     # seq 0 is empty (slot 2), seq 1 is nonempty (slot 1), seq 2 has invalid slot (-1); slot 0 is unowned.
@@ -710,9 +710,10 @@ def test_fused_graph_capture_int64_and_staged_isolation(monkeypatch):
         seed=515,
     )
     T = d["g"].size(0)
-    cu64 = d["cu"].to(torch.int64)
+    cu32 = d["cu"]
+    cu64 = cu32.to(torch.int64)
 
-    # Golden eager reference on aligned pools
+    # Eager int64 cu_seqlens remains accepted (with range validation) and matches golden reference
     out_gold = torch.empty((T, heads, 128), device="cuda", dtype=torch.bfloat16)
     state_gold = d["state_pool"].clone()
     pool_gold = d["conv_pool"].clone()
@@ -736,7 +737,51 @@ def test_fused_graph_capture_int64_and_staged_isolation(monkeypatch):
     )
     torch.cuda.synchronize()
 
-    # Misaligned state_pool + odd-stride conv_pool captured under Graph with int64 cu_seqlens
+    # Graph capture with int64 cu_seqlens must be rejected cleanly in both ops.py and _C.flashkda_conv_fwd
+    out_reject = torch.empty_like(out_gold)
+    pool_reject = d["conv_pool"].clone()
+    with pytest.raises(ValueError, match="Graph capture requires int32 cu_seqlens"):
+        g_reject = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_reject):
+            flashkda_fwd(
+                None,
+                None,
+                None,
+                g=d["g"],
+                beta=d["beta"],
+                A_log=d["a_log"],
+                dt_bias=d["dt_bias"],
+                out=out_reject,
+                cu_seqlens=cu64,
+                qk_raw=d["qk_raw"],
+                v_raw=d["v_raw"],
+                conv_weight=d["conv_weight"],
+                conv_pool=pool_reject,
+            )
+    with pytest.raises(RuntimeError, match="Graph capture requires int32 cu_seqlens"):
+        g_reject_c = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_reject_c):
+            flashkdapro._C.flashkda_conv_fwd(
+                d["qk_raw"],
+                d["v_raw"],
+                d["conv_weight"],
+                pool_reject,
+                None,
+                d["g"],
+                d["beta"],
+                d["a_log"],
+                d["dt_bias"],
+                out_reject,
+                64**-0.5,
+                -5.0,
+                None,
+                None,
+                cu64,
+                None,
+                None,
+            )
+
+    # Misaligned state_pool + odd-stride conv_pool captured under Graph with int32 cu_seqlens
     state_buf = torch.full((state_gold.numel() + 5,), -9.0, device="cuda", dtype=torch.float32)
     state_off = state_buf[1 : 1 + state_gold.numel()].view_as(state_gold)
     state_off.copy_(d["state_pool"])
@@ -755,7 +800,7 @@ def test_fused_graph_capture_int64_and_staged_isolation(monkeypatch):
         A_log=d["a_log"],
         dt_bias=d["dt_bias"],
         out=out_graph,
-        cu_seqlens=cu64,
+        cu_seqlens=cu32,
         state_pool=state_off,
         state_indices=d["idx"],
         qk_raw=d["qk_raw"],
@@ -777,7 +822,7 @@ def test_fused_graph_capture_int64_and_staged_isolation(monkeypatch):
             A_log=d["a_log"],
             dt_bias=d["dt_bias"],
             out=out_graph,
-            cu_seqlens=cu64,
+            cu_seqlens=cu32,
             state_pool=state_off,
             state_indices=d["idx"],
             qk_raw=d["qk_raw"],

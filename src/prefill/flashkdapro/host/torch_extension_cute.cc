@@ -2921,6 +2921,8 @@ void flashkda_conv_fwd(
     };
     if (is_varlen) {
         if (cu_t.scalar_type() == torch::kLong) {
+            TORCH_CHECK(!capturing,
+                        "flashkda_conv_fwd Graph capture requires int32 cu_seqlens");
             if (raw_cu_seqlens_opt.has_value() &&
                 raw_cu_seqlens_opt->size() == size_t(N64 + 1)) {
                 for (int64_t v : *raw_cu_seqlens_opt) {
@@ -2928,7 +2930,7 @@ void flashkda_conv_fwd(
                                 v <= std::numeric_limits<int32_t>::max(),
                                 "cu_seqlens value ", v, " exceeds int32 range");
                 }
-            } else if (!capturing) {
+            } else {
                 const auto host = cu_t.to(torch::kCPU).contiguous();
                 const int64_t* p = host.data_ptr<int64_t>();
                 for (int64_t i = 0; i < host.numel(); ++i) {
