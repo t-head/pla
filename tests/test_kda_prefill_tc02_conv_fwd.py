@@ -1111,6 +1111,28 @@ def test_fused_validation_errors(monkeypatch):
             conv_weight=d["conv_weight"],
             conv_pool=d["conv_pool"],
         )
+    # Direct _C.flashkda_conv_fwd must also reject out-of-bounds cu_seqlens under PLA_SANITY_CHECK=1
+    cu_oob = torch.tensor([0, T + 16], device="cuda", dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="cu_seqlens"):
+        flashkdapro._C.flashkda_conv_fwd(
+            d["qk_raw"],
+            d["v_raw"],
+            d["conv_weight"],
+            d["conv_pool"],
+            None,
+            d["g"],
+            d["beta"],
+            d["a_log"],
+            d["dt_bias"],
+            out,
+            64**-0.5,
+            -5.0,
+            None,
+            None,
+            cu_oob,
+            None,
+            None,
+        )
     monkeypatch.delenv("PLA_SANITY_CHECK", raising=False)
 
     # 12. Internally overlapping writable final_state / state_pool views must be rejected

@@ -2919,52 +2919,66 @@ void flashkda_conv_fwd(
         if (alias || !meta.is_contiguous())
             meta = meta.clone(at::MemoryFormat::Contiguous);
     };
-    if (is_varlen) {
-        if (cu_t.scalar_type() == torch::kLong) {
-            TORCH_CHECK(!capturing,
-                        "flashkda_conv_fwd Graph capture requires int32 cu_seqlens");
-            if (raw_cu_seqlens_opt.has_value() &&
-                raw_cu_seqlens_opt->size() == size_t(N64 + 1)) {
-                for (int64_t v : *raw_cu_seqlens_opt) {
-                    TORCH_CHECK(v >= std::numeric_limits<int32_t>::min() &&
-                                v <= std::numeric_limits<int32_t>::max(),
-                                "cu_seqlens value ", v, " exceeds int32 range");
-                }
-            } else {
-                const auto host = cu_t.to(torch::kCPU).contiguous();
-                const int64_t* p = host.data_ptr<int64_t>();
-                for (int64_t i = 0; i < host.numel(); ++i) {
-                    TORCH_CHECK(p[i] >= std::numeric_limits<int32_t>::min() &&
-                                p[i] <= std::numeric_limits<int32_t>::max(),
-                                "cu_seqlens value ", p[i], " exceeds int32 range");
-                }
-            }
-            cu_t = cu_t.to(torch::kInt32);
-        }
-        preserve_metadata(cu_t);
-    }
+    if (is_varlen) preserve_metadata(cu_t);
     if (has_init_t.defined()) preserve_metadata(has_init_t);
     if (indexed_state) preserve_metadata(indices);
 
-    // Sanity-only check for duplicate writable slots (skipped during Graph capture).
+    // Sanity-only metadata validation before int64 narrowing, pool gather, or compute kernels.
+    // Skips device value reads automatically during Graph capture via sanity.values_enabled().
     const pla::sanity::Context sanity("flashkda_conv_fwd", g);
-    if (sanity && sanity.values_enabled() && indexed_state) {
-        const auto slot_vals = sanity.integers(indices);
+    if (sanity) {
         std::vector<int64_t> cu_vals;
-        if (is_varlen) cu_vals = sanity.integers(cu_t);
-        std::set<int64_t> seen_conv, seen_state;
-        const int64_t conv_cap = conv_pool.size(0);
-        const int64_t state_cap = final_s.defined() ? final_s.size(0) : 0;
-        for (int64_t i = 0; i < N64; ++i) {
-            const int64_t s = slot_vals[i];
-            const bool nonempty = !is_varlen || cu_vals[i] < cu_vals[i + 1];
-            if (nonempty && s >= 0 && s < conv_cap)
-                sanity.check(seen_conv.insert(s).second,
-                             "state_indices duplicate writable conv_pool slot at sequence ", i);
-            if (final_s.defined() && s >= 0 && s < state_cap)
-                sanity.check(seen_state.insert(s).second,
-                             "state_indices duplicate writable final_state slot at sequence ", i);
+        if (is_varlen) {
+            cu_vals = sp::offsets(sanity, cu_t, T64, "cu_seqlens", /*allow_i64=*/true);
+        } else {
+            cu_vals = {0, T64};
         }
+        if (raw_cu_seqlens_opt.has_value()) {
+            sanity.check(raw_cu_seqlens_opt->size() == size_t(N64 + 1),
+                         "raw_cu_seqlens must have N+1 entries");
+            sp::offset_values(sanity, *raw_cu_seqlens_opt, T64, "raw_cu_seqlens");
+            if (sanity.values_enabled())
+                sanity.check(cu_vals == *raw_cu_seqlens_opt,
+                             "raw_cu_seqlens must equal device cu_seqlens");
+        }
+        if (sanity.values_enabled() && indexed_state) {
+            const auto slot_vals = sanity.integers(indices);
+            std::set<int64_t> seen_conv, seen_state;
+            const int64_t conv_cap = conv_pool.size(0);
+            const int64_t state_cap = final_s.defined() ? final_s.size(0) : 0;
+            for (int64_t i = 0; i < N64; ++i) {
+                const int64_t s = slot_vals[i];
+                const bool nonempty = !is_varlen || cu_vals[i] < cu_vals[i + 1];
+                if (nonempty && s >= 0 && s < conv_cap)
+                    sanity.check(seen_conv.insert(s).second,
+                                 "state_indices duplicate writable conv_pool slot at sequence ", i);
+                if (final_s.defined() && s >= 0 && s < state_cap)
+                    sanity.check(seen_state.insert(s).second,
+                                 "state_indices duplicate writable final_state slot at sequence ", i);
+            }
+        }
+    }
+
+    if (is_varlen && cu_t.scalar_type() == torch::kLong) {
+        TORCH_CHECK(!capturing,
+                    "flashkda_conv_fwd Graph capture requires int32 cu_seqlens");
+        if (raw_cu_seqlens_opt.has_value() &&
+            raw_cu_seqlens_opt->size() == size_t(N64 + 1)) {
+            for (int64_t v : *raw_cu_seqlens_opt) {
+                TORCH_CHECK(v >= std::numeric_limits<int32_t>::min() &&
+                            v <= std::numeric_limits<int32_t>::max(),
+                            "cu_seqlens value ", v, " exceeds int32 range");
+            }
+        } else {
+            const auto host = cu_t.to(torch::kCPU).contiguous();
+            const int64_t* p = host.data_ptr<int64_t>();
+            for (int64_t i = 0; i < host.numel(); ++i) {
+                TORCH_CHECK(p[i] >= std::numeric_limits<int32_t>::min() &&
+                            p[i] <= std::numeric_limits<int32_t>::max(),
+                            "cu_seqlens value ", p[i], " exceeds int32 range");
+            }
+        }
+        cu_t = cu_t.to(torch::kInt32);
     }
 
     const pla::instrument::PrefillRange profile_range(
