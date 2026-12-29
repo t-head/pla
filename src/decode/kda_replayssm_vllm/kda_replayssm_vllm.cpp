@@ -133,14 +133,15 @@ Tensor verify(Tensor x, Tensor g, Tensor beta, Tensor weight, Tensor conv, Tenso
             Tensor a, Tensor dt, Optional output, Tensor rv, Tensor rk, Tensor gate,
             Tensor rb, Tensor windows, Tensor cu, Tensor source, std::string layout,
             double scale, double lower_bound, int null) {
-  const int H = state.size(1), slots = state.size(0);
-  const int64_t dv = state.size(2), dk = state.size(3);
+  const int H = state.dim() > 1 ? state.size(1) : 0;
+  const int slots = state.dim() > 0 ? state.size(0) : 0;
+  const int64_t dv = state.dim() > 2 ? state.size(2) : 0;
+  const int64_t dk = state.dim() > 3 ? state.size(3) : 0;
   Tensor out = output ? *output : pla::bypass::output(
-      {x.size(0), state.size(1) * dv}, x.options().dtype(torch::kBFloat16));
+      {x.size(0), static_cast<int64_t>(H) * dv}, x.options().dtype(torch::kBFloat16));
   if (pla::instrument::show_params()) {
-      pla::instrument::dump_case(source.numel(), x.dim() ? x.size(0) : 0, dv, dk,
-          state.dim() > 1 ? state.size(1) : 0, state.dim() > 1 ? state.size(1) : 0,
-          get_dtype_string(x), true, &cu, lower_bound);
+      pla::instrument::dump_case(source.numel(), x.dim() ? x.size(0) : 0, dk, dv,
+          H, H, get_dtype_string(x), true, &cu, lower_bound);
       pla::instrument::dump_metadata("kda_replay_verify", {{"mixed_qkv", &x}, {"raw_g", &g},
           {"raw_beta", &beta}, {"conv_weight", &weight}, {"conv_state", &conv},
           {"checkpoint_state", &state}, {"A_log", &a}, {"dt_bias", &dt}, {"out", &out},
@@ -215,8 +216,8 @@ Tensor verify(Tensor x, Tensor g, Tensor beta, Tensor weight, Tensor conv, Tenso
   const int64_t k_bytes = static_cast<int64_t>(H) * dk * 2;
   Tensor precision_flags;
   int* precision_flags_ptr = nullptr;
-  if constexpr (pla::kda_mtp::kNativeNumericalProtection && dk == 128) {
-    if (pla::kda_mtp::current_device_is_ppu15()) {
+  if constexpr (pla::kda_mtp::kNativeNumericalProtection) {
+    if (dk == 128 && pla::kda_mtp::current_device_is_ppu15()) {
       precision_flags = torch::empty({N, H, 4}, state.options().dtype(torch::kInt32));
       precision_flags_ptr = precision_flags.data_ptr<int>();
     }
@@ -242,7 +243,7 @@ void commit(Tensor table, Tensor candidate, Tensor plan, Tensor sampled, Tensor 
   TORCH_CHECK((key_dim == 64 || key_dim == 128) && value_dim == 128,
               "commit supports DK in {64,128} and DV=128");
   if (pla::instrument::show_params()) {
-      pla::instrument::dump_case(source.numel(), Q, value_dim, key_dim, H, H, "bf16", true, &cu);
+      pla::instrument::dump_case(source.numel(), Q, key_dim, value_dim, H, H, "bf16", true, &cu);
       pla::instrument::dump_metadata("kda_replay_commit", {{"layers", &table},
           {"num_sampled", &sampled}, {"state_indices", &source}, {"query_start_loc", &cu},
           {"request_indices", mapping ? &*mapping : nullptr}, {"block_table", blocks ? &*blocks : nullptr},
@@ -347,12 +348,14 @@ void commit(Tensor table, Tensor candidate, Tensor plan, Tensor sampled, Tensor 
   pla::kda_mtp::launch_commit_plan(inputs, candidate.data_ptr<int>(), plan.data_ptr<int>(), stream);
   const int* p = plan.data_ptr<int>();
   const IndexArg lens{p, false, 1}, final{p + R, false, 1}, boundary{p + 2 * R, false, 1}, bc{p + 3 * R, false, 1};
-  pla::kda_mtp::launch_fold_native(table.data_ptr<int64_t>(), index(source), lens, final, boundary, bc,
-                                 table.size(0), N, H, Q, slots, null, block_size != 0,
-                                 precision_flags_ptr, static_cast<int>(key_dim), static_cast<int>(value_dim), stream);
-  pla::kda_mtp::launch_conv_native(table.data_ptr<int64_t>(), lens, final, boundary, bc,
-                                 table.size(0), N, H, Q, slots, null,
-                                 static_cast<int>(key_dim), static_cast<int>(value_dim), stream);
+  const bool fused_conv = pla::kda_mtp::launch_fold_native(
+      table.data_ptr<int64_t>(), index(source), lens, final, boundary, bc,
+      table.size(0), N, H, Q, slots, null, block_size != 0,
+      precision_flags_ptr, static_cast<int>(key_dim), static_cast<int>(value_dim), stream);
+  if (!fused_conv)
+    pla::kda_mtp::launch_conv_native(table.data_ptr<int64_t>(), lens, final, boundary, bc,
+                                      table.size(0), N, H, Q, slots, null,
+                                      static_cast<int>(key_dim), static_cast<int>(value_dim), stream);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 }  // namespace

@@ -43,12 +43,13 @@ def vector(values, device, dtype=torch.int32, strided=False):
     return t
 
 
-def pages(slots, heads, q, layout, device, padding=256, history=None, conv_offset=0):
-    c = 3 * heads * D
+def pages(slots, heads, q, layout, device, padding=256, history=None, conv_offset=0,
+          key_dim=D, value_dim=D):
+    c = heads * (2 * key_dim + value_dim)
     history = q + 2 if history is None else history
     conv_shape = (c, history) if layout == "DS" else (history, c)
     conv_bytes = c * history * 2
-    state_bytes = heads * D * D * 4
+    state_bytes = heads * value_dim * key_dim * 4
     state_offset = ((conv_offset + conv_bytes + 15) // 16) * 16
     page_bytes = ((state_offset + state_bytes + padding + 15) // 16) * 16
     raw = torch.full((slots * page_bytes,), 0x5A, device=device, dtype=torch.uint8)
@@ -56,12 +57,13 @@ def pages(slots, heads, q, layout, device, padding=256, history=None, conv_offse
         (slots, *conv_shape), (page_bytes // 2, *torch.empty(conv_shape).stride()),
         conv_offset // 2)
     state = raw.view(torch.float32).as_strided(
-        (slots, heads, D, D), (page_bytes // 4, heads * D * D // heads, D, 1),
+        (slots, heads, value_dim, key_dim), (page_bytes // 4, value_dim * key_dim, key_dim, 1),
         state_offset // 4)
     conv.copy_(torch.randn(conv.shape, device=device, dtype=torch.bfloat16) * 0.2)
     state.copy_(torch.randn(state.shape, device=device) * 0.01)
     return SimpleNamespace(raw=raw, kv_cache=(conv, state), heads=heads, q=q,
-                           layout=layout, page_bytes=page_bytes)
+                           layout=layout, page_bytes=page_bytes,
+                           key_dim=key_dim, value_dim=value_dim)
 
 
 def ds(layer):
@@ -69,25 +71,29 @@ def ds(layer):
     return c if layer.layout == "DS" else c.transpose(-1, -2)
 
 
-def inputs(heads, capacity, device, offset=2):
-    c = heads * D
-    storage = torch.randn(offset + capacity + 2, 4 * c + heads + 3,
+def inputs(heads, capacity, device, offset=2, key_dim=D, value_dim=D):
+    ck = heads * key_dim
+    cv = heads * value_dim
+    c_qkv = 2 * ck + cv
+    storage = torch.randn(offset + capacity + 2, c_qkv + ck + heads + 3,
                           device=device, dtype=torch.bfloat16) * 0.4
     rows = storage[offset:offset + capacity]
-    return dict(mixed_qkv=rows[:, :3 * c], raw_g=rows[:, 3 * c:4 * c],
-                raw_beta=rows[:, 4 * c:4 * c + heads], storage=storage,
-                conv_weight=torch.randn(3 * c, 4, device=device) * 0.2,
+    return dict(mixed_qkv=rows[:, :c_qkv], raw_g=rows[:, c_qkv:c_qkv + ck],
+                raw_beta=rows[:, c_qkv + ck:c_qkv + ck + heads], storage=storage,
+                conv_weight=torch.randn(c_qkv, 4, device=device) * 0.2,
                 A_log=torch.randn(heads, device=device) * 0.1,
-                dt_bias=torch.randn(c, device=device) * 0.2, lower_bound=-5.0)
+                dt_bias=torch.randn(ck, device=device) * 0.2, lower_bound=-5.0)
 
 
-def blank_records(rows, heads, q, device):
-    shape = (rows, heads, q, D)
-    return SimpleNamespace(rawv=torch.full(shape, -7, dtype=torch.bfloat16, device=device),
-                           rawk=torch.full(shape, -7, dtype=torch.bfloat16, device=device),
-                           g=torch.full(shape, -7., device=device),
-                           beta=torch.full(shape[:-1], -7., device=device),
-                           conv=torch.full((rows, q, 3 * heads * D, 3), -7,
+def blank_records(rows, heads, q, device, key_dim=D, value_dim=D):
+    shape_v = (rows, heads, q, value_dim)
+    shape_k = (rows, heads, q, key_dim)
+    conv_channels = heads * (2 * key_dim + value_dim)
+    return SimpleNamespace(rawv=torch.full(shape_v, -7, dtype=torch.bfloat16, device=device),
+                           rawk=torch.full(shape_k, -7, dtype=torch.bfloat16, device=device),
+                           g=torch.full(shape_k, -7., device=device),
+                           beta=torch.full(shape_k[:-1], -7., device=device),
+                           conv=torch.full((rows, q, conv_channels, 3), -7,
                                            dtype=torch.bfloat16, device=device))
 
 
@@ -96,11 +102,16 @@ def clone_records(records):
                               for k in ("rawv", "rawk", "g", "beta", "conv")})
 
 
-def oracle_verify(layer, x, offsets, slots, records, output, null_block_id=0):
+def oracle_verify(layer, x, offsets, slots, records, output, null_block_id=0, scale=None):
     """Adapt the existing FP64 oracle per request, never use kernel records."""
     want = clone_records(records)
     out = output.clone().double()
-    h, q, c = layer.heads, layer.q, layer.heads * D
+    h, q = layer.heads, layer.q
+    kd = getattr(layer, "key_dim", D)
+    vd = getattr(layer, "value_dim", D)
+    ck, cv = h * kd, h * vd
+    if scale is None:
+        scale = kd ** -0.5
     conv = ds(layer)
     for row, slot in enumerate(slots):
         begin, end = offsets[row:row + 2]
@@ -110,25 +121,26 @@ def oracle_verify(layer, x, offsets, slots, records, output, null_block_id=0):
         if slot <= null_block_id:
             out[begin:end] = 0
             continue
-        qkv = x["mixed_qkv"][begin:end].split(c, -1)
-        vi = {"x_" + name: t.reshape(1, length, h, D)
-              for name, t in zip(("q", "k", "v"), qkv)}
-        vi.update(g=x["raw_g"][begin:end].reshape(1, length, h, D),
+        qkv = x["mixed_qkv"][begin:end].split((ck, ck, cv), -1)
+        vi = {"x_" + name: t.reshape(1, length, h, dim)
+              for name, t, dim in zip(("q", "k", "v"), qkv, (kd, kd, vd))}
+        vi.update(g=x["raw_g"][begin:end].reshape(1, length, h, kd),
                   beta=x["raw_beta"][begin:end].unsqueeze(0),
-                  A_log=x["A_log"], dt_bias=x["dt_bias"], scale=D ** -0.5,
+                  A_log=x["A_log"], dt_bias=x["dt_bias"], scale=scale,
                   lower_bound=x["lower_bound"],
                   recurrent_state=layer.kv_cache[1][slot:slot + 1],
                   cu_seqlens=torch.tensor([0, length]),
                   ssm_state_indices=torch.tensor([0]),
                   intermediate_state_indices=torch.tensor([0]))
         for name, weight, cache in zip(("q", "k", "v"),
-                                       x["conv_weight"].split(c), conv[slot].split(c)):
+                                       x["conv_weight"].split((ck, ck, cv)),
+                                       conv[slot].split((ck, ck, cv))):
             vi["w_" + name] = weight
             vi["cs_" + name] = cache.unsqueeze(0)[..., :3]
         cfg = SimpleNamespace(heads=h, T=length, bs=1, slots=1,
                               draft_token_num=q, ring_len=q)
         ref = reference.verify_reference(vi, cfg)
-        out[begin:end] = ref["out"].reshape(length, c)
+        out[begin:end] = ref["out"].reshape(length, cv)
         for name in ("rawv", "rawk", "g", "beta"):
             getattr(want, name)[row, :, :length] = ref["ring_" + name][0, :, :length]
         want.conv[row, :length] = torch.cat(
@@ -180,20 +192,27 @@ def oracle_commit(layer, records, offsets, slots, counts, mapping=None,
     return expected_state, expected_conv, plan
 
 
-def invoke(layer, x, offsets, slots, out, null_block_id=0):
+def invoke(layer, x, offsets, slots, out, null_block_id=0, scale=None):
     from pla.decode.kda_replayssm_vllm import kda_replay_verify
     args = {k: v for k, v in x.items() if k != "storage"}
     return kda_replay_verify(**args, conv_state=layer.kv_cache[0],
                              checkpoint_state=layer.kv_cache[1],
                              records=layer.replay_records, query_start_loc=offsets,
                              state_indices=slots, conv_state_layout=layer.layout, out=out,
-                             null_block_id=null_block_id)
+                             scale=scale, null_block_id=null_block_id)
 
 
 def allocate(layer, rows):
     from pla.decode.kda_replayssm_vllm import KDAReplayRecords
-    layer.replay_records = KDAReplayRecords.allocate(rows, layer.heads, layer.q,
-                                                    layer.raw.device)
+    kd = getattr(layer, "key_dim", D)
+    vd = getattr(layer, "value_dim", D)
+    if kd == D and vd == D:
+        layer.replay_records = KDAReplayRecords.allocate(rows, layer.heads, layer.q,
+                                                        layer.raw.device)
+    else:
+        layer.replay_records = KDAReplayRecords.allocate(rows, layer.heads, layer.q,
+                                                        layer.raw.device,
+                                                        key_dim=kd, value_dim=vd)
     for name in ("rawv", "rawk", "g", "beta", "conv"):
         getattr(layer.replay_records, name).fill_(-7)
 
@@ -214,30 +233,39 @@ def check_plan(plan, expected, device):
 
 
 def case_verify(device, layout, q, heads, index_dtype, rows=5, misaligned=False,
-                null_block_id=0):
-    torch.manual_seed(41 + q + heads)
-    lengths = [q, max(q - 2, 0), 0, 1, 1] + [0] * (rows - 5)
+                null_block_id=0, key_dim=D, value_dim=D, uniform=False,
+                scale=None, conv_offset=0, history=None, align_inputs=False):
+    torch.manual_seed(41 + q + heads + key_dim)
+    if uniform:
+        lengths = [q] * rows
+        slots = [i % 10 + 1 for i in range(rows)]
+    else:
+        lengths = [q, max(q - 2, 0), 0, 1, 1] + [0] * max(rows - 5, 0)
+        lengths = lengths[:rows]
+        slots = ([7, 2, 5, 0, -1] + [5] * max(rows - 5, 0))[:rows]
     offsets = [0]
     for length in lengths:
         offsets.append(offsets[-1] + length)
-    slots = [7, 2, 5, 0, -1] + [5] * (rows - 5)
-    layer = pages(12, heads, q, layout, device)
+    layer = pages(max(12, (max(slots) + 2) if slots else 12), heads, q, layout, device,
+                  history=history, conv_offset=conv_offset,
+                  key_dim=key_dim, value_dim=value_dim)
     allocate(layer, len(slots))
-    x = inputs(heads, len(slots) * q + 3, device)
+    x = inputs(heads, max(offsets[-1], 1) + 3, device, offset=0 if align_inputs else 2,
+               key_dim=key_dim, value_dim=value_dim)
     if misaligned:
         weight = torch.empty(x['conv_weight'].numel() + 1, device=device)
         shifted = weight[1:].view_as(x['conv_weight'])
         shifted.copy_(x['conv_weight'])
         x['conv_weight'] = shifted
         assert shifted.data_ptr() % 16 != 0
-    out = torch.full((x["mixed_qkv"].shape[0], heads * D), -11,
+    out = torch.full((x["mixed_qkv"].shape[0], heads * value_dim), -11,
                      dtype=torch.bfloat16, device=device)
     want_out, want = oracle_verify(layer, x, offsets, slots, layer.replay_records, out,
-                                   null_block_id)
+                                   null_block_id, scale=scale)
     before = layer.raw.clone()
     storage_before = x["storage"].clone()
     invoke(layer, x, vector(offsets, device, index_dtype, True),
-           vector(slots, device, index_dtype, True), out, null_block_id)
+           vector(slots, device, index_dtype, True), out, null_block_id, scale=scale)
     close(out[:offsets[-1]], want_out[:offsets[-1]])
     for name in ("rawv", "rawk", "g", "beta", "conv"):
         got, expected = getattr(layer.replay_records, name), getattr(want, name)
@@ -258,7 +286,7 @@ def case_verify(device, layout, q, heads, index_dtype, rows=5, misaligned=False,
     assert torch.equal(x["storage"], storage_before)
     assert torch.equal(out[offsets[-1]:], torch.full_like(out[offsets[-1]:], -11))
     default_out = invoke(layer, x, vector(offsets, device), vector(slots, device), None,
-                         null_block_id)
+                         null_block_id, scale=scale)
     close(default_out[:offsets[-1]], want_out[:offsets[-1]])
     assert torch.equal(layer.raw, before)
 
@@ -488,15 +516,19 @@ def case_precision_graph(device):
         assert torch.equal(layer.raw, padding), "precision graph changed page padding"
 
 
-def case_commit(device, layout, align=False, rounds=4, live=False):
+def case_commit(device, layout, align=False, rounds=4, live=False,
+                key_dim=D, value_dim=D, q=5, heads=3, history=None,
+                conv_offset=0, align_block_size=8):
     torch.manual_seed(57)
-    q, heads, rows = 5, 3, 3
-    layers = [pages(24, heads, q, layout, device, 256 + i * 64) for i in range(2)]
+    rows = 3
+    layers = [pages(24, heads, q, layout, device, 256 + i * 64,
+                    history=history, conv_offset=conv_offset,
+                    key_dim=key_dim, value_dim=value_dim) for i in range(2)]
     for layer in layers:
         allocate(layer, rows)
     ctx = context(layers, rows)
-    x = inputs(heads, rows * q + 2, device)
-    out = torch.full((rows * q + 2, heads * D), -11, device=device, dtype=torch.bfloat16)
+    x = inputs(heads, rows * q + 2, device, key_dim=key_dim, value_dim=value_dim)
+    out = torch.full((rows * q + 2, heads * value_dim), -11, device=device, dtype=torch.bfloat16)
     slot_order = [2, 9, 16]
     for turn in range(rounds):
         if live and turn == 3:
@@ -504,14 +536,14 @@ def case_commit(device, layout, align=False, rounds=4, live=False):
                 layer.kv_cache[1][9].zero_()
                 ds(layer)[9].zero_()
         slot_order = slot_order[1:] + slot_order[:1]
-        lengths = [q, 3, 1] if turn % 2 == 0 else [1, q, 0]
+        lengths = [q, min(3, q), min(1, q)] if turn % 2 == 0 else [min(1, q), q, 0]
         offsets = [0, lengths[0], sum(lengths[:2]), sum(lengths)]
         mapping = [2, 0, 3]
-        counts = ([2, 777, q, 0], [-3, 777, 1, q + 10],
+        counts = ([min(2, q), 777, q, 0], [-3, 777, 1, q + 10],
                   [q, 777, 0, 1], [q + 10, 777, 1, 0])[turn % 4]
         table = [[1 + r * 6 + j for j in range(4)] for r in range(4)]
-        computed = [6, 1, 7, 8]
-        slots = ([table[mapping[b]][(computed[mapping[b]] - 1) // 8]
+        computed = [max(align_block_size - 2, 0), 1, max(align_block_size - 1, 0), align_block_size]
+        slots = ([table[mapping[b]][max(computed[mapping[b]] - 1, 0) // align_block_size]
                   for b in range(rows)] if align else slot_order)
         cu, si = vector(offsets, device, torch.int64, True), vector(slots, device)
         wants = []
@@ -543,13 +575,15 @@ def case_commit(device, layout, align=False, rounds=4, live=False):
             replay = layer.replay_records if live else golden
             wants.append(oracle_commit(layer, replay, offsets, slots, counts, mapping,
                                        table if align else None,
-                                       computed if align else None, 8 if align else None))
+                                       computed if align else None,
+                                       align_block_size if align else None))
         before = [layer.raw.clone() for layer in layers]
         kwargs = dict(request_indices=vector(mapping, device, torch.int64, True),
                       token_capacity=x["mixed_qkv"].size(0))
         if align:
             kwargs.update(block_table=torch.tensor(table, device=device, dtype=torch.int32),
-                          num_computed_tokens=vector(computed, device), mamba_block_size=8)
+                          num_computed_tokens=vector(computed, device),
+                          mamba_block_size=align_block_size)
         plan = ctx.commit(vector(counts, device, torch.int64, True), si, cu, **kwargs)
         check_plan(plan, wants[0][2], device)
         for layer, (state, conv, _), raw_before in zip(layers, wants, before):
@@ -595,20 +629,24 @@ def case_empty(device):
     assert torch.equal(layer.raw, before)
 
 
-def case_graph(device, phase, q=5, heads=1, rows=2, align=True):
-    torch.manual_seed(72)
-    layer = pages(12, heads, q, "DS", device)
+def case_graph(device, phase, q=5, heads=1, rows=2, align=True,
+               layout="DS", key_dim=D, value_dim=D, history=None, conv_offset=0):
+    torch.manual_seed(72 + key_dim + q)
+    layer = pages(max(12, rows + 8), heads, q, layout, device,
+                  history=history, conv_offset=conv_offset,
+                  key_dim=key_dim, value_dim=value_dim)
     allocate(layer, rows)
     ctx = context([layer], rows)
-    x = inputs(heads, 2 * q, device)
+    x = inputs(heads, 2 * q, device, key_dim=key_dim, value_dim=value_dim)
     def padded(values, fill):
         return values + [fill] * (rows - 2)
     cu = vector(padded([0, q, 2 * q], 2 * q), device)
     si = vector(padded([2, 7], 0), device)
-    counts, mapping = vector([3, q], device), vector(padded([0, 1], 0), device)
+    counts, mapping = vector([min(3, q), q], device), vector(padded([0, 1], 0), device)
     table = torch.tensor([[2, 3], [7, 8]], device=device, dtype=torch.int32)
-    computed = vector([7, 6], device)
-    out = torch.full((2 * q, heads * D), -11, device=device, dtype=torch.bfloat16)
+    block_size = max(8, q)
+    computed = vector([block_size - 1, block_size - 2], device)
+    out = torch.full((2 * q, heads * value_dim), -11, device=device, dtype=torch.bfloat16)
     initial = layer.raw.clone()
 
     def run():
@@ -618,7 +656,7 @@ def case_graph(device, phase, q=5, heads=1, rows=2, align=True):
             kwargs = dict(request_indices=mapping, token_capacity=x["mixed_qkv"].size(0))
             if align:
                 kwargs.update(block_table=table, num_computed_tokens=computed,
-                              mamba_block_size=8)
+                              mamba_block_size=block_size)
             ctx.commit(counts, si, cu, **kwargs)
 
     invoke(layer, x, cu, si, out)
@@ -639,10 +677,10 @@ def case_graph(device, phase, q=5, heads=1, rows=2, align=True):
         offsets, slots = ([0, min(2, q), min(2, q)], [2, 0]) if turn == 1 else ([0, 1, 1 + q], [2, 7])
         cu.copy_(vector(padded(offsets, offsets[-1]), device))
         si.copy_(vector(padded(slots, 0), device))
-        accepted = [0, q] if turn == 1 else [2, q] if turn == 2 and not align else [1, 3]
+        accepted = [0, q] if turn == 1 else [min(2, q), q] if turn == 2 and not align else [1, min(3, q)]
         counts.copy_(vector(accepted, device))
         mapping.copy_(vector(padded([1, 0], 0), device))
-        computed.copy_(vector([7, 8], device))
+        computed.copy_(vector([block_size - 1, block_size], device))
         table.copy_(torch.tensor([[7, 9 + turn], [2, 4 + turn]],
                                  device=device, dtype=torch.int32))
         out.fill_(-11)
@@ -655,10 +693,10 @@ def case_graph(device, phase, q=5, heads=1, rows=2, align=True):
         count_values, map_values = counts.tolist(), mapping.tolist()
         table_values = table.tolist() if align else None
         computed_values = computed.tolist() if align else None
-        block_size = 8 if align else None
+        active_block_size = block_size if align else None
         state, conv, _ = oracle_commit(layer, records, offsets, slots,
                                        count_values, map_values, table_values,
-                                       computed_values, block_size)
+                                       computed_values, active_block_size)
         checkpoint = layer.kv_cache[1].clone()
         conv_checkpoint = ds(layer).clone()
         graph.replay()
@@ -678,10 +716,11 @@ def case_graph(device, phase, q=5, heads=1, rows=2, align=True):
             # Verify is checked independently above. Replay its rounded records
             # from the pre-graph checkpoint to isolate the FP32 commit contract.
             saved = SimpleNamespace(kv_cache=(conv_checkpoint, checkpoint),
-                                    heads=heads, q=q, layout="DS")
+                                    heads=heads, q=q, layout="DS",
+                                    key_dim=key_dim, value_dim=value_dim)
             state, conv, _ = oracle_commit(saved, layer.replay_records, offsets, slots,
                                            count_values, map_values, table_values,
-                                           computed_values, block_size)
+                                           computed_values, active_block_size)
         assert torch.equal(out[offsets[-1]:], torch.full_like(out[offsets[-1]:], -11))
         if phase != "commit":
             for b, slot in enumerate(slots):
@@ -706,12 +745,12 @@ def case_graph(device, phase, q=5, heads=1, rows=2, align=True):
             assert torch.equal(layer.raw, initial)
 
 
-def case_tp(device, tp, distributed_rank=None):
+def case_tp(device, tp, distributed_rank=None, key_dim=D, value_dim=D):
     torch.manual_seed(123)
     heads, q = 12, 2
-    full = pages(8, heads, q, "SD", device)
+    full = pages(8, heads, q, "SD", device, key_dim=key_dim, value_dim=value_dim)
     allocate(full, 2)
-    x = inputs(heads, 4, device)
+    x = inputs(heads, 4, device, key_dim=key_dim, value_dim=value_dim)
     assert heads % tp == 0, "TP must divide the head count"
     acceptance = vector([1, 2], device)
     if distributed_rank is not None:
@@ -724,37 +763,44 @@ def case_tp(device, tp, distributed_rank=None):
         if distributed_rank != 0:
             acceptance.zero_()
         torch.distributed.broadcast(acceptance, src=0)
+    dims = (key_dim, key_dim, value_dim)
     offsets, slots = [0, 2, 4], [2, 5]
-    out = torch.empty(4, heads * D, device=device, dtype=torch.bfloat16)
+    out = torch.empty(4, heads * value_dim, device=device, dtype=torch.bfloat16)
     want, golden = oracle_verify(full, x, offsets, slots, full.replay_records, out)
     outputs, states, convs = [], [], []
     for rank in (range(tp) if distributed_rank is None else [distributed_rank]):
         lh, start = heads // tp, rank * heads // tp
-        local = pages(8, lh, q, "SD", device)
+        local = pages(8, lh, q, "SD", device, key_dim=key_dim, value_dim=value_dim)
         local.kv_cache[1].copy_(full.kv_cache[1][:, start:start + lh])
-        for channel in range(3):
-            ds(local)[:, channel * lh * D:(channel + 1) * lh * D].copy_(
-                ds(full)[:, (channel * heads + start) * D:
-                         (channel * heads + start + lh) * D])
+        base = 0
+        local_base = 0
+        for dim in dims:
+            ds(local)[:, local_base:local_base + lh * dim].copy_(
+                ds(full)[:, base + start * dim:base + (start + lh) * dim])
+            base += heads * dim
+            local_base += lh * dim
         allocate(local, 2)
         lx = dict(x)
-        lx["mixed_qkv"] = torch.cat([t[:, start * D:(start + lh) * D]
-                                     for t in x["mixed_qkv"].split(heads * D, -1)], -1)
-        lx["raw_g"] = x["raw_g"][:, start * D:(start + lh) * D]
+        lx["mixed_qkv"] = torch.cat([t[:, start * dim:(start + lh) * dim]
+                                     for t, dim in zip(x["mixed_qkv"].split([heads * d for d in dims], -1), dims)], -1)
+        lx["raw_g"] = x["raw_g"][:, start * key_dim:(start + lh) * key_dim]
         lx["raw_beta"] = x["raw_beta"][:, start:start + lh]
-        lx["conv_weight"] = torch.cat([t[start * D:(start + lh) * D]
-                                       for t in x["conv_weight"].split(heads * D)], 0)
+        lx["conv_weight"] = torch.cat([t[start * dim:(start + lh) * dim]
+                                       for t, dim in zip(x["conv_weight"].split([heads * d for d in dims]), dims)], 0)
         lx["A_log"] = x["A_log"][start:start + lh]
-        lx["dt_bias"] = x["dt_bias"][start * D:(start + lh) * D]
-        lo = torch.empty(4, lh * D, device=device, dtype=torch.bfloat16)
+        lx["dt_bias"] = x["dt_bias"][start * key_dim:(start + lh) * key_dim]
+        lo = torch.empty(4, lh * value_dim, device=device, dtype=torch.bfloat16)
         invoke(local, lx, vector(offsets, device), vector(slots, device), lo)
         outputs.append(lo)
         # Isolated commit uses independently rounded full-head golden rings.
         for name in ("rawv", "rawk", "g", "beta"):
             getattr(local.replay_records, name).copy_(getattr(golden, name)[:, start:start + lh])
-        local.replay_records.conv.copy_(torch.cat([
-            golden.conv[:, :, (channel * heads + start) * D:
-                        (channel * heads + start + lh) * D] for channel in range(3)], 2))
+        conv_chunks = []
+        base = 0
+        for dim in dims:
+            conv_chunks.append(golden.conv[:, :, base + start * dim:base + (start + lh) * dim])
+            base += heads * dim
+        local.replay_records.conv.copy_(torch.cat(conv_chunks, 2))
         # Same acceptance decisions for every head shard.
         context([local], 2).commit(acceptance, vector(slots, device),
                                     vector(offsets, device), token_capacity=lx["mixed_qkv"].size(0))
@@ -771,10 +817,13 @@ def case_tp(device, tp, distributed_rank=None):
     close(torch.cat(outputs, -1), want)
     target_state, target_conv, _ = oracle_commit(full, golden, offsets, slots, [1, 2])
     close(torch.cat(states, 1), target_state, 5e-6)
-    joined_conv = torch.cat([torch.cat([c[:, channel * (heads // tp) * D:
-                                                     (channel + 1) * (heads // tp) * D]
-                                      for c in convs], 1) for channel in range(3)], 1)
-    assert torch.equal(joined_conv, target_conv)
+    lh = heads // tp
+    joined_parts = []
+    local_base = 0
+    for dim in dims:
+        joined_parts.append(torch.cat([c[:, local_base:local_base + lh * dim] for c in convs], 1))
+        local_base += lh * dim
+    assert torch.equal(torch.cat(joined_parts, 1), target_conv)
 
 
 def serial_prefix(layer, x, slot, length):
@@ -1070,10 +1119,11 @@ def case_conflicts(device):
     assert torch.equal(ds(layer), conv)
 
 
-def case_conv_packed(device, layout, history):
-    torch.manual_seed(301 + history)
+def case_conv_packed(device, layout, history, key_dim=D, value_dim=D):
+    torch.manual_seed(301 + history + key_dim)
     q, heads, rows = 4, 3, 4
-    layers = [pages(16, heads, q, layout, device, history=history, conv_offset=offset)
+    layers = [pages(16, heads, q, layout, device, history=history, conv_offset=offset,
+                    key_dim=key_dim, value_dim=value_dim)
               for offset in (0, 2)]
     for layer in layers:
         allocate(layer, rows)
@@ -1118,9 +1168,9 @@ def case_conv_packed(device, layout, history):
                 assert torch.equal(layer.raw, before)
 
 
-def case_parallel_conflicts(device, batch, align=True):
+def case_parallel_conflicts(device, batch, align=True, key_dim=D, value_dim=D):
     q, capacity = 4, batch + 3
-    layer = pages(2 * batch + 8, 1, q, "DS", device)
+    layer = pages(2 * batch + 8, 1, q, "DS", device, key_dim=key_dim, value_dim=value_dim)
     allocate(layer, capacity)
     ctx = context([layer], capacity)
     r = layer.replay_records
@@ -1413,6 +1463,102 @@ def case_rejected_verify_commit(device):
     assert torch.equal(ds(layer), conv)
 
 
+def case_dk64_precision_commit(device):
+    """Exercise DK64 commit cancellation (covers fold_accurate_rows lane masking)."""
+    rows, heads, q, kd, vd = 16, 4, 4, 64, 128
+    layer = pages(rows, heads, q, "DS", device, history=3, key_dim=kd, value_dim=vd)
+    allocate(layer, rows)
+    ctx = context([layer], rows, null_block_id=-1)
+    x = inputs(heads, rows * q, device, key_dim=kd, value_dim=vd)
+    x["storage"].zero_()
+    x["mixed_qkv"][:, :2 * heads * kd] = 1
+    x["conv_weight"].zero_()
+    x["conv_weight"][:, -1] = 1
+    x["A_log"].zero_()
+    x["dt_bias"].zero_()
+    x["lower_bound"] = -8.
+    x["raw_g"].fill_(-20.)
+    x["raw_beta"].fill_(16.)
+    layer.kv_cache[0].zero_()
+    layer.kv_cache[1].fill_(1.)
+    offsets = vector(list(range(0, rows * q + 1, q)), device)
+    slots = vector(list(range(rows)), device)
+    out = torch.empty((rows * q, heads * vd), device=device, dtype=torch.bfloat16)
+    invoke(layer, x, offsets, slots, out, null_block_id=-1)
+    records = layer.replay_records
+    rawk = records.rawk[0, 0, 0, 0].item()
+    beta = records.beta[0, 0, 0].item()
+    gate = records.g[0, 0, 0, 0].item()
+    norm_sq = kd * rawk * rawk
+    factor = math.exp(gate) * ((1. - beta) + beta * 1e-6 / (norm_sq + 1e-6))
+    before = layer.raw.clone()
+    for count in (1, 4):
+        layer.raw.copy_(before)
+        layer.kv_cache[1].fill_(1.)
+        layer.kv_cache[0].zero_()
+        ctx.commit(vector([count] * rows, device), slots, offsets,
+                   token_capacity=x["mixed_qkv"].size(0))
+        close_scalar(layer.kv_cache[1], factor ** count, 5e-6)
+        assert torch.equal(ds(layer), records.conv[:, count - 1])
+        # Verify untouched page padding around the rectangular state.
+        canary = before.clone()
+        c, s = layer.kv_cache
+        canary.view(torch.float32).as_strided(s.shape, s.stride(), s.storage_offset()).copy_(s)
+        canary.view(torch.bfloat16).as_strided(c.shape, c.stride(), c.storage_offset()).copy_(c)
+        assert torch.equal(layer.raw, canary)
+
+
+def case_dk64_show_params(device):
+    """Confirm dump_case reports head_dim_qk=64 and head_dim_v=128 in order."""
+    import subprocess
+    import sys
+    code = (
+        "import torch; "
+        "from pla.decode.kda_replayssm_vllm import KDAReplayRecords, KDAReplayCommitContext, kda_replay_verify; "
+        "dev = torch.device(" + repr(str(device)) + "); "
+        "H, Q, R, S, KD, VD = 2, 4, 2, 4, 64, 128; "
+        "C = H * (2 * KD + VD); "
+        "conv = torch.zeros(S, Q + 2, C, dtype=torch.bfloat16, device=dev); "
+        "state = torch.zeros(S, H, VD, KD, dtype=torch.float32, device=dev); "
+        "rec = KDAReplayRecords.allocate(R, H, Q, dev, key_dim=KD, value_dim=VD); "
+        "x = torch.zeros(R * Q, C, dtype=torch.bfloat16, device=dev); "
+        "g = torch.zeros(R * Q, H * KD, dtype=torch.bfloat16, device=dev); "
+        "b = torch.zeros(R * Q, H, dtype=torch.bfloat16, device=dev); "
+        "w = torch.zeros(C, 4, dtype=torch.float32, device=dev); "
+        "a = torch.zeros(H, dtype=torch.float32, device=dev); "
+        "dt = torch.zeros(H * KD, dtype=torch.float32, device=dev); "
+        "cu = torch.tensor([0, Q, 2 * Q], dtype=torch.int32, device=dev); "
+        "si = torch.tensor([1, 2], dtype=torch.int32, device=dev); "
+        "kda_replay_verify(mixed_qkv=x, raw_g=g, raw_beta=b, conv_weight=w, conv_state=conv, "
+        "checkpoint_state=state, A_log=a, dt_bias=dt, lower_bound=-5.0, records=rec, "
+        "query_start_loc=cu, state_indices=si, conv_state_layout='SD'); "
+        "layer = type('L', (), {'kv_cache': (conv, state), 'replay_records': rec})(); "
+        "ctx = KDAReplayCommitContext.create([layer], Q, R, conv_state_layout='SD'); "
+        "ctx.commit(torch.tensor([1, 2], dtype=torch.int32, device=dev), si, cu, token_capacity=R * Q); "
+        "torch.cuda.synchronize()"
+    )
+    env = dict(os.environ, PPU_LIB_SHOW_PARAMS="1", PLA_BYPASS_EXEC="1",
+               PPU_LIB_PERF_INSTRUMENT="0")
+    result = subprocess.run([sys.executable, "-c", code], env=env,
+                            capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
+    text = result.stdout
+    assert "op=kda_replay_verify" in text and "op=kda_replay_commit" in text, text
+    assert text.count("head_dim_qk:64") >= 2, text
+    assert text.count("head_dim_v:128") >= 2, text
+
+
+def case_dk64_invalid_dim(device):
+    from pla.decode.kda_replayssm_vllm import KDAReplayRecords
+    for kd, vd in ((32, 128), (64, 64), (128, 64)):
+        try:
+            KDAReplayRecords.allocate(2, 2, 4, device, key_dim=kd, value_dim=vd)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"invalid dims accepted: {(kd, vd)}")
+
+
 def case_diagnostics(device):
     """Run in a fresh process; assert snapshots and capture-safe metadata dumps."""
     import sys
@@ -1588,6 +1734,40 @@ def main():
                           case_verify(device, l, 4, 12, d, rows=128, null_block_id=n)))
         cases.append(("verify_Q4_unaligned_weight", lambda:
                       case_verify(device, "DS", 4, 12, torch.int64, rows=128, misaligned=True)))
+        # DK64/DV128 verify matrix
+        for layout, q, h, rows, uniform, dtype, null in (
+            ("SD", 1, 8, 5, False, torch.int32, 0),
+            ("DS", 1, 8, 16, True, torch.int64, -1),
+            ("SD", 2, 8, 5, False, torch.int64, 0),
+            ("DS", 3, 12, 16, True, torch.int32, 0),
+            ("SD", 4, 8, 5, False, torch.int32, 0),
+            ("DS", 4, 12, 16, True, torch.int32, -1),
+            ("SD", 4, 32, 32, True, torch.int64, 0),
+            ("DS", 4, 64, 16, False, torch.int32, 0),
+            ("SD", 5, 8, 8, False, torch.int32, 0),
+            ("SD", 7, 16, 16, True, torch.int32, 0),
+            ("DS", 8, 8, 8, False, torch.int64, 0),
+            ("SD", 8, 32, 16, True, torch.int32, 0),
+            ("DS", 9, 4, 5, False, torch.int32, 0),
+            ("SD", 10, 4, 5, True, torch.int32, 0),
+            ("DS", 16, 2, 4, False, torch.int32, 0),
+            ("SD", 32, 1, 3, False, torch.int32, 0),
+        ):
+            cases.append((f"dk64_verify_{layout}_Q{q}_H{h}_R{rows}_{'u' if uniform else 'r'}",
+                          lambda l=layout, q=q, h=h, r=rows, u=uniform, d=dtype, n=null:
+                          case_verify(device, l, q, h, d, rows=r, null_block_id=n,
+                                      key_dim=64, value_dim=128, uniform=u)))
+        cases.append(("dk64_verify_unaligned_weight", lambda:
+                      case_verify(device, "SD", 4, 16, torch.int64, rows=16, misaligned=True,
+                                  key_dim=64, value_dim=128)))
+        cases.append(("dk64_verify_explicit_scale_aligned_in", lambda:
+                      case_verify(device, "DS", 4, 8, torch.int32, rows=16, uniform=True,
+                                  key_dim=64, value_dim=128, scale=0.125, history=3,
+                                  align_inputs=True)))
+        cases.append(("dk64_verify_SD_conv_offset2", lambda:
+                      case_verify(device, "SD", 4, 8, torch.int32, rows=8, uniform=False,
+                                  key_dim=64, value_dim=128, conv_offset=2, history=3)))
+        cases.append(("dk64_invalid_dim", lambda: case_dk64_invalid_dim(device)))
         cases.append(("empty", lambda: case_empty(device)))
         cases.append(("all_invalid_and_N0", lambda: case_all_invalid(device)))
         cases.append(("invalid", lambda: case_invalid(device)))
@@ -1609,6 +1789,8 @@ def main():
                               lambda g=generic: case_precision_projection(device, g)))
     if args.phase in ("all", "commit", "precision"):
         cases.append(("precision_commit_cancellation", lambda: case_precision_commit(device)))
+        cases.append(("dk64_precision_commit_cancellation",
+                      lambda: case_dk64_precision_commit(device)))
     if args.phase in ("all", "graph", "precision"):
         cases.append(("precision_graph_metadata", lambda: case_precision_graph(device)))
     if args.phase in ("all", "functional", "commit"):
@@ -1622,14 +1804,33 @@ def main():
         for layout, history in (("DS", 3), ("DS", 6), ("SD", 3)):
             cases.append((f"conv_{layout}_history{history}", lambda l=layout, h=history:
                           case_conv_packed(device, l, h)))
+            cases.append((f"dk64_conv_{layout}_history{history}", lambda l=layout, h=history:
+                          case_conv_packed(device, l, h, key_dim=64, value_dim=128)))
         for layout in ("DS", "SD"):
             cases.append(("context_cache_overlap_" + layout,
                           lambda l=layout: case_context_cache_overlap(device, l)))
             cases.append(("live_pipeline_" + layout,
                           lambda l=layout: case_commit(device, l, live=True)))
+            cases.append(("dk64_live_pipeline_" + layout,
+                          lambda l=layout: case_commit(device, l, live=True,
+                                                       key_dim=64, value_dim=128, q=4, heads=4)))
             for align in (False, True):
                 cases.append((f"multiround_{layout}_align{align}",
                               lambda l=layout, a=align: case_commit(device, l, a)))
+                cases.append((f"dk64_multiround_{layout}_align{align}",
+                              lambda l=layout, a=align: case_commit(device, l, a,
+                                                                    key_dim=64, value_dim=128,
+                                                                    q=8, heads=4)))
+        for q, layout, history in ((1, "SD", 3), (4, "DS", 3), (9, "SD", 12), (16, "DS", 18), (32, "SD", 3)):
+            cases.append((f"dk64_commit_Q{q}_{layout}_h{history}",
+                          lambda q=q, l=layout, h=history:
+                          case_commit(device, l, align=(q <= 8), rounds=2,
+                                      key_dim=64, value_dim=128, q=q, heads=2,
+                                      history=h, align_block_size=max(8, q))))
+        cases.append(("dk64_parallel_conflicts_B32",
+                      lambda: case_parallel_conflicts(device, 32, align=True, key_dim=64, value_dim=128)))
+        cases.append(("dk64_noalign_conflicts_B129",
+                      lambda: case_parallel_conflicts(device, 129, align=False, key_dim=64, value_dim=128)))
         cases.append(("mixed_prefill_spec", lambda: case_mixed_prefill(device)))
         for q, layout in ((1, "DS"), (2, "SD"), (8, "DS"), (32, "SD")):
             cases.append((f"align_Q{q}_{layout}",
@@ -1650,14 +1851,29 @@ def main():
             if phase != "verify":
                 cases.append(("graph_Q4_noalign_" + phase, lambda p=phase:
                               case_graph(device, p, q=4, heads=12, rows=128, align=False)))
+            for layout, q, heads, rows, align in (
+                ("SD", 1, 8, 8, False),
+                ("SD", 4, 16, 16, True),
+                ("DS", 4, 16, 16, False),
+                ("SD", 7, 8, 16, True),
+                ("DS", 8, 8, 16, False),
+            ):
+                cases.append((f"dk64_graph_{layout}_Q{q}_H{heads}_a{int(align)}_{phase}",
+                              lambda p=phase, l=layout, q=q, h=heads, r=rows, a=align:
+                              case_graph(device, p, q=q, heads=h, rows=r, align=a,
+                                         layout=l, key_dim=64, value_dim=128,
+                                         history=3 if l == "SD" else None)))
     if args.phase in ("all", "functional", "tp"):
         for tp in (1, 2, 4):
             cases.append((f"head_shard_TP{tp}", lambda t=tp: case_tp(device, t)))
+            cases.append((f"dk64_head_shard_TP{tp}",
+                          lambda t=tp: case_tp(device, t, key_dim=64, value_dim=128)))
     if args.phase == "diagnostics":
         cases.append(("diagnostics", lambda: case_diagnostics(device)))
     elif args.phase in ("all", "functional") and not args.skip_diagnostics:
         for config in ((1, 0, 0), (1, 1, 1), (0, 1, 1), (0, 0, 1)):
             cases.append((f"diagnostics_{config}", lambda c=config: diagnostic_process(c, device)))
+        cases.append(("dk64_show_params_order", lambda: case_dk64_show_params(device)))
     rep = CaseReporter("kda_replayssm_vllm", "contract", len(cases))
     rep.header()
     for name, call in cases:

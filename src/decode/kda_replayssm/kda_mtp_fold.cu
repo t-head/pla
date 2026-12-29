@@ -116,6 +116,17 @@ __device__ __forceinline__ float warp_bfly_add(float x, int width) {
   return x;
 }
 
+// Literal unrolled 32-lane butterfly reduction with zero runtime loop bounds
+// so hgcc never falls back to __ppukernelstub_shuffle_bfly_sync_pred.
+__device__ __forceinline__ float fold_bfly32_sum(float x) {
+  x += __shfl_xor_sync(0xffffffffu, x, 16, 32);
+  x += __shfl_xor_sync(0xffffffffu, x, 8, 32);
+  x += __shfl_xor_sync(0xffffffffu, x, 4, 32);
+  x += __shfl_xor_sync(0xffffffffu, x, 2, 32);
+  x += __shfl_xor_sync(0xffffffffu, x, 1, 32);
+  return x;
+}
+
 __device__ __forceinline__ float sum_abs4(float4 value) {
   // Addition propagates non-finite components into the aggregate; fmaxf can
   // silently discard a NaN while combining otherwise finite components.
@@ -142,49 +153,60 @@ __device__ __forceinline__ void fold_accurate_rows(
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   const int warps = blockDim.x >> 5;
+  const bool active = lane * 4 < KD_;
   for (int local_v = warp; local_v < STAGE_BV; local_v += warps) {
     const int v = v_base + local_v;
     if (v >= V) continue;
     const long offset = (long)v * KD_ + lane * 4;
-    const float4 initial = *reinterpret_cast<const float4*>(source + offset);
+    const float4 initial = active
+        ? *reinterpret_cast<const float4*>(source + offset)
+        : make_float4(0.f, 0.f, 0.f, 0.f);
     double state[4] = {initial.x, initial.y, initial.z, initial.w};
     for (int t = 0; t < n_commit; ++t) {
-      double key[4];
+      double key[4] = {0.0, 0.0, 0.0, 0.0};
       double squared = 0.0;
+      if (active) {
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        key[i] = static_cast<double>(PLA_BF162FLOAT(
-            rawk[(long)t * KD_ + lane * 4 + i]));
-        squared += key[i] * key[i];
+        for (int i = 0; i < 4; ++i) {
+          key[i] = static_cast<double>(PLA_BF162FLOAT(
+              rawk[(long)t * KD_ + lane * 4 + i]));
+          squared += key[i] * key[i];
+        }
       }
       const double norm = sqrt(warp_bfly_add_double(squared) + 1e-6);
       double projected = 0.0;
+      if (active) {
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        key[i] /= norm;
-        state[i] *= exp(static_cast<double>(gates[(long)t * KD_ + lane * 4 + i]));
-        projected += state[i] * key[i];
+        for (int i = 0; i < 4; ++i) {
+          key[i] /= norm;
+          state[i] *= exp(static_cast<double>(gates[(long)t * KD_ + lane * 4 + i]));
+          projected += state[i] * key[i];
+        }
       }
       projected = warp_bfly_add_double(projected);
       const double value = static_cast<double>(PLA_BF162FLOAT(rawv[(long)t * V + v]));
       const double delta = (value - projected) * static_cast<double>(betas[t]);
+      if (active) {
 #pragma unroll
-      for (int i = 0; i < 4; ++i) state[i] = fma(delta, key[i], state[i]);
-      if (boundary && t == track_step) {
-        const float4 result = make_float4(static_cast<float>(state[0]),
-            static_cast<float>(state[1]), static_cast<float>(state[2]),
-            static_cast<float>(state[3]));
-        float4* target = reinterpret_cast<float4*>(boundary + offset);
-        if constexpr (GLOBAL_STORE) store_native_state_vector(target, result);
-        else *target = result;
+        for (int i = 0; i < 4; ++i) state[i] = fma(delta, key[i], state[i]);
+        if (boundary && t == track_step) {
+          const float4 result = make_float4(static_cast<float>(state[0]),
+              static_cast<float>(state[1]), static_cast<float>(state[2]),
+              static_cast<float>(state[3]));
+          float4* target = reinterpret_cast<float4*>(boundary + offset);
+          if constexpr (GLOBAL_STORE) store_native_state_vector(target, result);
+          else *target = result;
+        }
       }
     }
-    const float4 result = make_float4(static_cast<float>(state[0]),
-        static_cast<float>(state[1]), static_cast<float>(state[2]),
-        static_cast<float>(state[3]));
-    float4* target = reinterpret_cast<float4*>(destination + offset);
-    if constexpr (GLOBAL_STORE) store_native_state_vector(target, result);
-    else *target = result;
+    if (active) {
+      const float4 result = make_float4(static_cast<float>(state[0]),
+          static_cast<float>(state[1]), static_cast<float>(state[2]),
+          static_cast<float>(state[3]));
+      float4* target = reinterpret_cast<float4*>(destination + offset);
+      if constexpr (GLOBAL_STORE) store_native_state_vector(target, result);
+      else *target = result;
+    }
   }
 }
 
@@ -1324,14 +1346,459 @@ void launch_conv_scatter(
 }
 
 namespace {
+// PPU 1.5 streaming load/store cache-policy helpers (fall back cleanly on ppu_10).
+__device__ __forceinline__ float4 fold_ld_cg_f4(const float4* p) {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+  float4 out;
+  asm volatile("ppu.ld.cg.v4.f32 {%0, %1, %2, %3}, [%4];"
+               : "=f"(out.x), "=f"(out.y), "=f"(out.z), "=f"(out.w)
+               : "l"(p));
+  return out;
+#else
+  return *p;
+#endif
+}
+
+__device__ __forceinline__ void fold_st_cs_f4(float4* p, float4 v) {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+  asm volatile("ppu.st.cs.v4.f32 [%0], {%1, %2, %3, %4};"
+               :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w));
+#else
+  store_native_state_vector(p, v);
+#endif
+}
+
+__device__ __forceinline__ uint4 fold_ld_cg_u4(const uint4* p) {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+  uint4 out;
+  asm volatile("ppu.ld.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+               : "l"(p));
+  return out;
+#else
+  return *p;
+#endif
+}
+
+__device__ __forceinline__ void fold_st_cs_u4(uint4* p, uint4 v) {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+  asm volatile("ppu.st.cs.v4.u32 [%0], {%1, %2, %3, %4};"
+               :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+#else
+  *p = v;
+#endif
+}
+
+__device__ __forceinline__ uint16_t bf16_to_u16(BF16 v) {
+  return *reinterpret_cast<const uint16_t*>(&v);
+}
+
+__device__ __forceinline__ BF16 u16_to_bf16(uint16_t v) {
+  return *reinterpret_cast<const BF16*>(&v);
+}
+
+// Per-head fused conv scatter for DK=64, DV=128 (256 threads).
+// Head h owns: Q=[h*64, +64] (24 uint4), K=[H*64+h*64, +64] (24 uint4),
+//              V=[H*128+h*128, +128] (48 uint4) => 96 uint4 = 1536 bytes.
+// Reuses caller-provided dead SMEM s_conv (at least 768 BF16s = 1536 B).
+__device__ __forceinline__ void scatter_head_conv_dk64(
+    BF16* __restrict__ s_conv, const int64_t* table, int row, int h, int H,
+    int Q, int dst_slot, int step_idx, int slots, int null_block_id) {
+  if (dst_slot <= null_block_id || dst_slot >= slots || step_idx < 0) return;
+  const int tid = threadIdx.x;
+  const BF16* src_base = reinterpret_cast<const BF16*>(__ldg(table + kWindows));
+  BF16* dst_base = reinterpret_cast<BF16*>(__ldg(table + kConv));
+  const int64_t conv_slot_stride = __ldg(table + kConvSlot);
+  const int64_t conv_ch_stride = __ldg(table + kConvChannel);
+  const int64_t conv_win_stride = __ldg(table + kConvWindow);
+
+  const int dim = H * 256;
+  const int q_off = h * 64;
+  const int k_off = H * 64 + h * 64;
+  const int v_off = H * 128 + h * 128;
+  const int64_t src_step = ((int64_t)row * Q + step_idx) * dim * 3;
+  const BF16* sq = src_base + src_step + (int64_t)q_off * 3;
+  const BF16* sk = src_base + src_step + (int64_t)k_off * 3;
+  const BF16* sv = src_base + src_step + (int64_t)v_off * 3;
+  BF16* dst = dst_base + (int64_t)dst_slot * conv_slot_stride;
+
+  const bool src_u4_ok = (reinterpret_cast<uintptr_t>(src_base) & 15u) == 0;
+  const bool dst_u4_base_ok =
+      ((reinterpret_cast<uintptr_t>(dst_base) |
+        static_cast<uintptr_t>(conv_slot_stride * 2)) & 15u) == 0;
+
+  // Case 1: DS packed (channel_stride == 3, window_stride == 1) — zero SMEM, zero barrier.
+  if (conv_ch_stride == 3 && conv_win_stride == 1 && src_u4_ok && dst_u4_base_ok) {
+    if (tid < 96) {
+      const BF16* sp;
+      BF16* dp;
+      if (tid < 24) {
+        const int u = tid * 8;
+        sp = sq + u; dp = dst + q_off * 3 + u;
+      } else if (tid < 48) {
+        const int u = (tid - 24) * 8;
+        sp = sk + u; dp = dst + k_off * 3 + u;
+      } else {
+        const int u = (tid - 48) * 8;
+        sp = sv + u; dp = dst + v_off * 3 + u;
+      }
+      fold_st_cs_u4(reinterpret_cast<uint4*>(dp),
+                    fold_ld_cg_u4(reinterpret_cast<const uint4*>(sp)));
+    }
+    return;
+  }
+
+  // Stage head's 256 x 3 BF16 window into s_conv (Q:[0..191], K:[192..383], V:[384..767]).
+  if (src_u4_ok) {
+    if (tid < 96) {
+      const BF16* sp;
+      if (tid < 24) sp = sq + tid * 8;
+      else if (tid < 48) sp = sk + (tid - 24) * 8;
+      else sp = sv + (tid - 48) * 8;
+      reinterpret_cast<uint4*>(s_conv)[tid] =
+          fold_ld_cg_u4(reinterpret_cast<const uint4*>(sp));
+    }
+  } else {
+    const BF16* sp = tid < 64 ? sq + tid * 3
+                   : tid < 128 ? sk + (tid - 64) * 3
+                               : sv + (tid - 128) * 3;
+    BF16* tp = s_conv + tid * 3;
+    tp[0] = sp[0]; tp[1] = sp[1]; tp[2] = sp[2];
+  }
+  __syncthreads();
+
+  // Case 2: SD layout (channel_stride == 1).
+  if (conv_ch_stride == 1) {
+    const bool sd_u4_ok = dst_u4_base_ok && ((conv_win_stride & 7L) == 0);
+    if (sd_u4_ok) {
+      if (tid < 96) {
+        const int w = tid >> 5;
+        const int u = tid & 31;
+        int s_base, d_off;
+        if (u < 8) {
+          s_base = u * 8 * 3;
+          d_off = q_off + u * 8;
+        } else if (u < 16) {
+          s_base = (64 + (u - 8) * 8) * 3;
+          d_off = k_off + (u - 8) * 8;
+        } else {
+          s_base = (128 + (u - 16) * 8) * 3;
+          d_off = v_off + (u - 16) * 8;
+        }
+        uint16_t e[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+          e[i] = bf16_to_u16(s_conv[s_base + i * 3 + w]);
+        const uint4 packed = make_uint4(
+            static_cast<uint32_t>(e[0]) | (static_cast<uint32_t>(e[1]) << 16),
+            static_cast<uint32_t>(e[2]) | (static_cast<uint32_t>(e[3]) << 16),
+            static_cast<uint32_t>(e[4]) | (static_cast<uint32_t>(e[5]) << 16),
+            static_cast<uint32_t>(e[6]) | (static_cast<uint32_t>(e[7]) << 16));
+        fold_st_cs_u4(reinterpret_cast<uint4*>(dst + (int64_t)w * conv_win_stride + d_off), packed);
+      }
+    } else {
+      const int ch = tid < 64 ? q_off + tid
+                   : tid < 128 ? k_off + (tid - 64)
+                               : v_off + (tid - 128);
+      const BF16* tp = s_conv + tid * 3;
+#pragma unroll
+      for (int w = 0; w < 3; ++w)
+        dst[(int64_t)w * conv_win_stride + ch] = tp[w];
+    }
+    return;
+  }
+
+  // Case 3: DS non-packed (e.g. history > 3) or general strided.
+  const int ch = tid < 64 ? q_off + tid
+               : tid < 128 ? k_off + (tid - 64)
+                           : v_off + (tid - 128);
+  const BF16* tp = s_conv + tid * 3;
+  BF16* dp = dst + (int64_t)ch * conv_ch_stride;
+  if (conv_win_stride == 1) {
+#pragma unroll
+    for (int w = 0; w < 3; ++w) dp[w] = tp[w];
+  } else {
+#pragma unroll
+    for (int w = 0; w < 3; ++w) dp[(int64_t)w * conv_win_stride] = tp[w];
+  }
+}
+
+// Dedicated native DK64/DV128 fold kernel on PPU 1.5.
+// Supports arbitrary Q in [1..32] via chunked static SMEM (CHUNK=8, ~8.1 KB),
+// VSPLIT in {1, 2, 4} for small-grid latency hiding, optional fused per-head
+// conv scatter, duplicate boundary==final skip, and .kp2/.kp4 streaming IO.
+template <bool INPLACE, bool FUSED_CONV, int VSPLIT, bool ST_CS, bool LD_CG = true>
+__global__ __launch_bounds__(256)
+void fold_dk64_native(
+    const int64_t* __restrict__ layers, IndexArg source, IndexArg lengths,
+    IndexArg final_indices, IndexArg boundary_indices, IndexArg boundary_lengths,
+    int heads, int Q, int slots, int null_block_id) {
+  constexpr int DK = 64, V = 128, CHUNK = 8;
+  constexpr int ROWS = 4 / VSPLIT;  // 4, 2, or 1
+  constexpr int KG = 8, ROW_STEP = 32, F4 = 2;
+  constexpr int TILE_V = ROWS * ROW_STEP;  // 128, 64, 32
+  static_assert(VSPLIT == 1 || VSPLIT == 2 || VSPLIT == 4);
+  static_assert(ROWS * ROW_STEP == V / VSPLIT);
+
+  const int row = blockIdx.y;
+  const int n_commit = __ldg(static_cast<const int*>(lengths.data) + row);
+  if (n_commit <= 0) return;
+
+  const int slot = index_at(source, row);
+  if (slot <= null_block_id || slot >= slots) return;
+
+  const int vtile = (VSPLIT == 1) ? 0 : static_cast<int>(blockIdx.x % VSPLIT);
+  const int h = (VSPLIT == 1) ? static_cast<int>(blockIdx.x)
+                              : static_cast<int>(blockIdx.x / VSPLIT);
+  const int64_t layer = blockIdx.z;
+
+  const int final_slot = INPLACE ? slot : index_at(final_indices, row);
+  const int boundary_slot = INPLACE ? null_block_id : index_at(boundary_indices, row);
+  const int bc = INPLACE ? 0 : index_at(boundary_lengths, row);
+  const bool write_final = INPLACE || (final_slot > null_block_id && final_slot < slots);
+  const bool write_boundary = !INPLACE && bc > 0 &&
+      boundary_slot > null_block_id && boundary_slot < slots &&
+      !(bc == n_commit && boundary_slot == final_slot);
+
+  const int64_t* table = layers + layer * kReplayColumns;
+  float* h0 = reinterpret_cast<float*>(__ldg(table + kState));
+  const int64_t stride_h_slot = __ldg(table + kStateStride);
+  const BF16* rawv = reinterpret_cast<const BF16*>(__ldg(table + kRawV));
+  const BF16* rawk = reinterpret_cast<const BF16*>(__ldg(table + kRawK));
+  const float* gkc = reinterpret_cast<const float*>(__ldg(table + kGate));
+  const float* betac = reinterpret_cast<const float*>(__ldg(table + kBeta));
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5, lane = tid & 31;
+  const int v_local = tid / KG;
+  const int k_grp = tid % KG;
+  const int v_base = vtile * TILE_V;
+
+  __shared__ float s_kk[CHUNK * DK];
+  __shared__ float s_dc[CHUNK * DK];
+  __shared__ float s_v[CHUNK * V];
+  __shared__ float s_beta[CHUNK];
+  static_assert(sizeof(BF16) * 256 * 3 <= sizeof(s_kk), "s_conv must fit in s_kk");
+
+  const int64_t record_base = ((int64_t)row * heads + h) * Q;
+  const BF16* rawk_p = rawk + record_base * DK;
+  const BF16* rawv_p = rawv + record_base * V;
+  const float* gk_p = gkc + record_base * DK;
+  const float* beta_p = betac + record_base;
+
+  float4* p_h_base = reinterpret_cast<float4*>(
+      h0 + (int64_t)slot * stride_h_slot + (int64_t)h * V * DK + (int64_t)(v_base + v_local) * DK);
+  float4* p_dest_base = INPLACE ? p_h_base : reinterpret_cast<float4*>(
+      h0 + (int64_t)final_slot * stride_h_slot + (int64_t)h * V * DK + (int64_t)(v_base + v_local) * DK);
+  float4* p_bnd_base = write_boundary ? reinterpret_cast<float4*>(
+      h0 + (int64_t)boundary_slot * stride_h_slot + (int64_t)h * V * DK + (int64_t)(v_base + v_local) * DK)
+      : nullptr;
+
+  float4 st[ROWS][F4];
+  auto stage_chunk = [&](int t0, int count) __attribute__((always_inline)) {
+    float2 key = make_float2(0.f, 0.f);
+    float2 gate = make_float2(0.f, 0.f);
+    uint2 vraw = make_uint2(0u, 0u);
+    float b = 0.f;
+    if (warp < count) {
+      const int t = t0 + warp;
+      key = PLA_BF1622FLOAT2(
+          reinterpret_cast<const __ppu_bfloat162*>(rawk_p + (int64_t)t * DK)[lane]);
+      gate = reinterpret_cast<const float2*>(gk_p + (int64_t)t * DK)[lane];
+      vraw = reinterpret_cast<const uint2*>(rawv_p + (int64_t)t * V)[lane];
+      if (!lane) b = beta_p[t];
+    }
+    const float sq = fold_bfly32_sum(key.x * key.x + key.y * key.y);
+    if (warp < count) {
+      const float norm = rsqrtf(sq + L2_EPS);
+      reinterpret_cast<float2*>(s_kk + warp * DK)[lane] = make_float2(key.x * norm, key.y * norm);
+      reinterpret_cast<float2*>(s_dc + warp * DK)[lane] = make_float2(__expf(gate.x), __expf(gate.y));
+      const float2 v0 = PLA_BF1622FLOAT2(*reinterpret_cast<const __ppu_bfloat162*>(&vraw.x));
+      const float2 v1 = PLA_BF1622FLOAT2(*reinterpret_cast<const __ppu_bfloat162*>(&vraw.y));
+      reinterpret_cast<float4*>(s_v + warp * V)[lane] = make_float4(v0.x, v0.y, v1.x, v1.y);
+      if (!lane) s_beta[warp] = b;
+    }
+  };
+
+  auto store_vec = [](float4* dst, float4 val) __attribute__((always_inline)) {
+    if constexpr (ST_CS) fold_st_cs_f4(dst, val);
+    else store_native_state_vector(dst, val);
+  };
+
+  const int first_len = n_commit < CHUNK ? n_commit : CHUNK;
+  stage_chunk(0, first_len);
+  // Overlap streaming state loads with first-chunk staging before the barrier.
+#pragma unroll
+  for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+    for (int i = 0; i < F4; ++i) {
+      float4* src = p_h_base + r * ROW_STEP * (DK / 4) + k_grp + KG * i;
+      st[r][i] = LD_CG ? fold_ld_cg_f4(src) : *src;
+    }
+  __syncthreads();
+
+  auto do_step = [&](int local_t, int global_t) __attribute__((always_inline)) {
+    const float4* sh_kk4 = reinterpret_cast<const float4*>(s_kk + local_t * DK);
+    const float4* sh_dc4 = reinterpret_cast<const float4*>(s_dc + local_t * DK);
+    float4 k4[F4];
+    float shk[ROWS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) shk[r] = 0.f;
+#pragma unroll
+    for (int i = 0; i < F4; ++i) {
+      const int f4 = k_grp + KG * i;
+      k4[i] = sh_kk4[f4];
+      const float4 d4 = sh_dc4[f4];
+#pragma unroll
+      for (int r = 0; r < ROWS; ++r) {
+        float4& s = st[r][i];
+        s.x *= d4.x; s.y *= d4.y; s.z *= d4.z; s.w *= d4.w;
+        shk[r] = fmaf(s.w, k4[i].w, fmaf(s.z, k4[i].z,
+                 fmaf(s.y, k4[i].y, fmaf(s.x, k4[i].x, shk[r]))));
+      }
+    }
+    if constexpr (ROWS == 4) {
+      const bool hi = (k_grp & 4) != 0;
+      float a = (hi ? shk[2] : shk[0]) + __shfl_xor_sync(0xffffffffu, hi ? shk[0] : shk[2], 4, 8);
+      float b = (hi ? shk[3] : shk[1]) + __shfl_xor_sync(0xffffffffu, hi ? shk[1] : shk[3], 4, 8);
+      const bool odd = (k_grp & 2) != 0;
+      float c = (odd ? b : a) + __shfl_xor_sync(0xffffffffu, odd ? a : b, 2, 8);
+      c += __shfl_xor_sync(0xffffffffu, c, 1, 8);
+      const float reduced_v = (s_v[local_t * V + v_local + (k_grp >> 1) * ROW_STEP] - c) * s_beta[local_t];
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        const float vn = __shfl_sync(0xffffffffu, reduced_v, r * 2, 8);
+#pragma unroll
+        for (int i = 0; i < F4; ++i) {
+          float4& s = st[r][i];
+          s.x = fmaf(vn, k4[i].x, s.x); s.y = fmaf(vn, k4[i].y, s.y);
+          s.z = fmaf(vn, k4[i].z, s.z); s.w = fmaf(vn, k4[i].w, s.w);
+        }
+      }
+    } else if constexpr (ROWS == 2) {
+      const bool hi = (k_grp & 4) != 0;
+      float c = (hi ? shk[1] : shk[0]) + __shfl_xor_sync(0xffffffffu, hi ? shk[0] : shk[1], 4, 8);
+      c += __shfl_xor_sync(0xffffffffu, c, 2, 8);
+      c += __shfl_xor_sync(0xffffffffu, c, 1, 8);
+      const float reduced_v =
+          (s_v[local_t * V + v_base + v_local + (k_grp >> 2) * ROW_STEP] - c) * s_beta[local_t];
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const float vn = __shfl_sync(0xffffffffu, reduced_v, r * 4, 8);
+#pragma unroll
+        for (int i = 0; i < F4; ++i) {
+          float4& s = st[r][i];
+          s.x = fmaf(vn, k4[i].x, s.x); s.y = fmaf(vn, k4[i].y, s.y);
+          s.z = fmaf(vn, k4[i].z, s.z); s.w = fmaf(vn, k4[i].w, s.w);
+        }
+      }
+    } else {
+      float sum = shk[0];
+      sum += __shfl_xor_sync(0xffffffffu, sum, 4, 8);
+      sum += __shfl_xor_sync(0xffffffffu, sum, 2, 8);
+      sum += __shfl_xor_sync(0xffffffffu, sum, 1, 8);
+      const float vn = (s_v[local_t * V + v_base + v_local] - sum) * s_beta[local_t];
+#pragma unroll
+      for (int i = 0; i < F4; ++i) {
+        float4& s = st[0][i];
+        s.x = fmaf(vn, k4[i].x, s.x); s.y = fmaf(vn, k4[i].y, s.y);
+        s.z = fmaf(vn, k4[i].z, s.z); s.w = fmaf(vn, k4[i].w, s.w);
+      }
+    }
+    if constexpr (!INPLACE) {
+      if (write_boundary && global_t == bc - 1) {
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+          for (int i = 0; i < F4; ++i)
+            store_vec(p_bnd_base + r * ROW_STEP * (DK / 4) + k_grp + KG * i, st[r][i]);
+      }
+    }
+  };
+
+  for (int t0 = 0; t0 < n_commit; t0 += CHUNK) {
+    if (t0 > 0) {
+      const int rem = n_commit - t0;
+      const int len = rem < CHUNK ? rem : CHUNK;
+      stage_chunk(t0, len);
+      __syncthreads();
+    }
+    const int rem = n_commit - t0;
+    const int len = rem < CHUNK ? rem : CHUNK;
+    if (len == 4) {
+#pragma unroll
+      for (int lt = 0; lt < 4; ++lt) do_step(lt, t0 + lt);
+    } else if (len == 6) {
+#pragma unroll
+      for (int lt = 0; lt < 6; ++lt) do_step(lt, t0 + lt);
+    } else if (len == 8) {
+#pragma unroll
+      for (int lt = 0; lt < 8; ++lt) do_step(lt, t0 + lt);
+    } else {
+      for (int lt = 0; lt < len; ++lt) do_step(lt, t0 + lt);
+    }
+    if (t0 + CHUNK < n_commit || (FUSED_CONV && vtile == 0)) __syncthreads();
+  }
+
+  if (write_final) {
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+      for (int i = 0; i < F4; ++i)
+        store_vec(p_dest_base + r * ROW_STEP * (DK / 4) + k_grp + KG * i, st[r][i]);
+  }
+
+  if constexpr (FUSED_CONV) {
+    if (vtile == 0) {
+      BF16* s_conv = reinterpret_cast<BF16*>(s_kk);
+      scatter_head_conv_dk64(s_conv, table, row, h, heads, Q, final_slot, n_commit - 1,
+                             slots, null_block_id);
+      if constexpr (!INPLACE) {
+        if (write_boundary) {
+          __syncthreads();
+          scatter_head_conv_dk64(s_conv, table, row, h, heads, Q, boundary_slot, bc - 1,
+                                 slots, null_block_id);
+        }
+      }
+    }
+  }
+}
+
 template <int DK>
-void launch_fold_native_typed(const int64_t* layers, IndexArg source,
+bool launch_fold_native_typed(const int64_t* layers, IndexArg source,
                               IndexArg lengths, IndexArg final_indices,
                               IndexArg boundary, IndexArg boundary_lengths,
                               int nlayers, int batch, int heads, int Q, int slots,
                               int null_block_id, bool has_align, int* precision_flags,
                               int value_dim, hggcStream_t stream) {
-  if (!batch) return;
+  if (!batch) return true;
+  if constexpr (DK == 64 && !kNativeNumericalProtection) {
+    if (value_dim == 128 && current_device_is_ppu15() &&
+        batch <= 65535 && nlayers <= 65535) {
+      const int64_t grid_heads = static_cast<int64_t>(heads) * batch * nlayers;
+      // Pick VSPLIT for small grids to keep all 39 CUs saturated.
+      const int vsplit = (grid_heads < 96 && heads * 4 <= 65535) ? 4
+                       : (grid_heads < 192 && heads * 2 <= 65535) ? 2 : 1;
+      if (heads * vsplit <= 65535) {
+        const dim3 grid(heads * vsplit, batch, nlayers);
+#define PLA_DK64N_CALL(INP, FC, VS, STCS) \
+        fold_dk64_native<INP, FC, VS, STCS, true><<<grid, 256, 0, stream>>>( \
+            layers, source, lengths, final_indices, boundary, boundary_lengths, \
+            heads, Q, slots, null_block_id)
+        if (!has_align) {
+          if (vsplit == 4) PLA_DK64N_CALL(true, true, 4, true);
+          else if (vsplit == 2) PLA_DK64N_CALL(true, true, 2, true);
+          else PLA_DK64N_CALL(true, true, 1, true);
+        } else {
+          if (vsplit == 4) PLA_DK64N_CALL(false, true, 4, true);
+          else if (vsplit == 2) PLA_DK64N_CALL(false, true, 2, true);
+          else PLA_DK64N_CALL(false, true, 1, true);
+        }
+#undef PLA_DK64N_CALL
+        return true;
+      }
+    }
+  }
   constexpr int rows = 2;
   constexpr int threads = FoldTile<true, rows, DK>::threads;
   const int smem = Q * (2 * DK + STAGE_BV + 1) * sizeof(float);
@@ -1364,17 +1831,18 @@ void launch_fold_native_typed(const int64_t* layers, IndexArg source,
     }
   } else PLA_NATIVE_FOLD_LAUNCH(false, false);
 #undef PLA_NATIVE_FOLD_LAUNCH
+  return false;
 }
 }  // namespace
 
-void launch_fold_native(const int64_t* layers, IndexArg source,
+bool launch_fold_native(const int64_t* layers, IndexArg source,
                         IndexArg lengths, IndexArg final_indices,
                         IndexArg boundary, IndexArg boundary_lengths,
                         int nlayers, int batch, int heads, int Q, int slots,
                         int null_block_id, bool has_align, int* precision_flags,
                         int key_dim, int value_dim, hggcStream_t stream) {
 #define PLA_LAUNCH_FOLD_NATIVE_TYPED(KD)                                      \
-  launch_fold_native_typed<KD>(layers, source, lengths, final_indices,        \
+  return launch_fold_native_typed<KD>(layers, source, lengths, final_indices, \
       boundary, boundary_lengths, nlayers, batch, heads, Q, slots,            \
       null_block_id, has_align, precision_flags, value_dim, stream)
   if (key_dim == 64) PLA_LAUNCH_FOLD_NATIVE_TYPED(64);
@@ -1410,7 +1878,8 @@ __global__ void native_conv_scatter(const int64_t* layers, IndexArg lengths,
   const int dim = conv_channels;
   if constexpr (TILED) {
     const bool final_valid = final_slot > null_block_id && final_slot < slots;
-    const bool boundary_valid = bc > 0 && boundary_slot > null_block_id && boundary_slot < slots;
+    const bool boundary_valid = bc > 0 && boundary_slot > null_block_id &&
+        boundary_slot < slots && !(bc == count && boundary_slot == final_slot);
     const long final_src = ((long)row * Q + count - 1) * dim * 3;
     const long boundary_src = ((long)row * Q + bc - 1) * dim * 3;
     const long final_dst = (long)final_slot * table[kConvSlot];
@@ -1426,10 +1895,60 @@ __global__ void native_conv_scatter(const int64_t* layers, IndexArg lengths,
         const long offset = (first + i) * 8;
         if (offset >= (long)dim * 3) continue;
         if (boundary_valid)
-          copy_native_conv_vector(src + boundary_src + offset, dst + boundary_dst + offset);
+          fold_st_cs_u4(reinterpret_cast<uint4*>(dst + boundary_dst + offset),
+                        fold_ld_cg_u4(reinterpret_cast<const uint4*>(src + boundary_src + offset)));
         if (final_valid)
-          copy_native_conv_vector(src + final_src + offset, dst + final_dst + offset);
+          fold_st_cs_u4(reinterpret_cast<uint4*>(dst + final_dst + offset),
+                        fold_ld_cg_u4(reinterpret_cast<const uint4*>(src + final_src + offset)));
       }
+      return;
+    }
+    const bool sd_packed = table[kConvChannel] == 1 &&
+        table[kConvSlot] % 8 == 0 && table[kConvWindow] % 8 == 0 &&
+        (dim % 8 == 0) &&
+        reinterpret_cast<uintptr_t>(src) % 16 == 0 &&
+        reinterpret_cast<uintptr_t>(dst) % 16 == 0;
+    if (sd_packed) {
+      constexpr int kSubTile = kConvBlock;  // 256 channels per sub-tile -> 96 uint4
+      constexpr int kTileSpan = kConvBlock * kConvDPerThread;  // matches grid.z
+      __shared__ BF16 s_tile[kSubTile * 3];
+      const int block_base = blockIdx.z * kTileSpan;
+      const int64_t win_stride = table[kConvWindow];
+      auto copy_sd_slot = [&](long s_off, long d_off) {
+        for (int sub = 0; sub < kTileSpan; sub += kSubTile) {
+          const int ch_base = block_base + sub;
+          if (ch_base >= dim) break;
+          const int tile_ch = min(kSubTile, dim - ch_base);
+          const int tile_u4 = (tile_ch * 3) / 8;
+          if (sub > 0) __syncthreads();
+          for (int i = threadIdx.x; i < tile_u4; i += kConvBlock)
+            reinterpret_cast<uint4*>(s_tile)[i] =
+                fold_ld_cg_u4(reinterpret_cast<const uint4*>(src + s_off + (long)ch_base * 3 + i * 8));
+          __syncthreads();
+          const int u8_cnt = tile_ch / 8;
+          const int total_out = u8_cnt * 3;
+          for (int idx = threadIdx.x; idx < total_out; idx += kConvBlock) {
+            const int w = idx / u8_cnt;
+            const int u = idx - w * u8_cnt;
+            uint16_t e[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+              e[j] = bf16_to_u16(s_tile[(u * 8 + j) * 3 + w]);
+            const uint4 p = make_uint4(
+                static_cast<uint32_t>(e[0]) | (static_cast<uint32_t>(e[1]) << 16),
+                static_cast<uint32_t>(e[2]) | (static_cast<uint32_t>(e[3]) << 16),
+                static_cast<uint32_t>(e[4]) | (static_cast<uint32_t>(e[5]) << 16),
+                static_cast<uint32_t>(e[6]) | (static_cast<uint32_t>(e[7]) << 16));
+            fold_st_cs_u4(
+                reinterpret_cast<uint4*>(dst + d_off + (int64_t)w * win_stride + ch_base + u * 8), p);
+          }
+        }
+      };
+      if (boundary_valid) {
+        copy_sd_slot(boundary_src, boundary_dst);
+        if (final_valid) __syncthreads();
+      }
+      if (final_valid) copy_sd_slot(final_src, final_dst);
       return;
     }
     const int channel0 = blockIdx.z * (kConvBlock * kConvDPerThread) + threadIdx.x;
@@ -1452,7 +1971,8 @@ __global__ void native_conv_scatter(const int64_t* layers, IndexArg lengths,
        i += gridDim.z * blockDim.x) {
     const int channel = i / 3, w = i % 3;
     const long offset = (long)channel * table[kConvChannel] + w * table[kConvWindow];
-    if (bc > 0 && boundary_slot > null_block_id && boundary_slot < slots)
+    if (bc > 0 && boundary_slot > null_block_id && boundary_slot < slots &&
+        !(bc == count && boundary_slot == final_slot))
       dst[(long)boundary_slot * table[kConvSlot] + offset] =
           src[((long)row * Q + bc - 1) * dim * 3 + i];
     if (final_slot > null_block_id && final_slot < slots)
