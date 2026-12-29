@@ -37,6 +37,8 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <variant>
 
@@ -110,6 +112,42 @@ int k_last_verify_splits(int device, int batch, int heads, bool bf16_state) {
     return 2 * work <= 5 * capacity ? 8 : 4;
 }
 
+// Keep the existing launcher and environment switches for callers of both layouts.
+bool launch_kda_chain64_vllm_fast(const KdaChain64Args& args, hggcStream_t stream) {
+    if (args.update) return false;
+    const char* impl = std::getenv(args.sglang ? "PLA_KDA_CHAIN64_SGLANG_IMPL" : "PLA_KDA_CHAIN64_VLLM_IMPL");
+    if (impl && (!std::strcmp(impl, "0") || !std::strcmp(impl, "chain64") ||
+                 !std::strcmp(impl, "ref"))) {
+        return false;
+    }
+    const bool warp = args.sglang || !impl || std::strcmp(impl, "fast") != 0;
+    if (args.sglang) {
+        if (!args.cache || !args.scratch ||
+            args.slot_pitch || args.accepted || args.cache_slots <= 0 ||
+            reinterpret_cast<uintptr_t>(args.cache) % 16 || args.cache_pitch % 4 || args.step_pitch % 4)
+            return false;
+    } else {
+        if ((!args.cu && !warp) || args.cache || args.scratch || args.slot_pitch <= 0 ||
+            args.columns < args.steps)
+            return false;
+    }
+    if (!args.bounded || !args.normalize || !args.fp32_dt || args.fp16 || args.bf16_state) {
+        return false;
+    }
+    if (args.batch <= 0 || args.batch > 32767 || args.heads <= 0 || args.heads > 65535 ||
+        args.steps <= 0 || args.steps > 16) {
+        return false;
+    }
+    if (!args.q || !args.k || !args.v || !args.gate || !args.beta || !args.dt || !args.a_log ||
+        !args.state || !args.out || !args.slots) {
+        return false;
+    }
+    if (reinterpret_cast<uintptr_t>(args.state) % 16 != 0 || (args.state_pitch % 4) != 0) {
+        return false;
+    }
+    launch_kda_chain64_verify(args, stream, warp);
+    return true;
+}
 
 }  // namespace pla
 
@@ -349,6 +387,16 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last(
         }
         return out.has_value() ? *out : pla::bypass::output(v.sizes(), v.options());
     }
+    // SGLang may pass the entire preallocated scratch index vector. DK64
+    // addresses only the active batch prefix. Keep the same view for sanity
+    // checks and for the launch, without reading device values on the CPU.
+    if (is_kda && is_sglang.value_or(true) && k.dim() == 4 && k.size(-1) == 64 &&
+        intermediate_states_buffer && intermediate_state_indices &&
+        intermediate_state_indices->dim() == 1 && (!cu_seqlens || cu_seqlens->dim() == 1)) {
+        const int64_t active = cu_seqlens ? cu_seqlens->size(0) - 1 : k.size(0);
+        if (active > 0 && intermediate_state_indices->size(0) > active)
+            intermediate_state_indices = intermediate_state_indices->narrow(0, 0, active);
+    }
     sanity_k_last_inputs(A_log, a, dt_bias, softplus_beta, softplus_threshold,
         q, k, v, b, initial_state_source, initial_state_indices, scale, cu_seqlens,
         is_kda, disable_state_update, intermediate_states_buffer, intermediate_state_indices,
@@ -516,6 +564,10 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last(
             lower_bound.has_value(), use_qk_l2norm_in_kernel, is_sglang_val,
             !disable_state_update && !vllm_spec, mtp_verify,
             q.scalar_type() == at::kHalf, state_dtype == at::kBFloat16};
+        if (pla::launch_kda_chain64_vllm_fast(args, pla::current_stream())) {
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            return o;
+        }
         pla::launch_kda_chain64(args, pla::current_stream());
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return o;
