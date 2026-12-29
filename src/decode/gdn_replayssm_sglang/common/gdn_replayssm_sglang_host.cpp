@@ -1,13 +1,154 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../../gdn_replayssm/common/gdn_replayssm_host.h"
 #include "gdn_replayssm_sglang_abi.h"
+#include "gdn_replayssm_sglang_step_fold_verify.h"
 
 #include <new>
+#include <string_view>
 #include <vector>
 #include <torch/csrc/autograd/python_variable.h>
 
 namespace pla::gdn_replayssm::host {
 namespace {
+
+bool supports_step_fold_device(const T& input) {
+  const auto* prop = at::cuda::getDeviceProperties(input.get_device());
+  return prop->major == 8 && prop->minor == 9 && std::string_view(prop->name) == "ZW-M890P";
+}
+
+// Check the physical per-rank layout before accessing any device data.
+// A false return always leaves all five writable buffers untouched.
+bool try_step_fold_verify(
+    const T& q, const T& k, const T& v,
+    const T& a, const T& b, const T& A_log, const T& dt_bias,
+    const T& out, const T& checkpoint, const T& d, const T& keys,
+    const T& gates, const OptionalTensor& offsets, const T& states,
+    const T& replay, const T& write, const T& base,
+    const T& flush, const T& decays, float scale, int64_t spec_len, bool reduced_projection) {
+  using namespace step_fold;
+  if (!q.is_cuda() || q.dim() != 3 || spec_len < 2 || spec_len > MaxSteps ||
+      !std::isfinite(scale) || scale <= 0 || states.dim() != 1 ||
+      checkpoint.dim() != 4 || d.dim() != 4) {
+    return false;
+  }
+  constexpr int packed = 2 * H * K + HV * V;
+  const auto batch = states.size(0);
+  const auto rows = q.size(0);
+  const auto slots = checkpoint.size(0), rings = d.size(0);
+  // The state address is 64-bit. Row offsets and ring addresses are int32.
+  if (batch < 1 || batch > std::numeric_limits<int>::max() / (packed * spec_len) ||
+      (offsets ? rows > batch * spec_len : rows != batch * spec_len) ||
+      slots < 1 || slots > 65536 || rings < 1 || rings > 16384) {
+    return false;
+  }
+  auto matches = [&](const T& t, at::ScalarType type, at::IntArrayRef shape) {
+    return t.device() == q.device() && t.layout() == at::kStrided &&
+           t.scalar_type() == type && t.sizes() == shape && !t.is_neg();
+  };
+  auto dense = [&](const T& t, at::ScalarType type, at::IntArrayRef shape) {
+    return matches(t, type, shape) && t.is_contiguous();
+  };
+  auto aligned = [](const T& t, size_t bytes) {
+    return reinterpret_cast<uintptr_t>(t.data_ptr()) % bytes == 0;
+  };
+  auto projection = [&](const T& t, int heads, int dim) {
+    return matches(t, at::kBFloat16, {rows, heads, dim}) &&
+           t.stride(1) == dim && t.stride(2) == 1 && aligned(t, 16);
+  };
+  StateType state_type;
+  switch (checkpoint.scalar_type()) {
+    case at::kBFloat16: state_type = StateType::BF16; break;
+    case at::kHalf: state_type = StateType::FP16; break;
+    case at::kFloat: state_type = StateType::FP32; break;
+    default: return false;
+  }
+  if (!projection(q, H, K) || !projection(k, H, K) || !projection(v, HV, V) ||
+      !dense(out, at::kBFloat16, {rows, HV, V}) ||
+      !dense(checkpoint, checkpoint.scalar_type(), {slots, HV, V, K}) || !aligned(checkpoint, 128)) {
+    return false;
+  }
+  if (q.stride(0) != k.stride(0) ||
+      !((q.stride(0) == packed && v.stride(0) == packed) ||
+        (q.stride(0) == H * K && v.stride(0) == HV * V))) {
+    return false;
+  }
+  const bool fp32_bias = dense(dt_bias, at::kFloat, {HV});
+  if (!matches(a, at::kBFloat16, {rows, HV}) || !matches(b, at::kBFloat16, {rows, HV}) ||
+      a.strides() != b.strides() || a.stride(1) != 1 ||
+      (a.stride(0) != HV && a.stride(0) != 2 * HV) ||
+      !dense(A_log, at::kFloat, {HV}) ||
+      (!fp32_bias && !dense(dt_bias, at::kBFloat16, {HV})) ||
+      !dense(d, at::kFloat, {rings, HV, Ring, V}) ||
+      !dense(keys, at::kFloat, {rings, H, Ring, K}) || !aligned(keys, 16) ||
+      !dense(gates, at::kFloat, {rings, HV, Ring}) ||
+      !dense(decays, at::kFloat, {rings, HV, MaxSteps + 1}) ||
+      (offsets && !dense(*offsets, at::kInt, {batch + 1})) ||
+      !dense(states, at::kInt, {batch}) ||
+      !dense(replay, at::kInt, {batch}) || !dense(write, at::kInt, {rings}) ||
+      !dense(base, at::kInt, {rings}) || !dense(flush, at::kChar, {rings})) {
+    return false;
+  }
+
+  const c10::cuda::CUDAGuard guard(q.device());
+  if (!supports_step_fold_device(q)) return false;
+  // Validate all writable ranges against each other and the strided views.
+  Checks check(q);
+  for (auto* t : {&q, &k, &v, &a, &b, &A_log, &dt_bias, &decays})
+    check.tensor(*t, "step-fold input", t->dim(), 0, Kind::Floating);
+  if (offsets) check.tensor(*offsets, "offsets", 1, 1, Kind::Index);
+  for (auto* t : {&states, &replay, &write, &base})
+    check.tensor(*t, "step-fold index", 1, 1, Kind::Index);
+  check.tensor(flush, "is_flush", 1, 1, Kind::Flush);
+  for (auto* t : {&out, &checkpoint, &d, &keys, &gates})
+    check.tensor(*t, "step-fold output", t->dim(), t->dim(), Kind::Floating, true);
+  check.aliases();
+  auto bf = [](const T& t) { return static_cast<step_fold::BF16*>(t.data_ptr()); };
+  Args args{
+      bf(q), bf(k), bf(v), bf(a), bf(b), A_log.data_ptr<float>(),
+      fp32_bias ? dt_bias.data_ptr<float>() : nullptr, fp32_bias ? nullptr : bf(dt_bias),
+      bf(out), checkpoint.data_ptr(), d.data_ptr<float>(), keys.data_ptr<float>(),
+      gates.data_ptr<float>(), offsets ? offsets->data_ptr<int>() : nullptr, states.data_ptr<int>(),
+      replay.data_ptr<int>(), write.data_ptr<int>(), base.data_ptr<int>(),
+      flush.data_ptr<int8_t>(), decays.data_ptr<float>(),
+      static_cast<int>(q.stride(0)), static_cast<int>(a.stride(0)),
+      static_cast<int>(slots), static_cast<int>(rings), static_cast<int>(rows),
+      static_cast<int>(spec_len), scale};
+  launch_step_fold_verify(args, state_type, reduced_projection,
+                          static_cast<int>(batch), pla::current_stream());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return true;
+}
+
+void prepare_step_fold_decays(const T& gates, const T& decays, const T& pending,
+                              const T& slots, const T& indices, const T& counts, const T& base) {
+  using namespace step_fold;
+  Checks check(gates);
+  DecayArgs p{};
+  p.gates = check.tensor(gates, "gates", 4, 4, Kind::Float32);
+  p.decays = check.tensor(decays, "decays", 4, 4, Kind::Float32, true);
+  p.pending = check.tensor(pending, "pending_rows", 1, 1, Kind::Index, true);
+  p.slots = check.tensor(slots, "state_indices", 1, 0, Kind::Index);
+  p.replay = check.tensor(indices, "replay_indices", 1, 0, Kind::Index);
+  p.counts = check.tensor(counts, "write_pos", 1, 1, Kind::Index);
+  p.base = check.tensor(base, "cache_base", 1, 1, Kind::Index);
+  p.layers = integer(gates.size(0), "layers", 1);
+  p.replay_slots = integer(gates.size(1), "replay slots", 1);
+  p.state_slots = integer(pending.numel(), "state slots", 1);
+  p.batch = integer(slots.numel(), "batch");
+  TORCH_CHECK(p.layers <= std::numeric_limits<int>::max() / HV && p.batch <= 65535,
+              "step-fold decay grid is too large");
+  shape(gates, {p.layers, p.replay_slots, HV, Ring}, "gates");
+  shape(decays, {p.layers, p.replay_slots, HV, MaxSteps + 1}, "decays");
+  shape(indices, {p.batch}, "replay_indices");
+  shape(counts, {p.replay_slots}, "write_pos");
+  shape(base, {p.replay_slots}, "cache_base");
+  check.aliases();
+  if (!p.batch) return;
+  const c10::cuda::CUDAGuard guard(gates.device());
+  TORCH_CHECK(supports_step_fold_device(gates), "prepare_step_fold_decays requires ZW-M890P");
+  launch_prepare_step_fold_decays(p, pla::current_stream());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
 
 replay::Commit prepare_commit(const T& state, const T& d, const T& keys, const T& g,
                               const OptionalTensor& dr, const OptionalTensor& kr,
@@ -984,6 +1125,19 @@ PyObject* py_commit_after_verify_with_conv(PyObject* self, PyObject* const* args
 }  // namespace
 
 void bind_sglang(pybind11::module_& m) {
+  m.attr("step_fold_state_dtypes") = pybind11::make_tuple("bfloat16", "float16", "float32");
+  m.attr("supports_fixed_step_fold") = true;
+  using pybind11::arg;
+  m.def("prepare_step_fold_decays", &prepare_step_fold_decays,
+        "Prepare all layers after cursor advancement. Write pending_rows and FP32 decay factors in place.",
+        arg("gates"), arg("decays"), arg("pending_rows"), arg("state_indices"),
+        arg("replay_indices"), arg("write_pos"), arg("cache_base"));
+  m.def("try_step_fold_verify", &try_step_fold_verify,
+        arg("q"), arg("k"), arg("v"), arg("a"), arg("b"), arg("A_log"), arg("dt_bias"),
+        arg("out"), arg("checkpoint"), arg("d"), arg("keys"), arg("gates"), arg("offsets"),
+        arg("states"), arg("replay"), arg("write"), arg("base"), arg("flush"), arg("decays"),
+        arg("scale"), arg("spec_len"), arg("reduced_projection") = false);
+
   pybind11::cpp_function commit_fb(&commit);
   pybind11::cpp_function cursors_fb(&cursors);
   pybind11::cpp_function cav_fb(&commit_after_verify);

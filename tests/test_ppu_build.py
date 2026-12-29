@@ -209,10 +209,10 @@ class PPUBuildExtensionTests(unittest.TestCase):
                 command.build_temp = str(self.root)
                 command.get_ext_fullpath = lambda _: str(self.root / "_C.so")
                 extension = FakeExtension("pla.decode.gdn_replayssm._C",
-                                          ["common.cu", "tc01.cu", "tc02.cu"],
-                                          extra_compile_args={"hgcc": ["-O3", *targets]})
+                                          ["common.cu", "tc01.cu", "tc02.cu", "step.cu"],
+                                          extra_compile_args={"hgcc": ["-O3", "--use_fast_math", *targets]})
                 extension.ppu10_sources = ["tc01.cu"]
-                extension.ppu15_sources = ["tc02.cu"]
+                extension.ppu15_sources = ["tc02.cu", "step.cu"]
                 compiled = []
 
                 def capture(sources, output_dir, ext, extra_postargs=None, depends=None):
@@ -223,9 +223,12 @@ class PPUBuildExtensionTests(unittest.TestCase):
                 with patch.object(command, "compile_sources", side_effect=capture), \
                         patch.object(command, "_link"):
                     command.build_extension(extension)
-                self.assertCountEqual(compiled, [("common.cu", ["-O3", *targets]),
-                                                 ("tc01.cu", ["-O3", targets[0]]),
-                                                 ("tc02.cu", ["-O3", targets[1]])])
+                self.assertCountEqual(compiled, [
+                    ("common.cu", ["-O3", "--use_fast_math", *targets]),
+                    ("tc01.cu", ["-O3", "--use_fast_math", targets[0]]),
+                    ("tc02.cu", ["-O3", "--use_fast_math", targets[1]]),
+                    ("step.cu", ["-O3", "--use_fast_math", targets[1]]),
+                ])
 
     def test_configure_toolchain_uses_only_native_ppu_sdk_paths(self):
         sdk = self.root / "ppu-sdk"
