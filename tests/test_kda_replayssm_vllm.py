@@ -1873,7 +1873,7 @@ def main():
     elif args.phase in ("all", "functional") and not args.skip_diagnostics:
         for config in ((1, 0, 0), (1, 1, 1), (0, 1, 1), (0, 0, 1)):
             cases.append((f"diagnostics_{config}", lambda c=config: diagnostic_process(c, device)))
-        cases.append(("dk64_show_params_order", lambda: case_dk64_show_params(device)))
+        cases.append(("diagnostics_dk64_show_params_order", lambda: case_dk64_show_params(device)))
     rep = CaseReporter("kda_replayssm_vllm", "contract", len(cases))
     rep.header()
     for name, call in cases:
