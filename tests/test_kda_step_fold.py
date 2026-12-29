@@ -1,0 +1,349 @@
+# Copyright (c) 2022-2026 T-Head (Shanghai) Semiconductor Co., Ltd.
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions are met:
+#
+# 1. Redistributions of source code must retain the above copyright notice, this
+# list of conditions and the following disclaimer.
+#
+# 2. Redistributions in binary form must reproduce the above copyright notice,
+# this list of conditions and the following disclaimer in the documentation
+# and/or other materials provided with the distribution.
+#
+# 3. Neither the name of the copyright holder nor the names of its
+# contributors may be used to endorse or promote products derived from
+# this software without specific prior written permission.
+#
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+# AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+# DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+# FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+# DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+# SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+# OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+# OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+"""Dense K64 step fold. No dependency on a serving framework."""
+import unittest
+
+import torch
+
+
+_STATE_DTYPES = (torch.bfloat16, torch.float32)
+
+
+def _case(t, sliding=False, norm=False, heads=3, batch=4, layers=2, dtype=torch.bfloat16):
+    torch.manual_seed(8400 + t)
+    h, b, n, width = heads, batch, batch + 3, heads * 256
+    rows = b * t
+
+    def rand(*shape, dtype=torch.bfloat16):
+        return torch.randn(*shape, device="cuda", dtype=dtype)
+
+    def fp(*shape):
+        return rand(*shape, dtype=torch.float32)
+
+    def ring(dim):
+        return torch.full((layers, n, h, 8, dim), float("nan"), device="cuda")
+
+    state = dict(
+        recurrent_state=rand(layers, n, h, 128, 64, dtype=dtype) * 0.125,
+        d_cache=ring(128), k_cache=ring(64), g_cache=ring(64),
+        pending_lens=torch.zeros(layers, n, h, dtype=torch.int32, device="cuda"),
+    )
+    slots = torch.arange(1, b+1, device="cuda").flip(0)
+    record = torch.arange(b, device="cuda", dtype=torch.int32).roll(2)
+    scratch = torch.arange(b, device="cuda", dtype=torch.int32).roll(1)
+    conv = rand(layers, n, 3, width)
+    if sliding:
+        win = rand(layers, b+1, t+2, width).unfold(2, 3, 1).transpose(-1, -2)
+    else:
+        win = rand(layers, b+1, t, 3, width)
+    args = []
+    for layer in range(layers):
+        args.append(dict(
+            **{k: v[layer] for k, v in state.items()},
+            mixed_qkv=rand(rows, width+8)[:, :width],
+            g=rand(rows, h*64+4)[:, :h*64],
+            beta=rand(rows, h+2)[:, :h],
+            conv_weight=fp(width, 4)*0.45,
+            A_log=fp(h)*0.25, dt_bias=fp(h, 64)*0.45-2.2,
+            conv_state=conv[layer], intermediate_conv_window=win[layer],
+            ssm_state_indices=slots, record_indices=record, intermediate_state_indices=scratch,
+            cu_seqlens=torch.arange(b+1, device="cuda", dtype=torch.int32)*t,
+            lower_bound=-4.5,
+            onorm_gate=rand(rows, h*128+4)[:, :h*128] if norm else None,
+            onorm_weight=1+0.1*fp(128) if norm else None,
+            onorm_eps=1.e-5 if norm else None,
+        ))
+    return state, args, conv, win
+
+
+def _reference(x, initial, history, t):
+    # FP64 recurrent oracle. Never reconstruct the reference from device D/K.
+    b, h = initial.shape[:2]
+    def cpu(name):
+        return x[name].cpu().double()
+
+    def unit(v):
+        return v * torch.rsqrt(v.square().sum(-1, True)+1.e-6)
+
+    raw = torch.cat((history, cpu("mixed_qkv").view(b, t, -1)), 1)
+    beta = cpu("beta").view(b, t, h).sigmoid()
+    decay = x["lower_bound"] * torch.sigmoid(
+        (cpu("g").view(b, t, h, 64)+cpu("dt_bias")) * cpu("A_log").exp()[:, None]
+    )
+    st = initial
+    outs, states, ds, ks, windows = [], [], [], [], []
+    for j in range(t):
+        y = torch.nn.functional.silu((raw[:, j:j+4]*cpu("conv_weight").T).sum(1))
+        q, k, v = y.split((h*64, h*64, h*128), -1)
+        q, k = unit(q.view(b, h, 64))*0.125, unit(k.view(b, h, 64))
+        st = st*decay[:, j, :, None, :].exp()
+        d = (v.view(b, h, 128)-(st@k.unsqueeze(-1)).squeeze(-1))*beta[:, j, :, None]
+        st = st+d.unsqueeze(-1)*k.unsqueeze(-2)
+        out = (st@q.unsqueeze(-1)).squeeze(-1)
+        if x["onorm_gate"] is not None:
+            out = out*torch.rsqrt(out.square().mean(-1, True)+x["onorm_eps"])
+            out = out*cpu("onorm_weight")*cpu("onorm_gate").view(b,t,h,128)[:, j].sigmoid()
+        outs.append(out)
+        states.append(st.to(x["recurrent_state"].dtype).double())
+        ds.append(d)
+        ks.append(k)
+        windows.append(raw[:, j+1:j+4])
+    return (torch.stack(outs, 1), torch.stack(states, 1), torch.stack(windows, 1),
+            torch.stack(ds, 2), torch.stack(ks, 2), decay.transpose(1, 2))
+
+
+def _close(got, ref, limit=0.004):
+    got = got.cpu().double()
+    assert got.shape == ref.shape and torch.isfinite(got).all()
+    assert (got-ref).norm() <= limit * ref.norm().clamp_min(1.e-10)
+    assert (got-ref).abs().max() <= .015 * ref.abs().max().clamp_min(1.e-10)
+
+
+def _run_steps(t, sliding, norm, dtype):
+    from pla.decode import kda_replayssm_sglang as api
+    state, args, conv, win = _case(t, sliding, norm, dtype=dtype)
+    h_limit = 1.e-5 if dtype == torch.float32 else .002
+    slots = args[0]["ssm_state_indices"]
+    record = args[0]["record_indices"]
+    scratch = args[0]["intermediate_state_indices"]
+    h = state["recurrent_state"]
+    golden = h.cpu().double()
+    saved_conv = conv.cpu().double()
+    row = torch.arange(slots.numel())
+    for it in range(4):
+        cpu_slots = slots.cpu()
+        cpu_record = record.cpu()
+        a = torch.tensor([0, 1, t-1, t], dtype=torch.int32).roll(it)
+        step = (a.long()-1).clamp_min(0)
+        for layer, x in enumerate(args):
+            ref, hs, ws, d, k, g = _reference(
+                x, golden[layer, cpu_slots], saved_conv[layer, cpu_record], t
+            )
+            o = api.kda_step_fold_verify(**x)
+            _close(o.view_as(ref), ref)
+            _close(h[layer, slots], golden[layer, cpu_slots], h_limit)
+            assert not state["pending_lens"][layer].count_nonzero()
+            assert torch.equal(win[layer, scratch].cpu().double(), ws)
+            for key, expected in (("d_cache", d), ("k_cache", k), ("g_cache", g)):
+                _close(x[key][record, :, :t], expected, .001)
+                # Rejected positions and tail must never contaminate the next state.
+                for i, count in enumerate(a.tolist()):
+                    x[key][record[i], :, count:].fill_(float("nan"))
+            active = a > 0
+            golden[layer, cpu_slots[active]] = hs[row, step][active]
+            saved_conv[layer, cpu_record[active]] = ws[row, step][active]
+            for key in ("mixed_qkv", "g", "beta"):
+                x[key].normal_()
+        api.kda_step_fold_commit(
+            pending_lens=state["pending_lens"], state_batch_indices=record,
+            accept_lens=a.cuda(), spec_len=t, conv_state=conv, intermediate_conv_window=win,
+            last_correct_step_indices=(a-1).long().cuda(), intermediate_state_indices=scratch,
+        )
+        assert torch.equal(saved_conv, conv.cpu().double())
+        slots.copy_(slots.roll(1))
+        record.copy_(record.roll(1))
+    selected = torch.cat((slots, slots[:1], slots.new_tensor([-1])))
+    selected_rec = torch.cat((record, record[:1], record.new_tensor([-1])))
+    api.kda_step_fold_materialize(**state, state_batch_indices=selected, record_indices=selected_rec)
+    _close(h, golden, h_limit)
+    snapshot = h.clone()
+    api.kda_step_fold_materialize(**state, state_batch_indices=selected, record_indices=selected_rec)
+    assert torch.equal(snapshot, h) and not state["pending_lens"].count_nonzero()
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and torch.cuda.get_device_capability() == (8, 9),
+    "TC02 required",
+)
+class TestKdaStepFold(unittest.TestCase):
+    def test_kda_step_fold(self):
+        for t in range(2, 9):
+            for sliding, norm in ((False, False), (True, True)):
+                for dtype in _STATE_DTYPES:
+                    with self.subTest(t=t, sliding=sliding, norm=norm, dtype=dtype):
+                        _run_steps(t, sliding, norm, dtype)
+
+    def test_step_graph_and_padding(self):
+        for dtype in _STATE_DTYPES:
+            with self.subTest(dtype=dtype):
+                self._graph_and_padding(dtype)
+
+    def _graph_and_padding(self, dtype):
+        from pla.decode import kda_replayssm_sglang as api
+        state, (x,), _, _ = _case(4, sliding=True, layers=1, dtype=dtype)
+        slots = x["ssm_state_indices"]
+        record = x["record_indices"]
+        slots[-1] = -1
+        record[-1] = -1
+        x["out"] = torch.empty(1, 16, 3, 128, device="cuda", dtype=torch.bfloat16)
+        stream = torch.cuda.Stream()
+        counts = torch.zeros(4, dtype=torch.int32, device="cuda")
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            def call():
+                api.kda_step_fold_verify(**x)
+                api.kda_step_fold_commit(pending_lens=state["pending_lens"],
+                                         state_batch_indices=record, accept_lens=counts, spec_len=4)
+            call()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                call()
+            old = x["recurrent_state"].clone()
+            counts.copy_(torch.tensor([0, 2, 4, 4], device="cuda"))
+            graph.replay()
+            assert torch.equal(x["recurrent_state"], old)
+            counts.zero_()
+            graph.replay()
+            assert not x["out"][0, -4:].count_nonzero()
+            assert torch.equal(x["recurrent_state"][slots[0]], old[slots[0]])
+            assert not torch.equal(x["recurrent_state"][slots[1]], old[slots[1]])
+            assert torch.equal(x["recurrent_state"][-1], old[-1])
+            assert not state["pending_lens"].count_nonzero()
+        torch.cuda.synchronize()
+
+    def test_bad_step_layout_and_legacy_symbols(self):
+        from pla.decode import kda_replayssm_sglang as api
+        assert callable(api.fused_kda_decode_mtp_dspark)
+        assert callable(api.commit_kda_replayssm_after_verify)
+        _, (x,), _, _ = _case(4, layers=1)
+        for name, bad in (("recurrent_state", x["recurrent_state"].half()),
+                          ("k_cache", x["g_cache"]),
+                          ("d_cache", x["d_cache"].bfloat16()),
+                          ("pending_lens", x["pending_lens"].long()),
+                          ("intermediate_conv_window", x["intermediate_conv_window"][:, :2])):
+            with self.assertRaises(RuntimeError):
+                api.kda_step_fold_verify(**{**x, name: bad})
+
+    def test_bs32_matches_native_verify(self):
+        for dtype in _STATE_DTYPES:
+            with self.subTest(dtype=dtype):
+                self._bs32_matches_native_verify(dtype)
+
+    def _bs32_matches_native_verify(self, dtype):
+        from pla.decode import kda_replayssm_sglang as api
+
+        b, h, t = 32, 12, 8
+        state, (x,), _, _ = _case(t, heads=h, batch=b, layers=1, dtype=dtype)
+        widths = (h*64, h*64, h*128)
+        q, k, v = (y.view(1, b*t, h, -1) for y in x["mixed_qkv"].split(widths, -1))
+        wq, wk, wv = x["conv_weight"].split(widths, 0)
+        cq, ck, cv = (y.transpose(-1, -2) for y in x["conv_state"].split(widths, -1))
+        iq, ik, iv = (y.transpose(-1, -2) for y in x["intermediate_conv_window"].split(widths, -1))
+        slots = x["ssm_state_indices"]
+        x["record_indices"] = slots
+        native = api.fused_kda_decode_mtp_dspark(
+            x_q=q, x_k=k, x_v=v, w_q=wq, w_k=wk, w_v=wv, cs_q=cq, cs_k=ck, cs_v=cv,
+            g=x["g"].view(1, b*t, h, 64), beta=x["beta"].view(1, b*t, h),
+            A_log=x["A_log"], dt_bias=x["dt_bias"], recurrent_state=x["recurrent_state"],
+            intermediate_state_indices=x["intermediate_state_indices"],
+            intermediate_conv_q=iq, intermediate_conv_k=ik, intermediate_conv_v=iv,
+            ssm_state_indices=slots, cu_seqlens=x["cu_seqlens"], lower_bound=x["lower_bound"],
+            replayssm_rawv=torch.empty_like(x["d_cache"], dtype=torch.bfloat16),
+            replayssm_rawk=torch.empty_like(x["k_cache"], dtype=torch.bfloat16),
+            replayssm_g=torch.empty_like(x["g_cache"]),
+            replayssm_beta=x["g_cache"].new_empty(x["g_cache"].shape[:-1]),
+        )
+        first = api.kda_step_fold_verify(**x)
+        _close(first, native.cpu().double())
+        counts = torch.arange(b, dtype=torch.int32, device="cuda") % (t+1)
+        api.kda_step_fold_commit(
+            pending_lens=state["pending_lens"], state_batch_indices=slots,
+            accept_lens=counts, spec_len=t,
+        )
+        saved = {name: v.clone() for name, v in state.items()}
+        api.kda_step_fold_materialize(**saved, state_batch_indices=slots, record_indices=slots)
+        for name in ("mixed_qkv", "beta", "g"):
+            x[name].normal_()
+        fused = api.kda_step_fold_verify(**x)
+        self.assertTrue(torch.equal(state["recurrent_state"], saved["recurrent_state"]))
+        reference = api.kda_step_fold_verify(**{**x, **{k: v[0] for k, v in saved.items()}})
+        self.assertTrue(torch.equal(fused, reference))
+
+    def test_fp32_low_bits_and_pitched_slots(self):
+        from pla.decode import kda_replayssm_sglang as api
+
+        state, (x,), _, _ = _case(2, heads=1, batch=1, layers=1, dtype=torch.float32)
+        # The extra four floats give a 16-byte-aligned pitch, not a multiple
+        # of eight elements. H has more slots than the D/K/g record pool.
+        raw = torch.zeros(1, 6, 128*64+4, device="cuda")
+        raw[..., -4:] = 42
+        h = raw[..., :-4].view(1, 6, 1, 128, 64)
+        x["recurrent_state"], state["recurrent_state"] = h[0], h
+        x["ssm_state_indices"].fill_(5)
+        x["record_indices"].zero_()
+        h[0, 5, :, :, 0] = 1
+        h[0, 5, :, :, 1] = -1
+        # A tiny accepted update makes the first column 1+2^-16. Rounding
+        # it to BF16 or TF32 before projecting onto equal Q would yield zero.
+        x["pending_lens"][0] = 1
+        x["d_cache"][0, :, 0].fill_(2.0**-16)
+        x["k_cache"][0, :, 0].zero_()
+        x["k_cache"][0, :, 0, 0] = 1
+        x["g_cache"][0, :, 0].zero_()
+        x["conv_state"].zero_()
+        x["conv_weight"].zero_()
+        x["conv_weight"][:, -1] = 1
+        x["mixed_qkv"].zero_()
+        x["mixed_qkv"][:, :2] = 1
+        x["g"].fill_(-100)
+        x["A_log"].zero_()
+        x["dt_bias"].zero_()
+        saved = {name: v.clone() for name, v in state.items() if name != "recurrent_state"}
+        saved["recurrent_state"] = raw.clone()[..., :-4].view_as(h)
+        api.kda_step_fold_materialize(
+            **saved, state_batch_indices=x["ssm_state_indices"], record_indices=x["record_indices"])
+        out = api.kda_step_fold_verify(**x)
+        self.assertTrue(torch.equal(h, saved["recurrent_state"]))
+        self.assertTrue((h[0, 5, :, :, 0] == 1 + 2.0**-16).all())
+        self.assertTrue((raw[..., -4:] == 42).all())
+        self.assertFalse(h[0, :5].count_nonzero())
+        expected = (2.0**-16) * (64**-0.5) * (2**-0.5)
+        torch.testing.assert_close(out.float(), torch.full_like(out.float(), expected),
+                                   rtol=0.01, atol=0)
+
+    def test_invalid_inputs_leave_state_unchanged(self):
+        from pla.decode import kda_replayssm_sglang as api
+
+        state, (x,), conv, win = _case(4, layers=1)
+        before = conv.clone()
+        slots = x["ssm_state_indices"]
+        unaligned = torch.empty(16, 769, dtype=torch.bfloat16, device="cuda")[:, :768]
+        with self.assertRaises(ValueError):
+            api.kda_step_fold_verify(**{**x, "mixed_qkv": unaligned})
+        with self.assertRaises(ValueError):
+            api.kda_step_fold_commit(
+                pending_lens=state["pending_lens"], state_batch_indices=slots,
+                accept_lens=slots.float(), spec_len=4, conv_state=conv,
+                intermediate_conv_window=win, last_correct_step_indices=torch.zeros_like(slots),
+                intermediate_state_indices=x["intermediate_state_indices"],
+            )
+        self.assertTrue(torch.equal(before, conv))
+        self.assertFalse(state["pending_lens"].count_nonzero())

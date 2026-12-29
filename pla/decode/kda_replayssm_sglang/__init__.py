@@ -66,6 +66,9 @@ from . import _C
 __all__ = [
     "fused_kda_decode_mtp_dspark",
     "commit_kda_replayssm_after_verify",
+    "kda_step_fold_verify",
+    "kda_step_fold_commit",
+    "kda_step_fold_materialize",
 ]
 
 TILE_K = 128  # Legacy default. Verify uses the actual Q width for its scale.
@@ -249,3 +252,134 @@ def commit_kda_replayssm_after_verify(
             _C.conv_window_scatter(
                 conv_states, interm_conv, mamba_track_indices,
                 mamba_steps_to_track, src_indices_raw)
+
+
+def kda_step_fold_verify(
+    *,
+    mixed_qkv: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    conv_weight: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    conv_state: torch.Tensor,
+    recurrent_state: torch.Tensor,
+    d_cache: torch.Tensor,
+    k_cache: torch.Tensor,
+    g_cache: torch.Tensor,
+    pending_lens: torch.Tensor,
+    intermediate_conv_window: torch.Tensor,
+    ssm_state_indices: torch.Tensor,
+    record_indices: torch.Tensor,
+    intermediate_state_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    lower_bound: float = -5.0,
+    onorm_gate: Optional[torch.Tensor] = None,
+    onorm_weight: Optional[torch.Tensor] = None,
+    onorm_eps: Optional[float] = None,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Consume the previous accepted prefix and verify a dense window on TC02.
+
+    One layer, K=64, V=128, T=2..8. mixed_qkv is [B*T, H*256] in Q|K|V
+    order. Conv state is [slots, 3, H*256], window [scratch, T, 3, H*256].
+    Dense and overlapping sliding windows are supported. recurrent_state
+    selects BF16 or FP32 H [state_slots,H,128,64]. FP32 H uses FP32 fold
+    and projection arithmetic. Activations and output remain BF16.
+    D, normalized K and log-gate are separate contiguous
+    FP32 [slots,H,L,128/64/64] buffers, with T <= L <= 32. pending_lens is
+    int32 [slots,H], initially zero. Each live slot, record and scratch row is
+    unique within the batch. ssm_state_indices select H and record_indices
+    select the records, pending lengths and conv state. Use record_indices
+    as state_batch_indices for commit. Negative slots denote padding.
+    cu_seqlens is dense
+    (equal-length windows); ragged batches are not supported by this path.
+
+    This updates H only for the previous prefix and overwrites the records.
+    Never feed the resulting records to the raw K/V replay API.
+    """
+    if mixed_qkv.ndim != 2 or recurrent_state.ndim != 4 or not mixed_qkv.shape[0]:
+        raise ValueError("expected a non-empty dense window and rank-4 state")
+    # The V projection is read in BF16 pairs.
+    if mixed_qkv.storage_offset() % 2 or mixed_qkv.stride(0) % 2:
+        raise ValueError("mixed_qkv needs a pair-aligned base and row stride")
+    rows = mixed_qkv.shape[0]
+    heads = recurrent_state.shape[1]
+    if out is None:
+        out = mixed_qkv.new_empty((1, rows, heads, 128))
+    if onorm_gate is not None:
+        onorm_gate = onorm_gate.view(rows, heads * 128)
+    _C.kda_step_fold_verify(
+        mixed_qkv, g.view(rows, heads * 64), beta.view(rows, heads),
+        conv_weight, A_log.view(-1), dt_bias.view(-1), conv_state, recurrent_state,
+        d_cache, k_cache, g_cache, pending_lens, intermediate_conv_window,
+        ssm_state_indices, record_indices, intermediate_state_indices, cu_seqlens, out,
+        float(lower_bound), onorm_gate, onorm_weight, onorm_eps,
+    )
+    return out
+
+
+def kda_step_fold_commit(
+    *,
+    pending_lens: torch.Tensor,
+    state_batch_indices: torch.Tensor,
+    accept_lens: torch.Tensor,
+    spec_len: int,
+    conv_state: Optional[torch.Tensor] = None,
+    intermediate_conv_window: Optional[torch.Tensor] = None,
+    last_correct_step_indices: Optional[torch.Tensor] = None,
+    intermediate_state_indices: Optional[torch.Tensor] = None,
+) -> None:
+    """Publish accepted lengths once after sampling, optionally roll back conv.
+
+    pending_lens may cover one layer or all layers [layers,slots,heads].
+    accept_lens counts accepted positions including the bonus, in [0,spec_len].
+    For optional conv rollback pass the all-layer width-major pools and
+    zero-based step indices (-1 skips). H remains deferred until next VERIFY.
+    """
+    conv = (conv_state, intermediate_conv_window, last_correct_step_indices)
+    if any(x is not None for x in (*conv, intermediate_state_indices)):
+        if any(x is None for x in conv):
+            raise ValueError("conv rollback needs state, window and last correct steps")
+        # Check metadata before the first in-place write to the conv pool.
+        if (pending_lens.ndim != 3 or pending_lens.dtype != torch.int32
+                or not pending_lens.is_contiguous() or conv_state.ndim != 4
+                or conv_state.device != pending_lens.device
+                or conv_state.shape[:2] != pending_lens.shape[:2]
+                or conv_state.shape[2:] != (3, 256 * pending_lens.shape[2])
+                or intermediate_conv_window.ndim != 5):
+            raise ValueError("expected matching all-layer state pools")
+        if (accept_lens.shape != state_batch_indices.shape
+                or accept_lens.device != pending_lens.device
+                or accept_lens.dtype not in (torch.int32, torch.int64)
+                or accept_lens.ndim != 1 or accept_lens.stride(0) <= 0
+                or accept_lens.numel() > 65535):
+            raise ValueError("expected one accepted length per state index")
+        if not 2 <= spec_len <= min(8, intermediate_conv_window.shape[2]):
+            raise ValueError("invalid window size")
+        _C.conv_window_scatter(
+            conv_state.transpose(-1, -2), intermediate_conv_window.transpose(-1, -2),
+            state_batch_indices, last_correct_step_indices, intermediate_state_indices,
+        )
+    _C.kda_step_fold_commit(pending_lens, state_batch_indices, accept_lens, spec_len)
+
+
+def kda_step_fold_materialize(
+    *,
+    recurrent_state: torch.Tensor,
+    d_cache: torch.Tensor,
+    k_cache: torch.Tensor,
+    g_cache: torch.Tensor,
+    pending_lens: torch.Tensor,
+    state_batch_indices: torch.Tensor,
+    record_indices: torch.Tensor,
+) -> None:
+    """Flush selected slots before copying, exporting or reading H outside VERIFY.
+
+    Accepts either per-layer buffers or buffers with a leading layer dimension.
+    The operation consumes pending lengths and is idempotent.
+    """
+    _C.kda_step_fold_materialize(
+        recurrent_state, d_cache, k_cache, g_cache, pending_lens, state_batch_indices,
+        record_indices,
+    )

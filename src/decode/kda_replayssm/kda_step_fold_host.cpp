@@ -1,0 +1,237 @@
+/*
+ * Copyright (c) 2022-2026 T-Head (Shanghai) Semiconductor Co., Ltd.
+ * All rights reserved.
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice, this
+ * list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+ * and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ * contributors may be used to endorse or promote products derived from
+ * this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+#include <ATen/MemoryOverlap.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <torch/extension.h>
+
+#include <cmath>
+#include <optional>
+#include "../../ppu_torch_stream.h"
+#include "kda_step_fold.h"
+
+namespace {
+using torch::Tensor;
+using pla::kda_mtp::IndexArg;
+namespace step = pla::kda_mtp::step;
+
+void require_tc02() {
+  const auto* prop = at::cuda::getCurrentDeviceProperties();
+  TORCH_CHECK(prop->major == 8 && prop->minor == 9, "KDA step fold requires TC02");
+}
+
+void check(const Tensor& x, const Tensor& like, at::ScalarType type,
+           at::IntArrayRef shape, const char* name, bool dense = true) {
+  TORCH_CHECK(x.is_cuda() && x.device() == like.device() && x.scalar_type() == type &&
+              x.sizes() == shape && (!dense || x.is_contiguous()),
+              "KDA step fold: invalid ", name, " layout, dtype or device");
+}
+
+void aligned(const Tensor& t, int bytes) {
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % bytes == 0,
+              "misaligned tensor in KDA step fold");
+}
+
+IndexArg index_arg(const Tensor& t, const Tensor& like, int64_t n) {
+  TORCH_CHECK(t.device() == like.device() && t.dim() == 1 && t.numel() == n &&
+              t.stride(0) > 0 && (t.scalar_type() == at::kInt || t.scalar_type() == at::kLong),
+              "expected a device int32/int64 index vector");
+  return {t.data_ptr(), t.scalar_type() == at::kLong, t.stride(0)};
+}
+
+step::State counts(const Tensor& pending, int64_t length) {
+  TORCH_CHECK(pending.is_cuda() && pending.is_contiguous() && pending.scalar_type() == at::kInt &&
+              (pending.dim() == 2 || pending.dim() == 3), "pending must be int32 [layers?,slots,heads]");
+  const auto layers = pending.dim() == 2 ? 1 : pending.size(0);
+  const auto slots = pending.size(-2), heads = pending.size(-1);
+  TORCH_CHECK(layers > 0 && layers <= 65535 && slots > 0 && slots <= INT32_MAX &&
+              heads > 0 && heads <= 65535 && layers * heads <= INT32_MAX &&
+              length >= 2 && length <= 32, "invalid KDA step fold size");
+  step::State s{};
+  s.pending = pending.data_ptr<int>();
+  s.layers = int(layers);
+  s.slots = int(slots);
+  s.heads = int(heads);
+  s.length = int(length);
+  return s;
+}
+
+step::State records(const Tensor& h, const Tensor& d, const Tensor& k, const Tensor& g,
+                    const Tensor& pending) {
+  TORCH_CHECK(d.dim() == pending.dim()+2, "invalid D rank");
+  auto s = counts(pending, d.size(-2));
+  TORCH_CHECK(h.dim() == pending.dim() + 2 && h.size(-4) > 0 && h.size(-4) <= INT32_MAX,
+              "invalid KDA step fold H rank or slot count");
+  s.h_slots = int(h.size(-4));
+  auto prefix = pending.sizes().vec();
+  auto shape = [&](int rows, int cols) {
+    auto x = prefix;
+    x.push_back(rows);
+    x.push_back(cols);
+    return x;
+  };
+  auto h_prefix = prefix;
+  h_prefix[h_prefix.size()-2] = s.h_slots;
+  h_prefix.push_back(128);
+  h_prefix.push_back(64);
+  const auto type = h.scalar_type();
+  TORCH_CHECK(type == at::kBFloat16 || type == at::kFloat,
+              "KDA step fold: H must be BF16 or FP32");
+  s.dtype = type == at::kFloat ? pla::kda_mtp::StateDType::kFloat32
+                              : pla::kda_mtp::StateDType::kBFloat16;
+  check(h, pending, type, h_prefix, "H", false);
+  // H may be a strided view of a shared cache pool: only the inner
+  // [heads, V, K] block must be tightly k_last contiguous; the slot
+  // and layer strides are passed through to the kernel.
+  const int64_t vk = h.size(-2) * h.size(-1);
+  TORCH_CHECK(h.stride(-1) == 1 && h.stride(-2) == h.size(-1) &&
+              h.stride(-3) == vk, "KDA step fold: H inner [heads,V,K] must be k_last contiguous");
+  s.h_slot_stride = h.stride(-4);
+  s.h_layer_stride = h.dim() >= 5 ? h.stride(-5) : 0;
+  const int64_t vec = 16 / h.element_size();
+  TORCH_CHECK(s.h_slot_stride % vec == 0 && s.h_layer_stride % vec == 0,
+              "KDA step fold: H slot/layer strides must be 16B-aligned");
+  check(d, pending, at::kFloat, shape(s.length,128), "D");
+  check(k, pending, at::kFloat, shape(s.length,64), "K");
+  check(g, pending, at::kFloat, shape(s.length,64), "log gate");
+  aligned(h,16);
+  aligned(d,16);
+  at::assert_no_overlap(h,d);
+  at::assert_no_overlap(h,k);
+  at::assert_no_overlap(h,g);
+  at::assert_no_overlap(k,g);
+  at::assert_no_overlap(d,k);
+  at::assert_no_overlap(d,g);
+  s.h = h.data_ptr();
+  s.d = d.data_ptr<float>();
+  s.key = k.data_ptr<float>();
+  s.log_g = g.data_ptr<float>();
+  return s;
+}
+
+void verify(const Tensor& x, const Tensor& g, const Tensor& beta, const Tensor& w,
+            const Tensor& al, const Tensor& dt, const Tensor& conv, const Tensor& h,
+            const Tensor& d, const Tensor& k, const Tensor& log_g, const Tensor& pending,
+            const Tensor& win, const Tensor& slots, const Tensor& record, const Tensor& scratch, const Tensor& cu,
+            const Tensor& out, double bound, const std::optional<Tensor>& gate,
+            const std::optional<Tensor>& nw, std::optional<double> eps) {
+  TORCH_CHECK(x.is_cuda() && x.dim() == 2 && pending.dim() == 2, "expected single-layer KDA inputs");
+  c10::cuda::CUDAGuard guard(x.device());
+  require_tc02();
+  step::Verify p{};
+  p.state = records(h,d,k,log_g,pending);
+  const int64_t n = slots.numel(), tokens = x.size(0), heads = p.state.heads, width = heads * 256;
+  TORCH_CHECK(pending.device() == x.device() && n > 0 && n <= 65535 &&
+              tokens % n == 0 && tokens / n >= 2 && tokens / n <= 8 &&
+              tokens / n <= p.state.length, "expected 2..8 dense tokens per sequence");
+  const int steps = int(tokens/n);
+  TORCH_CHECK(std::isfinite(bound) && std::isfinite(float(bound)) && bound < 0,
+              "expected negative finite lower_bound");
+  auto rows = [&](const Tensor& v, int64_t cols, const char* name) {
+    check(v,x,at::kBFloat16,{tokens,cols},name,false);
+    TORCH_CHECK(v.stride(1) == 1 && v.stride(0) >= cols, "invalid token strides");
+    return v.stride(0);
+  };
+  p.xs = rows(x,width,"mixed_qkv");
+  p.gs = rows(g,heads*64,"g");
+  p.bs = rows(beta,heads,"beta");
+  check(w,x,at::kFloat,{width,4},"conv_weight");
+  check(al,x,at::kFloat,{heads},"A_log");
+  check(dt,x,at::kFloat,{heads*64},"dt_bias");
+  check(conv,x,at::kBFloat16,{p.state.slots,3,width},"conv_state");
+  check(out,x,at::kBFloat16,{1,tokens,heads,128},"out");
+  TORCH_CHECK(win.dim() == 4 && win.size(0) > 0 && win.size(0) <= INT32_MAX &&
+              win.size(1) >= steps && win.size(1) <= 32, "invalid conv scratch");
+  check(win,x,at::kBFloat16,{win.size(0),win.size(1),3,width},"window",false);
+  p.wt = win.stride(1);
+  p.ws = win.stride(0);
+  TORCH_CHECK(win.stride(3) == 1 && win.stride(2) == width &&
+              (p.wt == width || p.wt >= 3*width) &&
+              p.ws >= (win.size(1)-1)*p.wt + 3*width &&
+              (p.ws % 2 == 0) && (p.wt % 2 == 0), "invalid window strides");
+  aligned(conv,4);
+  aligned(win,4);
+  aligned(w,16);
+  aligned(out,4);
+  at::assert_no_overlap(h,out);
+  at::assert_no_overlap(conv,win);
+  at::assert_no_overlap(x,out);
+  p.idx = index_arg(slots,x,n);
+  p.record = index_arg(record,x,n);
+  p.scratch = index_arg(scratch,x,n);
+  p.cu = index_arg(cu,x,n+1);
+  p.batch = int(n);
+  p.scratch_rows = int(win.size(0));
+  p.lower_bound = float(bound);
+  p.x=x.data_ptr(); p.gate=g.data_ptr(); p.beta=beta.data_ptr();
+  p.w=w.data_ptr<float>(); p.al=al.data_ptr<float>(); p.dt=dt.data_ptr<float>();
+  p.conv=conv.data_ptr(); p.win=win.data_ptr(); p.o=out.data_ptr();
+  TORCH_CHECK(gate.has_value() == nw.has_value() && gate.has_value() == eps.has_value(),
+              "norm requires gate, weight and eps together");
+  if (gate) {
+    p.ns = rows(*gate,heads*128,"onorm_gate");
+    check(*nw,x,at::kFloat,{128},"onorm_weight");
+    TORCH_CHECK(std::isfinite(float(*eps)) && *eps > 0, "invalid RMS epsilon");
+    p.norm=gate->data_ptr(); p.nw=nw->data_ptr<float>(); p.eps=float(*eps);
+  }
+  step::verify(p,steps,pla::current_stream());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void commit(const Tensor& pending, const Tensor& slots, const Tensor& lens, int64_t steps) {
+  auto s = counts(pending,steps);
+  c10::cuda::CUDAGuard guard(pending.device());
+  require_tc02();
+  const auto n = slots.numel();
+  TORCH_CHECK(n <= 65535 && steps <= 8, "invalid step metadata");
+  step::commit(s,index_arg(slots,pending,n),index_arg(lens,pending,n),int(n),pla::current_stream());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void materialize(const Tensor& h,const Tensor& d,const Tensor& k,const Tensor& g,
+                 const Tensor& pending,const Tensor& slots,const Tensor& record) {
+  auto s = records(h,d,k,g,pending);
+  c10::cuda::CUDAGuard guard(pending.device());
+  require_tc02();
+  const auto n = slots.numel();
+  TORCH_CHECK(n <= 65535, "too many slots");
+  step::flush(s,index_arg(slots,pending,n),index_arg(record,pending,n),int(n),pla::current_stream());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+}  // namespace
+
+void register_kda_step_fold(pybind11::module_& m) {
+  m.def("kda_step_fold_verify", &verify);
+  m.def("kda_step_fold_commit", &commit);
+  m.def("kda_step_fold_materialize", &materialize);
+}

@@ -1,0 +1,699 @@
+/*
+ * Copyright (c) 2022-2026 T-Head (Shanghai) Semiconductor Co., Ltd.
+ * All rights reserved.
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice, this
+ * list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+ * and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ * contributors may be used to endorse or promote products derived from
+ * this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+#include "kda_step_fold.h"
+#include <hggc_bf16.h>
+#if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 150
+#include <hggc_mma.h>
+#include <cmath>
+#include <type_traits>
+#define DEV __device__ __forceinline__
+namespace pla::kda_mtp::step {
+namespace {
+using BF = __ppu_bfloat16;
+constexpr int K=64,V=128;
+constexpr float L2_EPS=1e-6f;
+__device__ __forceinline__ float ppu_sigmoid(float x) {
+#if defined(__HGGC_ARCH__)
+  return __ppu_sgmdf(x);
+#else
+  return 1.0f / (1.0f + __expf(-x));
+#endif
+}
+__device__ __forceinline__ float ppu_silu(float x) { return x * ppu_sigmoid(x); }
+
+// A finite A_log may overflow expf. The mathematical product is still zero
+// when the gate sum is zero; avoid forming inf * 0 before the sigmoid.
+__device__ __forceinline__ float gate_product(float exp_a, float gate_sum) {
+  return gate_sum == 0.f ? 0.f : exp_a * gate_sum;
+}
+__device__ __forceinline__ float bfly_add(float x, int width) {
+  for (int off = width >> 1; off >= 1; off >>= 1)
+    x += __shfl_xor_sync(0xffffffffu, x, off, 32);
+  return x;
+}
+__device__ __forceinline__ float onorm_value(const OnormArgs& onorm, long tok,
+                                             long channel, int v, float o,
+                                             float rms) {
+  const float gate = PLA_BF162FLOAT(
+      static_cast<const BF*>(onorm.gate)[tok * onorm.gate_stride + channel]);
+  return o * rms * onorm.weight[v] * ppu_sigmoid(gate);
+}
+// Butterfly transpose-reduce. On entry each lane holds N partials; every level
+// keeps one half of the live values, adds in the partner lane's copy of that
+// half and hands it the other half, so after log2(W) levels value g of a lane
+// holds the W-lane group sum of index g + (N/W) * (lane % W). N values cost
+// N - N/W shuffles instead of the N * log2(W) of one butterfly per value.
+template <int N, int O>
+__device__ __forceinline__ void transpose_step(float* v, int lane) {
+  if constexpr (O >= 1) {
+    const bool upper = (lane & O) != 0;
+#pragma unroll
+    for (int i = 0; i < N / 2; ++i) {
+      const float send = upper ? v[i] : v[i + N / 2];
+      const float keep = upper ? v[i + N / 2] : v[i];
+      v[i] = keep + __shfl_xor_sync(0xffffffffu, send, O, 32);
+    }
+    transpose_step<N / 2, O / 2>(v, lane);
+  }
+}
+
+// Sums each of the N values over aligned W-lane groups and passes every sum to
+// emit(index, sum) on exactly one lane of its group, using whichever of the
+// transpose-reduce and the per-value butterfly needs fewer shuffles.
+template <int N, int W, typename Emit>
+__device__ __forceinline__ void group_sums(const float (&in)[N], int lane, Emit emit) {
+  constexpr int LOG = W >= 32 ? 5 : W >= 16 ? 4 : W >= 8 ? 3 : W >= 4 ? 2 : W >= 2 ? 1 : 0;
+  constexpr int PAD = (N + W - 1) / W * W;
+  if constexpr (PAD - PAD / W < N * LOG) {
+    float v[PAD];
+#pragma unroll
+    for (int i = 0; i < PAD; ++i) v[i] = i < N ? in[i < N ? i : 0] : 0.f;
+    transpose_step<PAD, W / 2>(v, lane);
+#pragma unroll
+    for (int g = 0; g < PAD / W; ++g) {
+      const int idx = g + (PAD / W) * (lane % W);
+      if (idx < N) emit(idx, v[g]);
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+      const float s = bfly_add(in[i], W);
+      if (lane % W == 0) emit(i, s);
+    }
+  }
+}
+
+template <int STEPS>
+struct VerifySteps {
+  static constexpr int KK_OFF = 2 * STEPS;                         // [0,S) |q|^2, [S,2S) |k|^2
+  static constexpr int KQ_OFF = KK_OFF + STEPS * (STEPS - 1) / 2;  // L[t][p], p < t
+  static constexpr int SUMS = KQ_OFF + STEPS * (STEPS + 1) / 2;    // R[t][p], p <= t
+  static constexpr int BETA_OFF = SUMS;
+  static constexpr int TOTAL = BETA_OFF + STEPS;
+  __host__ __device__ static constexpr int kk(int t, int p) {
+    return KK_OFF + t * (t - 1) / 2 + p;
+  }
+  __host__ __device__ static constexpr int kq(int t, int p) {
+    return KQ_OFF + t * (t + 1) / 2 + p;
+  }
+};
+
+// Both checkpoint types accumulate accepted updates in FP32.
+struct __align__(128) FoldFP32 {
+  float d[8][V], k[8][K], decay[K];
+};
+using PA=awmma::fragment<awmma::matrix_a,16,16,16,BF,awmma::row_major>;
+using PB=awmma::fragment<awmma::matrix_b,16,16,16,BF,awmma::col_major>;
+using Acc=awmma::fragment<awmma::accumulator,16,16,16,float>;
+struct __align__(128) Projection { BF hi[16][64],lo[16][64]; };
+struct __align__(128) ProjectionFP32 { float qw[16][K]; };
+
+// Precompute the K suffix products for the accepted prefix only.
+DEV void prep(FoldFP32& p, const State& b, long base, int a, int c) {
+  float suffix = 1.f;
+#pragma unroll
+  for (int t = 7; t >= 0; --t) {
+    if (t < a) {
+      const long off = (base + t) * K + c;
+      reinterpret_cast<float2*>(p.d[t])[c] = reinterpret_cast<const float2*>(b.d)[off];
+      p.k[t][c] = b.key[off] * suffix;
+      suffix *= __expf(b.log_g[off]);
+    }
+  }
+  p.decay[c] = suffix;
+}
+
+DEV float4 unpack_state(uint2 raw) {
+  __ppu_bfloat162 pairs[2];
+  __builtin_memcpy(pairs, &raw, sizeof(raw));
+  const float2 xy = PLA_BF1622FLOAT2(pairs[0]);
+  const float2 zw = PLA_BF1622FLOAT2(pairs[1]);
+  return make_float4(xy.x, xy.y, zw.x, zw.y);
+}
+
+DEV uint2 pack_state(float4 h) {
+  const __ppu_bfloat162 pairs[2] = {PLA_FLOAT22BF162_RN(make_float2(h.x, h.y)),
+                                   PLA_FLOAT22BF162_RN(make_float2(h.z, h.w))};
+  uint2 raw;
+  __builtin_memcpy(&raw, pairs, sizeof(raw));
+  return raw;
+}
+
+// Four adjacent lanes cover a K=64 row. A thread holds 4 V rows,
+// each with four float4 fragments, through Fold and both projections.
+template<class StateT>
+struct StateRows {
+  static constexpr bool bf16 = std::is_same_v<StateT, BF>;
+  static constexpr int Lanes = 4;
+  // A 16-byte transaction carries two float4 fragments for BF16 H.
+  static constexpr int Pack = 16 / (4 * sizeof(StateT));
+  DEV static int column(int lane, int j) {
+    return ((j / Pack * Lanes + lane) * Pack + j % Pack) * 4;
+  }
+  static constexpr int Stride = 128 / Lanes;
+  static constexpr int Rows = V / Stride;
+  static constexpr int Parts = K / (4 * Lanes);
+  using Fragment = std::conditional_t<bf16, uint2, float4>;
+  Fragment x[Rows][Parts];
+
+  DEV void load_and_fold(StateT* state, const FoldFP32& hist, int a) {
+    const int row = threadIdx.x / Lanes, lane = threadIdx.x % Lanes;
+    using Vec = std::conditional_t<bf16, uint4, float4>;
+    auto* ptr = reinterpret_cast<Vec*>(state) + row * (K / (4 * Pack)) + lane;
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+      for (int j = 0; j < Parts; j += Pack) {
+        const Vec raw = ptr[r * Stride * (K / (4 * Pack)) + j / Pack * Lanes];
+        if constexpr (bf16) {
+          x[r][j] = make_uint2(raw.x, raw.y);
+          x[r][j + 1] = make_uint2(raw.z, raw.w);
+        } else {
+          x[r][j] = raw;
+        }
+      }
+    }
+    if (!a) return;
+    float4 h[Rows][Parts];
+
+#pragma unroll
+    for (int j = 0; j < Parts; ++j) {
+      const float4 decay = state_load4(hist.decay + column(lane, j));
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) {
+        if constexpr (bf16) h[r][j] = unpack_state(x[r][j]);
+        else h[r][j] = x[r][j];
+        h[r][j].x *= decay.x;
+        h[r][j].y *= decay.y;
+        h[r][j].z *= decay.z;
+        h[r][j].w *= decay.w;
+      }
+    }
+    // The previous window can be longer than the current one.
+#pragma unroll 1
+    for (int t = 0; t < a; ++t) {
+#pragma unroll
+      for (int j = 0; j < Parts; ++j) {
+        const float4 k = state_load4(hist.k[t] + column(lane, j));
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+          const float d = hist.d[t][row + r * Stride];
+          h[r][j].x = fmaf(d, k.x, h[r][j].x);
+          h[r][j].y = fmaf(d, k.y, h[r][j].y);
+          h[r][j].z = fmaf(d, k.z, h[r][j].z);
+          h[r][j].w = fmaf(d, k.w, h[r][j].w);
+        }
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+      for (int j = 0; j < Parts; j += Pack) {
+        Vec* dst = ptr + r * Stride * (K / (4 * Pack)) + j / Pack * Lanes;
+        if constexpr (bf16) {
+          // MMA and the stored checkpoint consume the same rounded bits.
+          const uint2 first = pack_state(h[r][j]);
+          const uint2 second = pack_state(h[r][j + 1]);
+          x[r][j] = first;
+          x[r][j + 1] = second;
+          __stcg(dst, make_uint4(first.x, first.y, second.x, second.y));
+        } else {
+          x[r][j] = h[r][j];
+          __stcg(dst, x[r][j]);
+        }
+      }
+    }
+  }
+};
+
+template<int S> struct __align__(128) Front {
+  float bias[S][128];
+};
+template<int S> struct __align__(128) Solved {
+  float U[S][128];
+};
+
+// The four lanes in a row each own two contiguous 8-element vectors.
+// Permute the coefficients once to match the register order of operand A.
+// Each K16 tile contains a pair from each lane, followed by its second pair.
+DEV int mma_column(int k) {
+  const int lane = (k / 8) % 4;
+  const int part = 2 * (k / 32) + (k / 4) % 2;
+  return 16 * part + 8 * ((k / 2) % 2) + 2 * lane + k % 2;
+}
+
+template<int S, class StateT> struct __align__(128) Packed {
+  FoldFP32 hist;
+  std::conditional_t<std::is_same_v<StateT, BF>, Projection, ProjectionFP32> coeff;
+  Solved<S> sol;
+};
+
+// Warps 2 and 3 write pairs of unmodified BF16 values while warps 0 and 1
+// compute the convolution. Each lane owns one Q or K pair and one V pair.
+template<int S>
+DEV void save_window(const Verify& in, int H, int record, int scratch, int bos) {
+  const int pitch = H * (2 * K + V);
+  const int p = threadIdx.x - 64, h = blockIdx.x;
+  const auto* conv = static_cast<const BF*>(in.conv) + (long)record * 3 * pitch;
+  const auto* input = static_cast<const BF*>(in.x) + (long)bos * in.xs;
+  auto* window = static_cast<BF*>(in.win) + (long)scratch * in.ws;
+  const int offset[2] = {(p / 32) * H * K + h * K + (p % 32) * 2,
+                         2 * H * K + h * V + p * 2};
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int ch = offset[i];
+    uint32_t x0 = *reinterpret_cast<const uint32_t*>(conv + pitch + ch);
+    uint32_t x1 = *reinterpret_cast<const uint32_t*>(conv + 2 * pitch + ch);
+#pragma unroll
+    for (int t = 0; t < S; ++t) {
+      const uint32_t x2 = *reinterpret_cast<const uint32_t*>(input + t * in.xs + ch);
+      auto* dst = window + t * in.wt + ch;
+      // Sliding windows overlap by two rows. Write those rows only once.
+      if (t == 0 || in.wt != pitch) {
+        __stcg(reinterpret_cast<uint32_t*>(dst), x0);
+        __stcg(reinterpret_cast<uint32_t*>(dst + pitch), x1);
+      }
+      __stcg(reinterpret_cast<uint32_t*>(dst + 2 * pitch), x2);
+      x0 = x1;
+      x1 = x2;
+    }
+  }
+}
+
+// Warps 0 and 1 prepare the current window. Warps 2 and 3 read
+// previous records before the first barrier allows in-place updates.
+template<int S, class StateT>
+DEV void front(const Verify& in,int H,int L,int record,int scratch,int bos,
+               Front<S>& f,Packed<S, StateT>& work,int a) {
+  using Layout = VerifySteps<S>;
+  const long z=H*64L;
+  const BF *x_q=static_cast<const BF*>(in.x), *x_k=x_q+z, *x_v=x_q+2*z;
+  const auto w_q=in.w, w_k=in.w+z*4, w_v=in.w+z*8;
+  const BF *cs_q=static_cast<const BF*>(in.conv), *cs_k=cs_q+z, *cs_v=cs_q+2*z;
+  const BF *g_in=static_cast<const BF*>(in.gate), *beta_in=static_cast<const BF*>(in.beta);
+  const auto a_log=in.al,dt_bias=in.dt;
+  const float scale=.125f, lower_bound=in.lower_bound;
+  auto &value_bias=f.bias;
+  __shared__ float partial[2][Layout::SUMS], total[Layout::TOTAL];
+  float q[S],k[S],d[S],log_g[S]; float2 v[S];
+  const int tid=threadIdx.x,lane=tid&31, warp=tid>>5;
+  const long stripe = in.xs;
+  const int h=blockIdx.x;
+  const long base=((long)record*H+h)*L;
+  const long rec_off=base*K+tid;
+  if (tid >= 64) {
+    if (a) prep(work.hist, in.state, base, a, tid - 64);
+    save_window<S>(in, H, record, scratch, bos);
+  } else {
+    using Pair = __ppu_bfloat162;
+    const int kc = h * K + tid, vc = 2 * kc, pitch = H * (2 * K + V);
+    const auto load_pair = [](const BF* p) {
+      return PLA_BF1622FLOAT2(*reinterpret_cast<const Pair*>(p));
+    };
+    const float4 wq = reinterpret_cast<const float4*>(w_q)[kc];
+    const float4 wk = reinterpret_cast<const float4*>(w_k)[kc];
+    const float4 w0 = reinterpret_cast<const float4*>(w_v)[vc];
+    const float4 w1 = reinterpret_cast<const float4*>(w_v)[vc + 1];
+    const float bias = dt_bias[kc], alpha = __expf(a_log[h]);
+    // Apply the request offset once. Token strides are in BF16 elements.
+    const auto input = [bos](const BF* ptr, long step) {
+      return ptr + (long)bos * step;
+    };
+    x_q = input(x_q, stripe);
+    x_k = input(x_k, stripe);
+    x_v = input(x_v, stripe);
+    g_in = input(g_in, in.gs);
+    const long history = (long)record * 3 * pitch;
+    float cq[3], ck[3];
+    float2 cv[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+      cq[j] = PLA_BF162FLOAT(cs_q[history + j * pitch + kc]);
+      ck[j] = PLA_BF162FLOAT(cs_k[history + j * pitch + kc]);
+      cv[j] = load_pair(cs_v + history + j * pitch + vc);
+    }
+    const auto conv = [](float x, float a, float b, float c, float4 w) {
+      float y = x * w.w;
+      y += a * w.x;
+      y += b * w.y;
+      y += c * w.z;
+      return ppu_silu(y);
+    };
+#pragma unroll
+    for (int t = 0; t < S; ++t) {
+      const float qa = PLA_BF162FLOAT(x_q[t * stripe + kc]);
+      const float ka = PLA_BF162FLOAT(x_k[t * stripe + kc]);
+      const float2 va = load_pair(x_v + t * stripe + vc);
+      const float g = PLA_BF162FLOAT(g_in[t * in.gs + kc]);
+      const float gate = lower_bound * ppu_sigmoid(gate_product(alpha, g + bias));
+      d[t] = __expf(gate);
+      q[t] = conv(qa, cq[0], cq[1], cq[2], wq);
+      k[t] = conv(ka, ck[0], ck[1], ck[2], wk);
+      v[t] = make_float2(conv(va.x, cv[0].x, cv[1].x, cv[2].x, w0),
+                         conv(va.y, cv[0].y, cv[1].y, cv[2].y, w1));
+      cq[0] = cq[1]; cq[1] = cq[2]; cq[2] = qa;
+      ck[0] = ck[1]; ck[1] = ck[2]; ck[2] = ka;
+      cv[0] = cv[1]; cv[1] = cv[2]; cv[2] = va;
+      // The first CTA barrier protects the previous step's in-place log gates.
+      log_g[t]=gate;
+    }
+    if (tid < S) {
+      const float beta = ppu_sigmoid(PLA_BF162FLOAT(beta_in[(long)(bos + tid) * in.bs + h]));
+      total[Layout::BETA_OFF + tid] = beta;
+    }
+
+    // Reduce the two norms and the K/K and K/Q triangles together.
+    float terms[Layout::SUMS];
+#pragma unroll
+    for (int t = 0; t < S; ++t) {
+      terms[t] = q[t] * q[t];
+      terms[S + t] = k[t] * k[t];
+      float decay = 1.f;
+#pragma unroll
+      for (int p = t; p >= 0; --p) {
+        if (p < t) decay *= d[p + 1];
+        const float kd = k[p] * decay;
+        if (p < t) terms[Layout::kk(t, p)] = kd * k[t];
+        terms[Layout::kq(t, p)] = kd * q[t];
+      }
+    }
+    group_sums<Layout::SUMS, 32>(terms, lane, [&](int i, float x) { partial[warp][i] = x; });
+  }
+  __syncthreads();
+  if (tid<64) {
+#pragma unroll
+    for(int t=0;t<S;++t) in.state.log_g[rec_off+t*K]=log_g[t];
+  }
+  // Assign one entry per lane, keeping whole warps active for the shuffles.
+  static_assert(Layout::SUMS <= 128);
+  if (warp * 32 < Layout::SUMS) {
+    const float inv = lane < 2 * S ? rsqrtf(partial[0][lane] + partial[1][lane] + L2_EPS)
+                                       * (lane < S ? scale : 1.f) : 0.f;
+    const bool is_q = tid >= Layout::KQ_OFF;
+    const int i = tid - (is_q ? Layout::KQ_OFF : Layout::KK_OFF);
+    const int row = (i >= 1) + (i >= 3) + (i >= 6) + (i >= 10) + (i >= 15) +
+                    (i >= 21) + (i >= 28);
+    const int col = i < 0 ? 0 : i - row * (row + 1) / 2;
+    const float kp = __shfl_sync(0xffffffffu, inv, (S + col) & 31, 32);
+    const float qt = __shfl_sync(0xffffffffu, inv, is_q ? row : S + row + 1, 32);
+    if (tid < Layout::SUMS)
+      total[tid] = tid < 2 * S ? inv : (partial[0][tid] + partial[1][tid]) * kp * qt;
+  }
+  __syncthreads();
+  if(tid<64){
+    if constexpr (std::is_same_v<StateT, BF>) {
+#pragma unroll
+      for(int t=S;t<8;t++){
+        work.coeff.hi[t][tid]=work.coeff.lo[t][tid]=BF(0.f);
+        work.coeff.hi[8+t][tid]=work.coeff.lo[8+t][tid]=BF(0.f);
+      }
+    }
+    // Once the triangles are complete k and v can hold the solved updates.
+    float cum = 1.f;
+#pragma unroll
+    for (int t = 0; t < S; ++t) {
+      cum *= d[t];
+      float uk = cum * k[t] * total[S + t];
+      float2 uv = v[t];
+#pragma unroll
+      for (int p = 0; p < t; ++p) {
+        const float l = total[Layout::kk(t, p)];
+        uk = fmaf(-l, k[p], uk);
+        uv.x = fmaf(-l, v[p].x, uv.x);
+        uv.y = fmaf(-l, v[p].y, uv.y);
+      }
+      const float beta = total[Layout::BETA_OFF + t];
+      in.state.key[rec_off+t*K]=k[t]*total[S+t];
+      k[t] = uk * beta;
+      v[t] = make_float2(uv.x * beta, uv.y * beta);
+      float pq = cum * q[t] * total[t];
+      float2 pv = make_float2(0.f, 0.f);
+#pragma unroll
+      for (int p = 0; p <= t; ++p) {
+        const float r = total[Layout::kq(t, p)];
+        pq = fmaf(-r, k[p], pq);
+        pv.x = fmaf(r, v[p].x, pv.x);
+        pv.y = fmaf(r, v[p].y, pv.y);
+      }
+      reinterpret_cast<float2*>(work.sol.U[t])[tid]=v[t];
+      if constexpr (std::is_same_v<StateT, BF>) {
+        const int col = mma_column(tid);
+        const BF hiq = BF(pq), hiw = BF(k[t]);
+        work.coeff.hi[t][col]=hiq;
+        work.coeff.lo[t][col]=BF(pq-PLA_BF162FLOAT(hiq));
+        work.coeff.hi[t+8][col]=hiw;
+        work.coeff.lo[t+8][col]=BF(k[t]-PLA_BF162FLOAT(hiw));
+      } else {
+        work.coeff.qw[t][tid] = pq;
+        work.coeff.qw[S+t][tid] = k[t];
+      }
+      reinterpret_cast<float2*>(value_bias[t])[tid] = pv;
+    }
+  }
+}
+template<int S>
+DEV void finish(const Verify &in,int H,int h,int bos,Front<S>& f,int norm){
+  const int tid=threadIdx.x,lane=tid&31,warp=tid>>5;
+  auto out=static_cast<BF*>(in.o);
+  auto &result=f.bias;
+  const int vc=h*128+tid*2;
+  const auto store_pair = [](BF* p,float2 v){
+    *reinterpret_cast<__ppu_bfloat162*>(p)=PLA_FLOAT22BF162_RN(v);
+  };
+  if(norm) {
+    OnormArgs onorm{in.norm,in.nw,nullptr,in.ns,in.eps};
+    const int i = lane * 4, ch = h * V + i;
+#pragma unroll
+    for (int t = warp; t < S; t += blockDim.x/32) {
+      const long tok = bos + t;
+      const float4 o = reinterpret_cast<const float4*>(result[t])[lane];
+      const float rms = rsqrtf(bfly_add(o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w, 32) *
+                               (1.f / V) + onorm.eps);
+      BF* dst = out + tok * H * V + ch;
+      store_pair(dst, make_float2(onorm_value(onorm, tok, ch, i, o.x, rms),
+                                  onorm_value(onorm, tok, ch + 1, i + 1, o.y, rms)));
+      store_pair(dst + 2, make_float2(onorm_value(onorm, tok, ch + 2, i + 2, o.z, rms),
+                                      onorm_value(onorm, tok, ch + 3, i + 3, o.w, rms)));
+    }
+  } else if(tid<64) {
+#pragma unroll
+    for (int t = 0; t < S; ++t)
+      store_pair(out + (long)(bos + t) * H * V + vc, reinterpret_cast<const float2*>(result[t])[tid]);
+  }
+}
+
+// Two 16-row projections per warp. Adjacent register pairs correspond
+// to rows separated by Stride in H. No shared-memory copy of H is needed.
+template<int S>
+DEV void project(const StateRows<BF>& rows, Projection& p, Front<S>& f, Solved<S>& sol) {
+  using Tile = StateRows<BF>;
+  static_assert(Tile::Lanes == 4 && Tile::Rows == 4 && Tile::Parts == 4);
+  const int lane = threadIdx.x & 31;
+  Acc acc[2];
+  awmma::fill_fragment(acc[0], 0.f);
+  awmma::fill_fragment(acc[1], 0.f);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    PB high, low;
+    awmma::load_matrix_sync(high, &p.hi[0][16*j], K);
+    awmma::load_matrix_sync(low, &p.lo[0][16*j], K);
+#pragma unroll
+    for (int g = 0; g < 2; ++g) {
+      PA state;
+      const uint2 x = rows.x[2*g][j], y = rows.x[2*g+1][j];
+      // m16n16k16 A fragments interleave the two V rows by BF16 pairs.
+      const uint4 raw = make_uint4(x.x, y.x, x.y, y.y);
+      static_assert(sizeof(state.x) == sizeof(raw));
+      __builtin_memcpy(state.x, &raw, sizeof(raw));
+      awmma::mma_sync(acc[g], state, high, acc[g]);
+      awmma::mma_sync(acc[g], state, low, acc[g]);
+    }
+  }
+#pragma unroll
+  for (int g = 0; g < 2; ++g) {
+    const Acc& v = acc[g];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int r = threadIdx.x / Tile::Lanes + Tile::Stride * (2*g + (i & 1));
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const int t = 2 * (lane & 3) + j;
+        if (t < S) {
+          if (i < 2) f.bias[t][r] += v.x[2*i+j];
+          else sol.U[t][r] -= v.x[2*i+j];
+        }
+      }
+    }
+  }
+}
+
+// Keep only two rows of S accumulators live. Qeff and W reuse the
+// same FP32 fragments but feed different updates: O += H Qeff, D -= H W.
+template<int S>
+DEV void project(const StateRows<float>& state, const ProjectionFP32& p, Front<S>& f,
+                 Solved<S>& sol) {
+  using Tile = StateRows<float>;
+  constexpr int W = Tile::Lanes, R = 2;
+  const int lane = threadIdx.x & 31, row = threadIdx.x / W;
+#pragma unroll
+  for (int off = 0; off < Tile::Rows; off += R) {
+#pragma unroll
+    for (int side = 0; side < 2; ++side) {
+      float sums[R][S] = {};
+#pragma unroll
+      for (int j = 0; j < Tile::Parts; ++j) {
+        const int col = Tile::column(lane % W, j);
+#pragma unroll
+        for (int t = 0; t < S; ++t) {
+          const float4 v = state_load4(p.qw[side * S + t] + col);
+#pragma unroll
+          for (int r = 0; r < R; ++r) {
+            const float4 h = state.x[off + r][j];
+            sums[r][t] = fmaf(h.x, v.x, sums[r][t]);
+            sums[r][t] = fmaf(h.y, v.y, sums[r][t]);
+            sums[r][t] = fmaf(h.z, v.z, sums[r][t]);
+            sums[r][t] = fmaf(h.w, v.w, sums[r][t]);
+          }
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+        const int v = row + (off + r) * Tile::Stride;
+        group_sums<S, W>(sums[r], lane, [&](int t, float value) {
+          if (side == 0) f.bias[t][v] += value;
+          else sol.U[t][v] -= value;
+        });
+      }
+    }
+  }
+}
+
+// Each request owns one state slot. No other CTA writes its (slot, head).
+template<int S, class StateT>
+__global__ __launch_bounds__(128) void kda_k64_step_fold_verify(Verify in) {
+  const int tid=threadIdx.x,lane=tid&31,h=blockIdx.x,n=blockIdx.y,warp=tid>>5;
+  const int H=in.state.heads, L=in.state.length;
+  const int slot=checked_index(in.idx,n),record=checked_index(in.record,n),scratch=checked_index(in.scratch,n);
+  const int bos=n*S;
+  if(unsigned(slot)>=in.state.h_slots || unsigned(record)>=in.state.slots || unsigned(scratch)>=in.scratch_rows ||
+     checked_index(in.cu,n)!=bos || checked_index(in.cu,n+1)!=bos+S){
+    for(int t=0;t<S;t++)static_cast<BF*>(in.o)[((long)(bos+t)*H+h)*V+tid]=BF(0.f);
+    return;
+  }
+  const long rec_row=(long)record*H+h, base=rec_row*L;
+  __shared__ int count;
+  if(!tid) count=atomicExch(in.state.pending+rec_row,0);
+  __syncthreads();
+  const int a=count>=0 && count<=8 && count<=L ? count : 0;
+  auto* state = static_cast<StateT*>(in.state.h) + long(slot)*in.state.h_slot_stride + long(h)*V*K;
+  __shared__ Front<S> f;
+  __shared__ Packed<S, StateT> work;
+  front(in,H,L,record,scratch,bos,f,work,a);
+  // Delay the state loads until the triangular solve has released its
+  // temporaries. Only projection requires coefficients from other warps.
+  StateRows<StateT> rows;
+  rows.load_and_fold(state, work.hist, a);
+  __syncthreads();
+  project<S>(rows, work.coeff, f, work.sol);
+  __syncthreads();
+#pragma unroll
+  for(int t=warp;t<S;t+=4)
+    reinterpret_cast<float4*>(in.state.d+(base+t)*V)[lane]=reinterpret_cast<const float4*>(work.sol.U[t])[lane];
+  finish(in,H,h,bos,f,in.norm!=nullptr);
+}
+
+// A small metadata launch publishes the accepted prefix for all layers.
+__global__ void publish(State s, IndexArg slots, IndexArg lens, int max_steps) {
+  const int slot = checked_index(slots, blockIdx.x);
+  if (unsigned(slot) >= s.slots) return;
+  const int a = checked_index(lens, blockIdx.x);
+  for (int i = threadIdx.x; i < s.layers * s.heads; i += blockDim.x) {
+    const long row = (long(i / s.heads) * s.slots + slot) * s.heads + i % s.heads;
+    s.pending[row] = unsigned(a) <= max_steps ? a : 0;
+  }
+}
+
+// For reads without another VERIFY. Atomic consumption makes repeated indices
+// safe and a second materialization a no-op.
+template<class StateT>
+__global__ __launch_bounds__(128) void materialize(State s, IndexArg slots, IndexArg records) {
+  const int n = blockIdx.y, head = blockIdx.x, layer = blockIdx.z;
+  const int slot = checked_index(slots, n);
+  const int record = checked_index(records, n);
+  if (unsigned(slot) >= s.h_slots || unsigned(record) >= s.slots) return;
+  const long rec_row = (long(layer) * s.slots + record) * s.heads + head;
+  const int tid = threadIdx.x;
+  __shared__ int count;
+  if (!tid) count = atomicExch(s.pending + rec_row, 0);
+  __syncthreads();
+  const int a = count;
+  if (a <= 0 || a > 8 || a > s.length) return;
+  __shared__ FoldFP32 hist;
+  auto* state = static_cast<StateT*>(s.h) + long(layer)*s.h_layer_stride
+                + long(slot)*s.h_slot_stride + long(head)*V*K;
+  if (tid < 64) prep(hist, s, rec_row * s.length, a, tid);
+  __syncthreads();
+  StateRows<StateT> rows;
+  rows.load_and_fold(state, hist, a);
+}
+
+template<class StateT>
+void launch_verify(Verify in, int steps, hggcStream_t stream) {
+  const dim3 grid(in.state.heads, in.batch);
+#define RUN(T) case T: kda_k64_step_fold_verify<T, StateT><<<grid,128,0,stream>>>(in); break
+  switch (steps) {
+    RUN(2); RUN(3); RUN(4); RUN(5); RUN(6); RUN(7); RUN(8);
+  }
+#undef RUN
+}
+}  // namespace
+
+void verify(Verify in, int steps, hggcStream_t stream) {
+  if (in.state.dtype == StateDType::kFloat32) launch_verify<float>(in, steps, stream);
+  else launch_verify<BF>(in, steps, stream);
+}
+
+void commit(State s, IndexArg slots, IndexArg lens, int n, hggcStream_t stream) {
+  if (n) publish<<<n,128,0,stream>>>(s, slots, lens, s.length);
+}
+void flush(State s, IndexArg slots, IndexArg records, int n, hggcStream_t stream) {
+  if (!n) return;
+  const dim3 grid(s.heads, n, s.layers);
+  if (s.dtype == StateDType::kFloat32)
+    materialize<float><<<grid,128,0,stream>>>(s, slots, records);
+  else
+    materialize<BF><<<grid,128,0,stream>>>(s, slots, records);
+}
+}  // namespace pla::kda_mtp::step
+#undef DEV
+#endif

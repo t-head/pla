@@ -97,12 +97,15 @@ bool kda_try_fold_rollback(torch::Tensor, torch::Tensor, torch::Tensor, torch::T
                            std::optional<torch::Tensor>, torch::Tensor, torch::Tensor,
                            torch::Tensor, std::optional<torch::Tensor>);
 
+void register_kda_step_fold(pybind11::module_& m);
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     (void)pla::bypass::enabled();
     (void)pla::instrument::show_params();
 
 
   namespace py = pybind11;
+  register_kda_step_fold(m);
   m.def("try_fold_rollback", &kda_try_fold_rollback);
   m.def("verify_dspark", &kda_verify_dspark,
         "SGLang KDA MTP verify (fused_kda_decode_mtp_dspark), CACHE_RING mode; "
