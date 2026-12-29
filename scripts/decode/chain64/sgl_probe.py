@@ -44,7 +44,7 @@ from statistics import median
 import torch
 
 ENV = "PLA_KDA_CHAIN64_SGLANG_IMPL"
-NAMES = {"chain64": "kda_chain64_kernel", "fast": "kda_chain64_vllm_kernel"}
+NAMES = {"chain64": "kda_chain64_kernel", "fast": "kda_chain64_verify_kernel"}
 SENTINEL = -1234.0
 
 

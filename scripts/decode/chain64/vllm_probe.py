@@ -73,7 +73,7 @@ def capture(impl, pools, original, steps, loops):
                     if e.device_type == torch.autograd.DeviceType.CUDA and "kda_chain64" in e.name})
     tmax = next(t for t in (4, 8, 16) if steps <= t)
     want = "kda_chain64_kernel<" if impl == "chain64" else (
-        f"kda_chain64_vllm_kernel<{tmax},{int(impl == 'warp')},0>")
+        f"kda_chain64_verify_kernel<{tmax},{int(impl == 'warp')},0>")
     compact = [n.replace(" ", "").replace("(bool)", "").replace("(int)", "")
                .replace("true", "1").replace("false", "0") for n in names]
     if len(names) != 1 or want not in compact[0]:

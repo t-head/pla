@@ -37,6 +37,8 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <variant>
 
@@ -110,6 +112,40 @@ int k_last_verify_splits(int device, int batch, int heads, bool bf16_state) {
     return 2 * work <= 5 * capacity ? 8 : 4;
 }
 
+// Keep the existing launcher and environment switches for callers of both layouts.
+bool launch_kda_chain64_vllm_fast(const KdaChain64Args& args, hggcStream_t stream) {
+    if (args.update) return false;
+    const char* impl = std::getenv(args.sglang ? "PLA_KDA_CHAIN64_SGLANG_IMPL" : "PLA_KDA_CHAIN64_VLLM_IMPL");
+    const bool warp = impl && !std::strcmp(impl, "warp");
+    if (args.sglang) {
+        if (!impl || std::strcmp(impl, "fast") || !args.cache || !args.scratch ||
+            args.slot_pitch || args.accepted || args.cache_slots <= 0 ||
+            reinterpret_cast<uintptr_t>(args.cache) % 16 || args.cache_pitch % 4 || args.step_pitch % 4)
+            return false;
+    } else {
+        if (impl && (!std::strcmp(impl, "0") || !std::strcmp(impl, "chain64") ||
+                     !std::strcmp(impl, "ref"))) return false;
+        if ((!args.cu && !warp) || args.cache || args.scratch || args.slot_pitch <= 0 ||
+            args.columns < args.steps)
+            return false;
+    }
+    if (!args.bounded || !args.normalize || !args.fp32_dt || args.fp16 || args.bf16_state) {
+        return false;
+    }
+    if (args.batch <= 0 || args.batch > 32767 || args.heads <= 0 || args.heads > 65535 ||
+        args.steps <= 0 || args.steps > 16) {
+        return false;
+    }
+    if (!args.q || !args.k || !args.v || !args.gate || !args.beta || !args.dt || !args.a_log ||
+        !args.state || !args.out || !args.slots) {
+        return false;
+    }
+    if (reinterpret_cast<uintptr_t>(args.state) % 16 != 0 || (args.state_pitch % 4) != 0) {
+        return false;
+    }
+    launch_kda_chain64_verify(args, stream, warp);
+    return true;
+}
 
 }  // namespace pla
 

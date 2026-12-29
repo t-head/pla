@@ -180,14 +180,14 @@ def test_fast_matches_reference_and_chain64(monkeypatch, impl, sanity, B, column
     monkeypatch.setenv("PLA_KDA_CHAIN64_VLLM_IMPL", "chain64")
     names_base = _kernel_names(lambda: forward(**dict(args, initial_state_source=pool0.clone())))
     assert any("kda_chain64_kernel" in n for n in names_base)
-    assert not any("kda_chain64_vllm_kernel" in n for n in names_base)
+    assert not any("kda_chain64_verify_kernel" in n for n in names_base)
 
     monkeypatch.setenv("PLA_KDA_CHAIN64_VLLM_IMPL", impl)
     names_fast = _kernel_names(lambda: forward(**dict(args, initial_state_source=pool0.clone())))
     monkeypatch.delenv("PLA_KDA_CHAIN64_VLLM_IMPL")
     names_default = _kernel_names(lambda: forward(**dict(args, initial_state_source=pool0.clone())))
-    assert any("kda_chain64_vllm_kernel" in n for n in names_fast), names_fast
-    assert any("kda_chain64_vllm_kernel" in n for n in names_default), names_default
+    assert any("kda_chain64_verify_kernel" in n for n in names_fast), names_fast
+    assert any("kda_chain64_verify_kernel" in n for n in names_default), names_default
     if impl == "warp":
         assert names_fast != names_default
 
@@ -240,7 +240,7 @@ def test_dense_rectangular_qkv_and_nullable_metadata(monkeypatch, impl):
     out_c = forward(**dict(common, initial_state_source=pool_c))
     monkeypatch.setenv("PLA_KDA_CHAIN64_VLLM_IMPL", impl)
     names = _kernel_names(lambda: forward(**dict(common, initial_state_source=p0.clone())))
-    assert any("kda_chain64_vllm_kernel" in n for n in names) == (impl == "warp")
+    assert any("kda_chain64_verify_kernel" in n for n in names) == (impl == "warp")
     out_f = forward(**dict(common, initial_state_source=pool_f))
     torch.testing.assert_close(out_f.float(), out_c.float(), rtol=2e-2, atol=2e-4)
     torch.testing.assert_close(pool_f, pool_c, rtol=1e-5, atol=1e-6)
@@ -268,7 +268,7 @@ def test_unsupported_layouts_fall_back_to_chain64(monkeypatch, override, impl):
         monkeypatch.setenv("PLA_KDA_CHAIN64_VLLM_IMPL", impl)
     names = _kernel_names(lambda: forward(**dict(args, initial_state_source=pool_d.clone())))
     assert any("kda_chain64_kernel" in n for n in names), names
-    assert not any("kda_chain64_vllm_kernel" in n for n in names), names
+    assert not any("kda_chain64_verify_kernel" in n for n in names), names
 
     out_d = forward(**dict(args, initial_state_source=pool_d))
     torch.testing.assert_close(out_d.float(), out_c.float(), rtol=2e-2, atol=2e-4)
@@ -329,7 +329,7 @@ def test_sglang_scratch_prefix_and_pitch(monkeypatch, steps, sanity):
         cache = backing[:, :steps + 1, :-16].view(B, steps + 1, H, 128, 64)
         args["intermediate_states_buffer"] = cache
         names = _kernel_names(lambda: forward(**args))
-        expected = "kda_chain64_vllm_kernel" if impl == "fast" else "kda_chain64_kernel"
+        expected = "kda_chain64_verify_kernel" if impl == "fast" else "kda_chain64_kernel"
         assert any(expected in n for n in names), names
         backing.fill_(-19.)
         out = forward(**args)

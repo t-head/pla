@@ -33,22 +33,20 @@
 /*
  * TC02 KDA linear verify (K=64, V=128). A 512-thread CTA owns one
  * (sequence, head) tile. Both schedules keep 16 FP32 state values per
- * thread and use write-through snapshots. vLLM preserves the four-lane
- * reductions and exchanges fragments for coalesced writes. SGLang has
- * independent snapshots and shares Q/K/decay across two rows per group.
- *
- * vLLM reads and writes a 2D table of state slots (zero is padding).
- * SGLang reads one committed slot and writes only the separate scratch
- * buffer (zero is valid for both indices). Both use a bounded gate,
+ * thread and use write-through snapshots. Both use a bounded gate,
  * normalized Q/K, BF16 activations and FP32 state and gate weights.
+ *
+ * Slot table: read and write the persistent pool through 2D indices
+ * (zero is padding). The warp schedule preserves four-lane reductions
+ * and exchanges fragments for coalesced writes.
+ * Scratch: read one committed slot and write separate snapshots (zero
+ * is valid for both indices). Two rows per group share Q/K/decay.
  */
 
 #include "pla_sdk_builtins.h"
 #include <hggc_runtime.h>
 #include <hggc_bf16.h>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 
 #include "pla_device_helpers.cuh"
 #include "k_last_launch.h"
@@ -96,7 +94,7 @@ __device__ __forceinline__ void store_pair(float* pair, const float (&s)[16], in
 
 template <int TMAX, bool Warp, bool Scratch>
 __global__ void __launch_bounds__(512)
-kda_chain64_vllm_kernel(const KdaChain64Args p) {
+kda_chain64_verify_kernel(const KdaChain64Args p) {
     constexpr int BV = 128, NT = 512;
     constexpr int K = 64, V = 128;
     constexpr bool Exchange = Warp && !Scratch;
@@ -360,54 +358,23 @@ template <bool Warp, bool Scratch>
 void launch_verify(const KdaChain64Args& args, hggcStream_t stream) {
     const dim3 grid(args.heads, args.batch);
     if (args.steps <= 4) {
-        kda_chain64_vllm_kernel<4, Warp, Scratch><<<grid, 512, 0, stream>>>(args);
+        kda_chain64_verify_kernel<4, Warp, Scratch><<<grid, 512, 0, stream>>>(args);
     } else if (args.steps <= 8) {
-        kda_chain64_vllm_kernel<8, Warp, Scratch><<<grid, 512, 0, stream>>>(args);
+        kda_chain64_verify_kernel<8, Warp, Scratch><<<grid, 512, 0, stream>>>(args);
     } else {
-        kda_chain64_vllm_kernel<16, Warp, Scratch><<<grid, 512, 0, stream>>>(args);
+        kda_chain64_verify_kernel<16, Warp, Scratch><<<grid, 512, 0, stream>>>(args);
     }
 }
 
 }  // namespace k_last
 
-bool launch_kda_chain64_vllm_fast(const KdaChain64Args& args, hggcStream_t stream) {
-    if (args.update) return false;
-    const char* impl = std::getenv(args.sglang ? "PLA_KDA_CHAIN64_SGLANG_IMPL" : "PLA_KDA_CHAIN64_VLLM_IMPL");
-    const bool warp = impl && !std::strcmp(impl, "warp");
-    if (args.sglang) {
-        if (!impl || std::strcmp(impl, "fast") || !args.cache || !args.scratch ||
-            args.slot_pitch || args.accepted || args.cache_slots <= 0 ||
-            reinterpret_cast<uintptr_t>(args.cache) % 16 || args.cache_pitch % 4 || args.step_pitch % 4)
-            return false;
-    } else {
-        if (impl && (!std::strcmp(impl, "0") || !std::strcmp(impl, "chain64") ||
-                     !std::strcmp(impl, "ref"))) return false;
-        if ((!args.cu && !warp) || args.cache || args.scratch || args.slot_pitch <= 0 ||
-            args.columns < args.steps)
-            return false;
-    }
-    if (!args.bounded || !args.normalize || !args.fp32_dt || args.fp16 || args.bf16_state) {
-        return false;
-    }
-    if (args.batch <= 0 || args.batch > 32767 || args.heads <= 0 || args.heads > 65535 ||
-        args.steps <= 0 || args.steps > 16) {
-        return false;
-    }
-    if (!args.q || !args.k || !args.v || !args.gate || !args.beta || !args.dt || !args.a_log ||
-        !args.state || !args.out || !args.slots) {
-        return false;
-    }
-    if (reinterpret_cast<uintptr_t>(args.state) % 16 != 0 || (args.state_pitch % 4) != 0) {
-        return false;
-    }
-
+void launch_kda_chain64_verify(const KdaChain64Args& args, hggcStream_t stream, bool warp) {
     if (args.sglang)
         k_last::launch_verify<true, true>(args, stream);
     else if (warp)
         k_last::launch_verify<true, false>(args, stream);
     else
         k_last::launch_verify<false, false>(args, stream);
-    return true;
 }
 
 }  // namespace pla
