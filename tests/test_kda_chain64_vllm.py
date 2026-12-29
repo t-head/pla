@@ -202,10 +202,11 @@ def test_fast_matches_reference_and_chain64(monkeypatch, impl, sanity, B, column
     names_fast = _kernel_names(run)
     monkeypatch.delenv("PLA_KDA_CHAIN64_VLLM_IMPL")
     names_default = _kernel_names(run)
-    assert any("kda_chain64_verify_kernel" in n for n in names_fast), names_fast
-    assert any("kda_chain64_verify_kernel" in n for n in names_default), names_default
-    if impl == "warp":
-        assert names_fast != names_default
+    verify_fast = [n for n in names_fast if "kda_chain64_verify_kernel" in n]
+    verify_default = [n for n in names_default if "kda_chain64_verify_kernel" in n]
+    assert verify_fast, names_fast
+    assert verify_default, names_default
+    assert (verify_fast == verify_default) == (impl == "warp")
 
     # Independent correctness runs on fresh state pools.
     monkeypatch.setenv("PLA_KDA_CHAIN64_VLLM_IMPL", "chain64")
@@ -227,7 +228,7 @@ def test_fast_matches_reference_and_chain64(monkeypatch, impl, sanity, B, column
         assert torch.equal(pool_ref.view(torch.int32), pool_f.view(torch.int32))
 
 
-@pytest.mark.parametrize("impl", ["fast", "warp"])
+@pytest.mark.parametrize("impl", [None, "fast", "warp"])
 def test_dense_rectangular_qkv_and_nullable_metadata(monkeypatch, impl):
     # Non-packed [B, T, H, K] layout with cu=None and accepted=None (resume column 0).
     torch.manual_seed(7)
@@ -252,16 +253,18 @@ def test_dense_rectangular_qkv_and_nullable_metadata(monkeypatch, impl):
     pool_c, pool_f = p0.clone(), p0.clone()
     monkeypatch.setenv("PLA_KDA_CHAIN64_VLLM_IMPL", "chain64")
     out_c = forward(**dict(common, initial_state_source=pool_c))
-    monkeypatch.setenv("PLA_KDA_CHAIN64_VLLM_IMPL", impl)
+    monkeypatch.delenv("PLA_KDA_CHAIN64_VLLM_IMPL", raising=False)
+    if impl is not None:
+        monkeypatch.setenv("PLA_KDA_CHAIN64_VLLM_IMPL", impl)
     names = _kernel_names(lambda: forward(**dict(common, initial_state_source=p0.clone())))
-    assert any("kda_chain64_verify_kernel" in n for n in names) == (impl == "warp")
+    assert any("kda_chain64_verify_kernel" in n for n in names) == (impl != "fast")
     out_f = forward(**dict(common, initial_state_source=pool_f))
     torch.testing.assert_close(out_f.float(), out_c.float(), rtol=2e-2, atol=2e-4)
     torch.testing.assert_close(pool_f, pool_c, rtol=1e-5, atol=1e-6)
 
 
 @pytest.mark.parametrize("override", ["bf16_state", "fp16", "softplus", "steps24", "no_norm"])
-@pytest.mark.parametrize("impl", [None, "warp"])
+@pytest.mark.parametrize("impl", [None, "fast"])
 def test_unsupported_layouts_fall_back_to_chain64(monkeypatch, override, impl):
     monkeypatch.setenv("PLA_SANITY_CHECK", "0")
     steps = 24 if override == "steps24" else 8
@@ -289,7 +292,7 @@ def test_unsupported_layouts_fall_back_to_chain64(monkeypatch, override, impl):
     torch.testing.assert_close(pool_d.float(), pool_c.float(), rtol=1e-4, atol=2e-5)
 
 
-@pytest.mark.parametrize("impl", [None, "warp"])
+@pytest.mark.parametrize("impl", [None, "fast"])
 def test_cuda_graph_replay_fast_path(monkeypatch, impl):
     monkeypatch.setenv("PLA_SANITY_CHECK", "0")
     monkeypatch.delenv("PLA_KDA_CHAIN64_VLLM_IMPL", raising=False)
@@ -337,14 +340,18 @@ def test_sglang_scratch_prefix_and_pitch(monkeypatch, steps, sanity):
     state = args["initial_state_source"]
     before = state.clone()
     results = []
-    for impl in ("chain64", "fast"):
-        monkeypatch.setenv("PLA_KDA_CHAIN64_SGLANG_IMPL", impl)
+    for impl in ("chain64", None, "fast"):
+        monkeypatch.delenv("PLA_KDA_CHAIN64_SGLANG_IMPL", raising=False)
+        if impl is not None:
+            monkeypatch.setenv("PLA_KDA_CHAIN64_SGLANG_IMPL", impl)
         backing = torch.full((B, steps + 2, H * 128 * 64 + 16), -19., device="cuda")
         cache = backing[:, :steps + 1, :-16].view(B, steps + 1, H, 128, 64)
         args["intermediate_states_buffer"] = cache
         names = _kernel_names(lambda: forward(**args))
-        expected = "kda_chain64_verify_kernel" if impl == "fast" else "kda_chain64_kernel"
+        expected = "kda_chain64_kernel" if impl == "chain64" else "kda_chain64_verify_kernel"
         assert any(expected in n for n in names), names
+        if impl == "chain64":
+            assert not any("kda_chain64_verify_kernel" in n for n in names), names
         backing.fill_(-19.)
         out = forward(**args)
         assert torch.equal(state, before)
@@ -353,8 +360,11 @@ def test_sglang_scratch_prefix_and_pitch(monkeypatch, steps, sanity):
         assert (backing[0, 2:] == -19.).all() and (backing[1, steps:] == -19.).all()
         assert (cache[0, :2] != -19.).all() and (cache[1, :steps] != -19.).all()
         results.append((out, backing))
-    torch.testing.assert_close(results[1][0].float(), results[0][0].float(), rtol=2e-2, atol=2e-4)
-    torch.testing.assert_close(results[1][1], results[0][1], rtol=1e-5, atol=2e-6)
+    for res in results[1:]:
+        torch.testing.assert_close(res[0].float(), results[0][0].float(), rtol=2e-2, atol=2e-4)
+        torch.testing.assert_close(res[1], results[0][1], rtol=1e-5, atol=2e-6)
+    assert torch.equal(results[1][0].view(torch.int16), results[2][0].view(torch.int16))
+    assert torch.equal(results[1][1].view(torch.int32), results[2][1].view(torch.int32))
     args["intermediate_state_indices"] = dst[:B-1]
     with pytest.raises(RuntimeError, match="int32"):
         forward(**args)

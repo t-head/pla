@@ -139,33 +139,30 @@ Check `pla.decode.kda.KDA_VERIFY_SUPPORTS_TC02_DK64` for API support.
 For `pla.decode.fused_sigmoid_gating_delta_rule_forward_k_last` with linear vLLM
 slot tables (`is_sglang=False`, 2D `initial_state_indices`), BF16 activations,
 an FP32 state pool, FP32 `dt_bias`/`A_log`, a lower bound and QK L2 norm, chains
-of at most 16 steps select a register-resident kernel that precomputes
-normalized Q/K and gate decay once per CTA. Other layouts keep the general
-`kda_chain64` kernel. Set `PLA_KDA_CHAIN64_VLLM_IMPL=chain64` to force the
-general kernel. See `tests/test_kda_chain64_vllm.py` and
+of at most 16 steps default on TC02 to the register-resident `warp` verify
+kernel (single-warp prologue and coalesced state transfers, preserving the
+four-lane recurrent reduction). Other layouts keep the general `kda_chain64`
+kernel. Set `PLA_KDA_CHAIN64_VLLM_IMPL=fast` for the previous schedule or
+`PLA_KDA_CHAIN64_VLLM_IMPL=chain64` (`0` or `ref`) to force the general kernel.
+See `tests/test_kda_chain64_vllm.py` and
 `scripts/decode/bench_kda_chain64_vllm.py`.
 
-On TC02, set `PLA_KDA_CHAIN64_VLLM_IMPL=warp` to opt into the single-warp
-prologue and coalesced state transfers. The four-lane recurrent reduction
-is preserved. Bitwise checks compare `warp` with `fast` on the tested inputs.
-Both normalize K before the recurrence, so FP32 rounding can differ from
-`chain64`. Against `chain64`, the benchmark checks BF16 outputs at
-rtol=2e-2, atol=2e-4 and FP32 state at rtol=1e-5, atol=2e-6. Use `fast`
-for the previous schedule or `chain64` for the general kernel.
-The warp schedule also supports dense input without
-`cu_seqlens`. Invalid intervals and positive out-of-bounds slots trap as in
-`chain64`. Empty requests consume no slots.
+Bitwise checks compare `warp` with `fast` on the tested inputs. Both normalize
+K before the recurrence, so FP32 rounding can differ from `chain64`. Against
+`chain64`, the benchmark checks BF16 outputs at rtol=2e-2, atol=2e-4 and FP32
+state at rtol=1e-5, atol=2e-6. The default `warp` schedule also supports dense
+input without `cu_seqlens`. Invalid intervals and positive out-of-bounds slots
+trap as in `chain64`. Empty requests consume no slots.
 
-For SGLang, set `PLA_KDA_CHAIN64_SGLANG_IMPL=fast` to opt into an eight-lane
-reduction with a different FP32 summation order. It requires the same
-K-last API, linear verify, one int32 source
-index per request, disabled state updates, a separate FP32 scratch pool and
-its int32 indices. Only the active prefix of a longer scratch index vector
-is read. Slot zero is valid. A negative source masks the request and a
-negative scratch index suppresses snapshots. Leave the switch unset for
-the general kernel. Set either switch **before** CUDA Graph capture.
-This does not route tree verification, ReplaySSM or fused convolution
-through the K-last API.
+For SGLang, linear verify with the same K-last API also defaults on TC02 to the
+register-resident verify kernel (eight-lane reduction with a different FP32
+summation order). It requires one int32 source index per request, disabled state
+updates, a separate FP32 scratch pool and its int32 indices. Only the active
+prefix of a longer scratch index vector is read. Slot zero is valid. A negative
+source masks the request and a negative scratch index suppresses snapshots. Set
+`PLA_KDA_CHAIN64_SGLANG_IMPL=chain64` (`0` or `ref`) to force the general
+kernel. Set either switch **before** CUDA Graph capture. This does not route
+tree verification, ReplaySSM or fused convolution through the K-last API.
 
 ### KDA prefill state precision
 

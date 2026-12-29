@@ -33,13 +33,13 @@
 
 Both variants run through the public Python entry point
 `pla.decode.fused_sigmoid_gating_delta_rule_forward_k_last`; only
-`PLA_KDA_CHAIN64_VLLM_IMPL` (`chain64` vs `fast`) is toggled. For CUDA Graph mode,
-one graph is captured per implementation because dispatch happens at capture
-time.
+`PLA_KDA_CHAIN64_VLLM_IMPL` (`chain64` vs `warp` by default, or `fast` via
+`--impl`) is toggled. For CUDA Graph mode, one graph is captured per
+implementation because dispatch happens at capture time.
 
 Examples:
   python scripts/decode/bench_kda_chain64_vllm.py --steps 8
-  python scripts/decode/bench_kda_chain64_vllm.py --steps 4,8,16 --modes graph --json bench.json
+  python scripts/decode/bench_kda_chain64_vllm.py --steps 4,8,16 --impl fast --modes graph --json bench.json
 """
 
 import argparse
@@ -153,16 +153,16 @@ def compare(a, b, output):
     return {"bitwise_equal": same, "max_abs": da}
 
 
-def _check_pool(original):
+def _check_pool(original, impl="warp"):
     # Keep both temporary pools and outputs local to the preflight check.
     width = original["initial_state_source"][0].numel()
     results = []
-    for impl in ("chain64", "fast"):
-        _set_impl(impl)
+    for name in ("chain64", impl):
+        _set_impl(name)
         p = duplicate(original)
         out = forward(**p)
         if not torch.equal(storage(p)[:, width:], storage(original)[:, width:]):
-            raise AssertionError(f"{impl} overwrote state padding")
+            raise AssertionError(f"{name} overwrote state padding")
         results.append((out, p["initial_state_source"]))
     (out_c, pool_c), (out_f, pool_f) = results
     return (compare(out_f, out_c, output=True)["max_abs"],
@@ -229,6 +229,8 @@ def main():
     ap.add_argument("--dense", action="store_true", help="use contiguous inputs instead of packed views")
     ap.add_argument("--ragged", action="store_true", help="random per-request lengths in [1, steps]")
     ap.add_argument("--accepted", choices=["rand", "full"], default="rand")
+    ap.add_argument("--impl", choices=["warp", "fast"], default="warp",
+                    help="fast verify schedule to benchmark against chain64")
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--json", default="", help="optional output JSON path")
     args_cli = ap.parse_args()
@@ -249,9 +251,9 @@ def main():
         raise SystemExit("benchmark requires a TC02 (compute capability 8.9) device")
 
     results = []
-    header = (f"{'steps':>5} {'B':>4} {'mode':>5} {'chain64(ms)':>12} {'fast(ms)':>10} "
+    header = (f"{'steps':>5} {'B':>4} {'mode':>5} {'chain64(ms)':>12} {args_cli.impl + '(ms)':>10} "
               f"{'speedup':>8} {'d_out':>9} {'d_state':>9}")
-    print(f"# device: {torch.cuda.get_device_name(0)}, pools={args_cli.pools}, "
+    print(f"# device: {torch.cuda.get_device_name(0)}, impl={args_cli.impl}, pools={args_cli.pools}, "
           f"dense={args_cli.dense}, ragged={args_cli.ragged}, accepted={args_cli.accepted}")
     print(header)
 
@@ -261,7 +263,7 @@ def main():
             pools = _build_pools(B, steps, args_cli.heads, args_cli.pools, pool_slots,
                                  args_cli.dense, args_cli.ragged, args_cli.accepted,
                                  args_cli.seed + steps * 1000 + B)
-            d_out, d_state = _check_pool(pools[0])
+            d_out, d_state = _check_pool(pools[0], args_cli.impl)
             snapshots = [p["initial_state_source"].clone() for p in pools]
 
             row = dict(steps=steps, batch=B, d_out=d_out, d_state=d_state, modes={})
@@ -275,7 +277,7 @@ def main():
                 base_med = statistics.median(base_ms)
                 base_min = min(base_ms)
 
-                _set_impl("fast")
+                _set_impl(args_cli.impl)
                 _reset_state(pools, snapshots)
                 if mode == "graph":
                     fast_ms = _time_graph(pools, args_cli.graph_loops)

@@ -116,15 +116,17 @@ int k_last_verify_splits(int device, int batch, int heads, bool bf16_state) {
 bool launch_kda_chain64_vllm_fast(const KdaChain64Args& args, hggcStream_t stream) {
     if (args.update) return false;
     const char* impl = std::getenv(args.sglang ? "PLA_KDA_CHAIN64_SGLANG_IMPL" : "PLA_KDA_CHAIN64_VLLM_IMPL");
-    const bool warp = impl && !std::strcmp(impl, "warp");
+    if (impl && (!std::strcmp(impl, "0") || !std::strcmp(impl, "chain64") ||
+                 !std::strcmp(impl, "ref"))) {
+        return false;
+    }
+    const bool warp = args.sglang || !impl || std::strcmp(impl, "fast") != 0;
     if (args.sglang) {
-        if (!impl || std::strcmp(impl, "fast") || !args.cache || !args.scratch ||
+        if (!args.cache || !args.scratch ||
             args.slot_pitch || args.accepted || args.cache_slots <= 0 ||
             reinterpret_cast<uintptr_t>(args.cache) % 16 || args.cache_pitch % 4 || args.step_pitch % 4)
             return false;
     } else {
-        if (impl && (!std::strcmp(impl, "0") || !std::strcmp(impl, "chain64") ||
-                     !std::strcmp(impl, "ref"))) return false;
         if ((!args.cu && !warp) || args.cache || args.scratch || args.slot_pitch <= 0 ||
             args.columns < args.steps)
             return false;
