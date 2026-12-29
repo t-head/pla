@@ -425,6 +425,63 @@ def run_split_boundaries(guard=None):
     run_split_case(26, 6, steps=16, onorm=True, guard=guard)
 
 
+def run_bf16_glm_and_dk64_cases():
+    """Verify BF16 H=64 multi-step/single-step and DK=64/DV=128 paths match FP32 exactly."""
+    for heads, steps, ring_len, key_dim, onorm in (
+        (64, 6, 6, 128, False),
+        (64, 1, 1, 128, False),
+        (4, 6, 6, 64, False),
+        (4, 6, 6, 64, True),
+    ):
+        cfg = Cfg(bs=4, pool=8, ring_pool=8, scratch_pool=8, heads=heads,
+                  key_dim=key_dim, num_spec=steps - 1, ring_len=ring_len,
+                  onorm=onorm, checkpoint_dtype=torch.bfloat16)
+        direct = build_verify_inputs(cfg)
+        direct["ssm_state_indices"] = torch.tensor([3, 1, -1, 5], device="cuda", dtype=torch.int32)
+        direct["replayssm_ring_indices"] = torch.tensor([2, 0, -1, 4], device="cuda", dtype=torch.int32)
+        direct["intermediate_state_indices"] = torch.tensor([6, 3, -1, 2], device="cuda", dtype=torch.int32)
+        direct["cu_seqlens"] = torch.arange(0, cfg.T + 1, steps, device="cuda", dtype=torch.int32)
+        if heads == 64:
+            direct["recurrent_state"], _, _ = layout_copy(direct["recurrent_state"], "pitched")
+        if key_dim == 64:
+            widths = [heads * key_dim, heads * key_dim, heads * 128]
+            qkv = torch.cat([direct["x_" + s].flatten(2) for s in "qkv"], -1)
+            for s, part in zip("qkv", qkv.split(widths, dim=-1)):
+                direct["x_" + s] = part.view(1, cfg.T, heads, -1)
+            for prefix in ("cs_", "intermediate_conv_"):
+                pool = torch.cat([direct[prefix + s].transpose(-2, -1) for s in "qkv"], -1)
+                for s, part in zip("qkv", pool.split(widths, dim=-1)):
+                    direct[prefix + s] = part.transpose(-2, -1)
+        out_keys = ("replayssm_rawv", "replayssm_rawk", "replayssm_g", "replayssm_beta",
+                    "intermediate_conv_q", "intermediate_conv_k", "intermediate_conv_v")
+        initial_out = {k: direct[k].clone() for k in out_keys}
+        initial_h0 = direct["recurrent_state"].clone()
+        got = fused_kda_decode_mtp_dspark(**direct)
+        torch.cuda.synchronize()
+        got_out = {k: direct[k].clone() for k in out_keys}
+        # Reuse the same packed QKV/conv views so both dtypes hit the same kernel path.
+        for k in out_keys:
+            direct[k].copy_(initial_out[k])
+        direct["recurrent_state"] = initial_h0.float()
+        fp32_out = fused_kda_decode_mtp_dspark(**direct)
+        torch.cuda.synchronize()
+        assert torch.equal(got, fp32_out), f"BF16 verify mismatch H={heads} S={steps} DK={key_dim} norm={onorm}"
+        for name in ("rawv", "rawk", "g", "beta"):
+            key = f"replayssm_{name}"
+            assert torch.equal(got_out[key], direct[key]), name
+        direct["recurrent_state"] = initial_h0
+        for k in out_keys:
+            direct[k].copy_(initial_out[k])
+        graph_out = torch.empty_like(got)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            fused_kda_decode_mtp_dspark(**direct, out=graph_out)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(graph_out, fp32_out), "BF16 verify graph mismatch"
+        print(f"PASS BF16 verify H={heads} S={steps} L={ring_len} DK={key_dim} norm={onorm}")
+
+
 def main():
     print(gpu_banner())
     device = torch.cuda.get_device_properties(0)
@@ -437,6 +494,7 @@ def main():
                        PLA_KDA_VERIFY_SPLIT=split)
             subprocess.run([sys.executable, __file__, "--first-wave-s4"], env=env, check=True)
     run_split_boundaries()
+    run_bf16_glm_and_dk64_cases()
     for dtype in (torch.float32, torch.bfloat16):
         for steps in (*range(1, 9), 9, 16, 32):
             for onorm in (False, True):
