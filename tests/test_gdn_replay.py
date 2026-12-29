@@ -1073,7 +1073,7 @@ class DeviceTests(unittest.TestCase):
                 data = make_case(Case(B=batch, H=h, HV=hv, K=128, V=128, T=4, L=16,
                                       layers=layers, history=4),
                                  device=self.device, state_dtype=state_dtype,
-                                 residual=residual, tight_pool=True)
+                                 residual=residual, tight_pool=True, strided=False)
                 if flush_all:
                     data["is_flush"][data["replay_indices"].long()] = 1
                 if batch >= 2:
@@ -1083,9 +1083,10 @@ class DeviceTests(unittest.TestCase):
                 t.cuda.empty_cache()
         # Verify +/- 2^24 residual cancellation survives on the new commit dispatches.
         for sd in ("float32", "bfloat16"):
-            data = make_case(Case(B=5, H=2, HV=6, K=128, V=128, T=4, L=16,
+            data = make_case(Case(B=22, H=2, HV=6, K=128, V=128, T=4, L=16,
                                   layers=12, history=4),
-                             device=self.device, state_dtype=sd, residual=True)
+                             device=self.device, state_dtype=sd, residual=True,
+                             tight_pool=True, strided=False)
             data["checkpoint_state"].zero_()
             data["d_cache"].zero_(); data["rawv_cache"].zero_()
             data["k_cache"].zero_(); data["rawk_cache"].zero_()
@@ -1107,6 +1108,7 @@ class DeviceTests(unittest.TestCase):
                 atol=0, rtol=0,
             )
             del data
+            t.cuda.empty_cache()
         # Verify +/- 2^24 residual cancellation survives on 890P GQA-4/8 cursor_step commit path.
         from types import SimpleNamespace
         for h, hv, layers in ((16, 128, 16), (16, 64, 25)):
@@ -1147,6 +1149,40 @@ class DeviceTests(unittest.TestCase):
             )
             del data
             t.cuda.empty_cache()
+        # Full-checkpoint FP64 oracle comparisons for GQA-4/8 cursor_step with head-distinct data,
+        # nonzero gates and amplified residuals, null slot, and an already-flushed cursor.
+        for h, hv in ((16, 128), (16, 64)):
+            with self.subTest(gqa_oracle_H=h, HV=hv):
+                data = make_case(Case(B=3, H=h, HV=hv, K=128, V=128, T=4, L=16,
+                                      layers=16, history=4),
+                                 device=self.device, state_dtype="float32", residual=True,
+                                 tight_pool=True, strided=False)
+                data["rawv_cache"].mul_(5e3)
+                data["rawk_cache"].mul_(5e3)
+                data["ssm_state_indices"][0] = -1
+                data["is_flush"][int(data["replay_indices"][2])] = 1
+                data["accept_lens"].copy_(t.tensor([2, 3, 4], device=self.device, dtype=t.int32))
+                before = snapshot_mutated(data)
+                expected = clone_tree(data)
+                self.writable = self.write_masks(data, "cursor")
+                oracle_cursor(expected, fold_every=True)
+                for name, mask in self.write_masks(expected, "compact").items():
+                    self.writable[name] |= mask
+                oracle_compact(expected, residual=True)
+                state = SimpleNamespace(temporal=data["checkpoint_state"], replayssm_d=data["d_cache"],
+                                        replayssm_k=data["k_cache"], replayssm_g=data["g_cache"],
+                                        replayssm_rawv=data["rawv_cache"], replayssm_rawk=data["rawk_cache"],
+                                        conv=(), intermediate_conv_window=())
+                self.api.commit_gdn_replayssm_after_verify(
+                    spec_state=state, write_pos=data["write_pos"], cache_base=data["cache_base"],
+                    is_flush=data["is_flush"], state_batch_indices=data["ssm_state_indices"],
+                    replay_indices=data["replay_indices"], accept_lens=data["accept_lens"],
+                    last_correct_step_indices=t.tensor([1, 2, 3], device=self.device, dtype=t.int32),
+                    fold_every_commit=True, max_spec_len=4, null_block_id=-1)
+                t.cuda.synchronize(self.device)
+                self.compare(data, expected, before)
+                del data, before, expected
+                t.cuda.empty_cache()
 
     def test_fused_fp32_verify_t3_t4_v1_v2(self):
         t = self.torch
@@ -1188,6 +1224,57 @@ class DeviceTests(unittest.TestCase):
                     dkw["dot_precision"] = "tf32"
                     self.upstream.gdn_replayssm_spec_decode(**dkw)
                     self.compare(data, direct, before)
+        # Regression: finite large TF32 state (0x1.ffcp127) must not overflow split to Inf/NaN.
+        with self.subTest(fused_verify="large_finite_state_split"):
+            data = make_case(Case(B=12, H=2, HV=16, K=128, V=128, T=4, L=16,
+                                  layers=1, history=0),
+                             device=self.device, state_dtype="float32", residual=True,
+                             strided=False, lengths=[1] * 12)
+            for name in ("checkpoint_state", "q", "k", "v", "dt_bias", "b"):
+                data[name].zero_()
+            data["a"].fill_(-40.0)
+            data["A_log"].fill_(-40.0)
+            big = float.fromhex("0x1.ffcp127")
+            data["checkpoint_state"][:, :, :, 0, 0] = big
+            data["k"][:, :, :, 0] = 0.25
+            kw = decode_kwargs(data, mode="verify", normalize=False)
+            kw["dot_precision"] = "tf32"
+            self.api.gdn_replayssm_spec_decode(**kw)
+            t.cuda.synchronize(self.device)
+            self.assertTrue(t.isfinite(data["d_cache"]).all())
+            self.assertTrue(t.isfinite(data["rawv_cache"]).all())
+            self.assertTrue(t.isfinite(data["out"]).all())
+            r = int(data["replay_indices"][0])
+            base = int(data["cache_base"][r])
+            got = data["d_cache"][0, r, :, base, 0].float() + data["rawv_cache"][0, r, :, base, 0].float()
+            t.testing.assert_close(got, t.full((16,), -0.125 * big, device=self.device, dtype=t.float32),
+                                   rtol=1e-2, atol=0)
+        # Regression: 4th MMA term (a_lo * b_lo) is required for exact cancellation.
+        with self.subTest(fused_verify="a_lo_b_lo_cancellation"):
+            data = make_case(Case(B=12, H=2, HV=16, K=128, V=128, T=4, L=16,
+                                  layers=1, history=0),
+                             device=self.device, state_dtype="float32", residual=True,
+                             strided=False, lengths=[1] * 12)
+            for name in ("checkpoint_state", "q", "k", "v", "dt_bias"):
+                data[name].zero_()
+            data["a"].fill_(-40.0)
+            data["A_log"].fill_(-40.0)
+            data["b"].fill_(0.0078125)
+            data["checkpoint_state"][:, :, :, 0, 0] = 1028.0
+            data["checkpoint_state"][:, :, :, 0, 1] = 4.0
+            data["k"][:, :, :, 0] = 1.0
+            data["k"][:, :, :, 1] = -1.0
+            data["v"][:, :, :, 0] = 1024.0
+            kw = decode_kwargs(data, mode="verify", normalize=False)
+            kw["dot_precision"] = "tf32"
+            self.api.gdn_replayssm_spec_decode(**kw)
+            t.cuda.synchronize(self.device)
+            r = int(data["replay_indices"][0])
+            base = int(data["cache_base"][r])
+            hi = data["d_cache"][0, r, :, base, 0].float()
+            full = hi + data["rawv_cache"][0, r, :, base, 0].float()
+            t.testing.assert_close(hi, t.zeros(16, device=self.device, dtype=t.float32), atol=1e-4, rtol=0)
+            t.testing.assert_close(full, t.zeros(16, device=self.device, dtype=t.float32), atol=1e-4, rtol=0)
 
     def test_upstream_differential_status(self):
         if self.upstream is None:

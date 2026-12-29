@@ -1292,6 +1292,14 @@ inline void launch_project_verify_steps(const VerifyLite& p, hggcStream_t stream
   }
 }
 
+__device__ __forceinline__ void split_bf16_safe(float x, BF& hi, BF& lo) {
+  const uint32_t u = __float_as_uint(x);
+  const bool fin = (u & 0x7f800000u) != 0x7f800000u;
+  const float h = fin ? __uint_as_float(u & 0xffff0000u) : x;
+  hi = BF(h);
+  lo = BF(fin ? (x - h) : 0.f);
+}
+
 template <int T, bool I32, int V_TILES>
 __global__ __launch_bounds__(128) void verify_tensor_fp32_kernel(VerifyLite p, int mode = 1) {
 #if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ >= 150
@@ -1565,12 +1573,13 @@ __global__ __launch_bounds__(128) void verify_tensor_fp32_kernel(VerifyLite p, i
   BF* s_lo_base = s_hi_base + 4 * 16 * SP;
   #pragma unroll
   for (int t = 0; t < T; ++t) {
-    const BF whi = BF(W[t]);
+    BF whi, wlo, qhi, qlo;
+    split_bf16_safe(W[t], whi, wlo);
     vec_hi[t * KP + tid] = whi;
-    vec_lo[t * KP + tid] = BF(W[t] - float(whi));
-    const BF qhi = BF(qe_arr[t]);
+    vec_lo[t * KP + tid] = wlo;
+    split_bf16_safe(qe_arr[t], qhi, qlo);
     vec_hi[(4 + t) * KP + tid] = qhi;
-    vec_lo[(4 + t) * KP + tid] = BF(qe_arr[t] - float(qhi));
+    vec_lo[(4 + t) * KP + tid] = qlo;
     res_buf[t * 128 + tid] = U[t];
     res_buf[(4 + t) * 128 + tid] = bias_arr[t];
   }
@@ -1604,14 +1613,21 @@ __global__ __launch_bounds__(128) void verify_tensor_fp32_kernel(VerifyLite p, i
       (hv * int64_t(128) + block_vbase + warp * 16 + sr + 8) * 128 + sc4));
 
   auto split_tf32_store = [&](int r, int c4, float4 sv) {
-    // Truncate to TF32 before splitting so the low plane cannot restore discarded bits.
-    sv.x = operand(sv.x, p.tf32);
-    sv.y = operand(sv.y, p.tf32);
-    sv.z = operand(sv.z, p.tf32);
-    sv.w = operand(sv.w, p.tf32);
-    BF hi4[4] = {BF(sv.x), BF(sv.y), BF(sv.z), BF(sv.w)};
-    BF lo4[4] = {BF(sv.x - float(hi4[0])), BF(sv.y - float(hi4[1])),
-                 BF(sv.z - float(hi4[2])), BF(sv.w - float(hi4[3]))};
+    // Truncate to TF32 and split via BF16 truncation so large finite values
+    // (e.g. 0x1.ffcp127) cannot round to Inf and produce Inf - Inf = NaN.
+    auto split_one = [](float x, BF& hi, BF& lo) {
+      const uint32_t u = __float_as_uint(x);
+      const bool fin = (u & 0x7f800000u) != 0x7f800000u;
+      const float t = fin ? __uint_as_float(u & 0xffffe000u) : x;
+      const float h = fin ? __uint_as_float(u & 0xffff0000u) : x;
+      hi = BF(h);
+      lo = BF(fin ? (t - h) : 0.f);
+    };
+    BF hi4[4], lo4[4];
+    split_one(sv.x, hi4[0], lo4[0]);
+    split_one(sv.y, hi4[1], lo4[1]);
+    split_one(sv.z, hi4[2], lo4[2]);
+    split_one(sv.w, hi4[3], lo4[3]);
     *reinterpret_cast<uint2*>(s_hi_warp + r * SP + c4) = *reinterpret_cast<const uint2*>(hi4);
     *reinterpret_cast<uint2*>(s_lo_warp + r * SP + c4) = *reinterpret_cast<const uint2*>(lo4);
   };
@@ -1644,12 +1660,14 @@ __global__ __launch_bounds__(128) void verify_tensor_fp32_kernel(VerifyLite p, i
       split_tf32_store(sr, sc4, cur0);
       split_tf32_store(sr + 8, sc4, cur1);
       __syncwarp();
-      awmma::fragment<awmma::matrix_a, 16, 16, 16, BF, awmma::row_major> a_hi, a_lo;
+      awmma::fragment<awmma::matrix_a, 16, 16, 16, BF, awmma::row_major> a_hi;
       awmma::load_matrix_sync(a_hi, s_hi_warp, SP);
-      awmma::load_matrix_sync(a_lo, s_lo_warp, SP);
       awmma::mma_sync(acc[vp], a_hi, b_hi, acc[vp]);
       awmma::mma_sync(acc[vp], a_hi, b_lo, acc[vp]);
+      awmma::fragment<awmma::matrix_a, 16, 16, 16, BF, awmma::row_major> a_lo;
+      awmma::load_matrix_sync(a_lo, s_lo_warp, SP);
       awmma::mma_sync(acc[vp], a_lo, b_hi, acc[vp]);
+      awmma::mma_sync(acc[vp], a_lo, b_lo, acc[vp]);
       __syncwarp();
     }
   }
