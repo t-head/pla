@@ -144,7 +144,7 @@ void verify(T q, T k, T v, T a, T b, OptionalTensor A_log, OptionalTensor dt_bia
     p.flush = pack(flags);
   }
   T workspace;
-  if (fast && !provided_workspace && allow_workspace_allocation) {
+  if (fast && !provided_workspace && allow_workspace_allocation && !replay::uses_fused_verify(p)) {
     workspace = torch::empty({workspace_elements}, q.options().dtype(at::kFloat));
     p.workspace = workspace.data_ptr<float>();
   }
