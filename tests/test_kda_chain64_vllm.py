@@ -80,8 +80,10 @@ def _make_case(B, columns, H=64, lengths=None, dtype=torch.bfloat16,
 
     cu = torch.tensor([0, *lengths], device=dev, dtype=torch.int32).cumsum(0).to(torch.int32)
     accepted = torch.randint(1, columns + 1, (B,), device=dev, dtype=torch.int32)
-    # Exercise slot-0 initial selection and zero snapshot destinations.
-    slots_full[0, :] = 0
+    # Keep the single-request case active. Batched cases exercise slot zero
+    # both as the initial selection and as a snapshot destination.
+    if B > 1:
+        slots_full[0, :] = 0
     if B > 1 and columns > 1:
         slots_full[1, columns // 2] = 0
 
@@ -163,10 +165,10 @@ def _kernel_names(fn):
 
 @pytest.mark.parametrize("B,columns,lengths", [
     (1, 4, None),
-    (4, 4, [4, 2, 0, 1]),
+    (4, 4, [1, 2, 0, 4]),
     (8, 8, None),
     (6, 8, [8, 1, 5, 0, 3, 8]),
-    (3, 16, [16, 9, 2]),
+    (3, 16, [2, 9, 16]),
     (5, 12, [12, 7, 1, 4, 12]),
 ])
 @pytest.mark.parametrize("sanity", ["0", "1"])
@@ -174,30 +176,43 @@ def _kernel_names(fn):
 def test_fast_matches_reference_and_chain64(monkeypatch, impl, sanity, B, columns, lengths):
     monkeypatch.setenv("PLA_SANITY_CHECK", sanity)
     args = _make_case(B, columns, lengths=lengths, slots_pad=0 if lengths is None else 3)
-    pool0 = args["initial_state_source"].clone()
+    # Require one unmasked row that reads and writes every step.
+    full = [i for i, n in enumerate(lengths or [columns] * B) if n == columns]
+    assert (args["initial_state_indices"][full] > 0).all(dim=1).any()
+    pool0 = args["initial_state_source"]
+    width = pool0[0].numel()
+    rows = pool0.as_strided((len(pool0), pool0.stride(0)), (pool0.stride(0), 1))
+    assert rows.size(1) == width + 256
+
+    def run():
+        # Cloning the logical view would discard the gaps between slots.
+        backing = rows.clone()
+        pool = backing.as_strided(pool0.shape, pool0.stride())
+        out = forward(**dict(args, initial_state_source=pool))
+        assert torch.equal(backing[:, width:], rows[:, width:])
+        return out, pool
 
     # Verify dispatch with throwaway pool copies.
     monkeypatch.setenv("PLA_KDA_CHAIN64_VLLM_IMPL", "chain64")
-    names_base = _kernel_names(lambda: forward(**dict(args, initial_state_source=pool0.clone())))
+    names_base = _kernel_names(run)
     assert any("kda_chain64_kernel" in n for n in names_base)
     assert not any("kda_chain64_verify_kernel" in n for n in names_base)
 
     monkeypatch.setenv("PLA_KDA_CHAIN64_VLLM_IMPL", impl)
-    names_fast = _kernel_names(lambda: forward(**dict(args, initial_state_source=pool0.clone())))
+    names_fast = _kernel_names(run)
     monkeypatch.delenv("PLA_KDA_CHAIN64_VLLM_IMPL")
-    names_default = _kernel_names(lambda: forward(**dict(args, initial_state_source=pool0.clone())))
+    names_default = _kernel_names(run)
     assert any("kda_chain64_verify_kernel" in n for n in names_fast), names_fast
     assert any("kda_chain64_verify_kernel" in n for n in names_default), names_default
     if impl == "warp":
         assert names_fast != names_default
 
     # Independent correctness runs on fresh state pools.
-    pool_c, pool_f = pool0.clone(), pool0.clone()
     monkeypatch.setenv("PLA_KDA_CHAIN64_VLLM_IMPL", "chain64")
-    out_c = forward(**dict(args, initial_state_source=pool_c))
+    out_c, pool_c = run()
     monkeypatch.setenv("PLA_KDA_CHAIN64_VLLM_IMPL", impl)
-    out_f = forward(**dict(args, initial_state_source=pool_f))
-    out_exp, st_exp = _reference(dict(args, initial_state_source=pool0.clone()))
+    out_f, pool_f = run()
+    out_exp, st_exp = _reference(args)
 
     # BF16 outputs differ by at most a few ULPs when reduction trees differ.
     torch.testing.assert_close(out_f.float(), out_c.float(), rtol=2e-2, atol=2e-4)
@@ -206,9 +221,8 @@ def test_fast_matches_reference_and_chain64(monkeypatch, impl, sanity, B, column
     torch.testing.assert_close(pool_f, st_exp, rtol=1e-4, atol=2e-5)
     assert torch.equal(pool_f[0], pool0[0])
     if impl == "warp":
-        pool_ref = pool0.clone()
         monkeypatch.setenv("PLA_KDA_CHAIN64_VLLM_IMPL", "fast")
-        out_ref = forward(**dict(args, initial_state_source=pool_ref))
+        out_ref, pool_ref = run()
         assert torch.equal(out_ref.view(torch.int16), out_f.view(torch.int16))
         assert torch.equal(pool_ref.view(torch.int32), pool_f.view(torch.int32))
 

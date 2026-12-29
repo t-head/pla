@@ -44,21 +44,8 @@ import sys
 
 import torch
 
-sys.path.insert(0, str(Path.cwd() / "scripts/decode"))
-from bench_kda_chain64_vllm import _build_pools, _set_impl, forward
-
-
-def storage(p):
-    # _build_pools allocates all rows including the last 256-float gap.
-    s = p["initial_state_source"]
-    return s.as_strided((len(s), s.stride(0)), (s.stride(0), 1))
-
-
-def duplicate(p):
-    s = p["initial_state_source"]
-    new = storage(p).clone().as_strided(s.shape, s.stride())
-    return dict(p, initial_state_source=new, out=torch.full_like(
-        p["v"], float("nan"), memory_format=torch.contiguous_format))
+sys.path[:0] = [str(Path.cwd()), str(Path.cwd() / "scripts/decode")]
+from bench_kda_chain64_vllm import _build_pools, _set_impl, compare, duplicate, forward, storage
 
 
 def capture(impl, pools, original, steps, loops):
@@ -86,21 +73,6 @@ def capture(impl, pools, original, steps, loops):
             for p in pools:
                 forward(**p)
     return graph, names[0]
-
-
-def compare(a, b, output):
-    rtol, atol = (2e-2, 2e-4) if output else (1e-5, 2e-6)
-    bits = torch.int16 if output else torch.int32
-    same = torch.equal(a.view(bits), b.view(bits))
-    da = 0.0
-    # Bound temporary storage even on multi-GiB state pools.
-    for x, y in zip(a.split(16), b.split(16)):
-        if not torch.isfinite(x).all() or not torch.isfinite(y).all():
-            raise ValueError("non-finite output/state")
-        if not same:
-            torch.testing.assert_close(x.float(), y.float(), rtol=rtol, atol=atol)
-            da = max(da, (x.float() - y.float()).abs().max().item())
-    return {"bitwise_equal": same, "max_abs": da}
 
 
 def check(copies, original):

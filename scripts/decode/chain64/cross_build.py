@@ -29,16 +29,22 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-"""Run first on the untouched PR, then with the patched PLA on the same card."""
+"""Run from each built PLA checkout root, first original then patched, on the same card."""
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
 import statistics
+import sys
+
 import torch
+
+# The probe may live in a different checkout from the build under test.
+ROOT = Path.cwd()
+sys.path[:0] = [str(ROOT), str(ROOT / "scripts/decode")]
 from pla.decode import _C
-from scripts.decode.bench_kda_chain64_vllm import _build_pools, forward
+from bench_kda_chain64_vllm import _build_pools, forward
 
 
 def digest(t):
@@ -88,7 +94,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     os.environ["PLA_KDA_CHAIN64_VLLM_IMPL"] = args.impl
     ext = Path(_C.__file__).resolve()
-    assert ext.is_relative_to(Path.cwd()), ext
+    assert ext.is_relative_to(ROOT), ext
     data = dict(impl=args.impl, extension=str(ext), sha256=hashlib.sha256(ext.read_bytes()).hexdigest(),
                 device=str(torch.cuda.get_device_properties(0)), cases=[])
     ref = json.loads(args.reference.read_text()) if args.reference else None

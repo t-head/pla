@@ -29,17 +29,19 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-"""Extra short-chain checks on a built PLA tree, plus eager CUDA Event timing."""
+"""Run from the built PLA checkout root for short-chain checks and eager CUDA Event timing."""
 from pathlib import Path
 import json
 import os
 from statistics import median
 import sys
+
 import torch
 
-sys.path.insert(0, str(Path.cwd() / "tests"))
+ROOT = Path.cwd()
+sys.path[:0] = [str(ROOT), str(ROOT / "tests"), str(ROOT / "scripts/decode")]
 from test_kda_chain64_vllm import _make_case, forward
-from scripts.decode.bench_kda_chain64_vllm import _build_pools, _set_impl
+from bench_kda_chain64_vllm import _build_pools, _set_impl
 
 
 def one(h, q, sanity):

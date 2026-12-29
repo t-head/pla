@@ -147,8 +147,12 @@ general kernel. See `tests/test_kda_chain64_vllm.py` and
 
 On TC02, set `PLA_KDA_CHAIN64_VLLM_IMPL=warp` to opt into the single-warp
 prologue and coalesced state transfers. The four-lane recurrent reduction
-is preserved. Use `fast` for the previous schedule or `chain64` for the
-general kernel. The warp schedule also supports dense input without
+is preserved. Bitwise checks compare `warp` with `fast` on the tested inputs.
+Both normalize K before the recurrence, so FP32 rounding can differ from
+`chain64`. Against `chain64`, the benchmark checks BF16 outputs at
+rtol=2e-2, atol=2e-4 and FP32 state at rtol=1e-5, atol=2e-6. Use `fast`
+for the previous schedule or `chain64` for the general kernel.
+The warp schedule also supports dense input without
 `cu_seqlens`. Invalid intervals and positive out-of-bounds slots trap as in
 `chain64`. Empty requests consume no slots.
 

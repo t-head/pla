@@ -125,6 +125,50 @@ def _build_pools(B, steps, heads, n_pools, pool_slots, dense, ragged, accepted_m
     return pools
 
 
+def storage(p):
+    # _build_pools allocates all rows including the last 256-float gap.
+    s = p["initial_state_source"]
+    return s.as_strided((len(s), s.stride(0)), (s.stride(0), 1))
+
+
+def duplicate(p):
+    s = p["initial_state_source"]
+    new = storage(p).clone().as_strided(s.shape, s.stride())
+    return dict(p, initial_state_source=new, out=torch.full_like(
+        p["v"], float("nan"), memory_format=torch.contiguous_format))
+
+
+def compare(a, b, output):
+    rtol, atol = (2e-2, 2e-4) if output else (1e-5, 2e-6)
+    bits = torch.int16 if output else torch.int32
+    same = torch.equal(a.view(bits), b.view(bits))
+    da = 0.0
+    # Bound temporary storage even on multi-GiB state pools.
+    for x, y in zip(a.split(16), b.split(16)):
+        if not torch.isfinite(x).all() or not torch.isfinite(y).all():
+            raise ValueError("non-finite output/state")
+        if not same:
+            torch.testing.assert_close(x.float(), y.float(), rtol=rtol, atol=atol)
+            da = max(da, (x.float() - y.float()).abs().max().item())
+    return {"bitwise_equal": same, "max_abs": da}
+
+
+def _check_pool(original):
+    # Keep both temporary pools and outputs local to the preflight check.
+    width = original["initial_state_source"][0].numel()
+    results = []
+    for impl in ("chain64", "fast"):
+        _set_impl(impl)
+        p = duplicate(original)
+        out = forward(**p)
+        if not torch.equal(storage(p)[:, width:], storage(original)[:, width:]):
+            raise AssertionError(f"{impl} overwrote state padding")
+        results.append((out, p["initial_state_source"]))
+    (out_c, pool_c), (out_f, pool_f) = results
+    return (compare(out_f, out_c, output=True)["max_abs"],
+            compare(pool_f, pool_c, output=False)["max_abs"])
+
+
 def _reset_state(pools, snapshots):
     for p, snap in zip(pools, snapshots):
         p["initial_state_source"].copy_(snap)
@@ -189,8 +233,17 @@ def main():
     ap.add_argument("--json", default="", help="optional output JSON path")
     args_cli = ap.parse_args()
 
-    steps_list = [int(x) for x in args_cli.steps.split(",") if x.strip()]
-    batches = [int(x) for x in args_cli.batches.split(",") if x.strip()]
+    try:
+        steps_list = [int(x) for x in args_cli.steps.split(",")]
+        batches = [int(x) for x in args_cli.batches.split(",")]
+    except ValueError:
+        ap.error("--steps and --batches require comma-separated integers")
+    if not all(1 <= t <= 16 for t in steps_list):
+        ap.error("--steps must be in 1..16 for fast verify")
+    if not all(1 <= b <= 32767 for b in batches) or not 1 <= args_cli.heads <= 65535:
+        ap.error("fast verify requires batches in 1..32767 and heads in 1..65535")
+    if args_cli.pools < 1:
+        ap.error("--pools must be positive")
     modes = [m.strip() for m in args_cli.modes.split(",") if m.strip()]
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9):
         raise SystemExit("benchmark requires a TC02 (compute capability 8.9) device")
@@ -208,20 +261,8 @@ def main():
             pools = _build_pools(B, steps, args_cli.heads, args_cli.pools, pool_slots,
                                  args_cli.dense, args_cli.ragged, args_cli.accepted,
                                  args_cli.seed + steps * 1000 + B)
+            d_out, d_state = _check_pool(pools[0])
             snapshots = [p["initial_state_source"].clone() for p in pools]
-
-            # Numerical check on pool 0 from identical initial state.
-            args0 = pools[0]
-            st_c = args0["initial_state_source"]
-            _set_impl("chain64")
-            pool_c = st_c.clone()
-            out_c = forward(**dict(args0, initial_state_source=pool_c))
-            _set_impl("fast")
-            pool_f = st_c.clone()
-            out_f = forward(**dict(args0, initial_state_source=pool_f))
-            d_out = (out_f.float() - out_c.float()).abs().max().item()
-            d_state = (pool_f - pool_c).abs().max().item()
-            del pool_c, pool_f
 
             row = dict(steps=steps, batch=B, d_out=d_out, d_state=d_state, modes={})
             for mode in modes:
