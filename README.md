@@ -145,6 +145,24 @@ normalized Q/K and gate decay once per CTA. Other layouts keep the general
 general kernel. See `tests/test_kda_chain64_vllm.py` and
 `scripts/decode/bench_kda_chain64_vllm.py`.
 
+On TC02, set `PLA_KDA_CHAIN64_VLLM_IMPL=warp` to opt into the single-warp
+prologue and coalesced state transfers. The four-lane recurrent reduction
+is preserved. Use `fast` for the previous schedule or `chain64` for the
+general kernel. The warp schedule also supports dense input without
+`cu_seqlens`. Invalid intervals and positive out-of-bounds slots trap as in
+`chain64`. Empty requests consume no slots.
+
+For SGLang, set `PLA_KDA_CHAIN64_SGLANG_IMPL=fast` to opt into an eight-lane
+reduction with a different FP32 summation order. It requires the same
+K-last API, linear verify, one int32 source
+index per request, disabled state updates, a separate FP32 scratch pool and
+its int32 indices. Only the active prefix of a longer scratch index vector
+is read. Slot zero is valid. A negative source masks the request and a
+negative scratch index suppresses snapshots. Leave the switch unset for
+the general kernel. Set either switch **before** CUDA Graph capture.
+This does not route tree verification, ReplaySSM or fused convolution
+through the K-last API.
+
 ### KDA prefill state precision
 
 TC02 KDA prefill retains an FP32 master state. BF16 inputs and BF16 MMA operands

@@ -119,7 +119,7 @@ struct KdaChain64Args {
 };
 void launch_kda_chain64(const KdaChain64Args& args, hggcStream_t stream);
 
-// vLLM rectangular slot-table verify on DK64/DV128 with an FP32 state pool.
+// Linear DK64/DV128 verify with vLLM slots or opt-in SGLang scratch.
 // Returns false without launching when the layout is not supported.
 bool launch_kda_chain64_vllm_fast(const KdaChain64Args& args, hggcStream_t stream);
 

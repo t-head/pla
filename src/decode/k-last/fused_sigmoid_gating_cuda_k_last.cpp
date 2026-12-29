@@ -349,6 +349,16 @@ torch::Tensor fused_sigmoid_gating_delta_rule_forward_k_last(
         }
         return out.has_value() ? *out : pla::bypass::output(v.sizes(), v.options());
     }
+    // SGLang may pass the entire preallocated scratch index vector. DK64
+    // addresses only the active batch prefix. Keep the same view for sanity
+    // checks and for the launch, without reading device values on the CPU.
+    if (is_kda && is_sglang.value_or(true) && k.dim() == 4 && k.size(-1) == 64 &&
+        intermediate_states_buffer && intermediate_state_indices &&
+        intermediate_state_indices->dim() == 1 && (!cu_seqlens || cu_seqlens->dim() == 1)) {
+        const int64_t active = cu_seqlens ? cu_seqlens->size(0) - 1 : k.size(0);
+        if (active > 0 && intermediate_state_indices->size(0) > active)
+            intermediate_state_indices = intermediate_state_indices->narrow(0, 0, active);
+    }
     sanity_k_last_inputs(A_log, a, dt_bias, softplus_beta, softplus_threshold,
         q, k, v, b, initial_state_source, initial_state_indices, scale, cu_seqlens,
         is_kda, disable_state_update, intermediate_states_buffer, intermediate_state_indices,
