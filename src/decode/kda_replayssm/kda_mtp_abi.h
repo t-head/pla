@@ -213,13 +213,13 @@ void launch_fold_native(const int64_t* layers, IndexArg source,
                         IndexArg boundary, IndexArg boundary_lengths,
                         int nlayers, int batch, int heads, int Q, int slots,
                         int null_block_id, bool has_align, int* precision_flags,
-                        hggcStream_t stream);
+                        int key_dim, int value_dim, hggcStream_t stream);
 
 void launch_conv_native(const int64_t* layers, IndexArg lengths,
                         IndexArg final_indices, IndexArg boundary,
                         IndexArg boundary_lengths, int nlayers, int batch,
                         int heads, int Q, int slots, int null_block_id,
-                        hggcStream_t stream);
+                        int key_dim, int value_dim, hggcStream_t stream);
 
 void launch_fold(
     void* h0, const void* rawv, const void* rawk,

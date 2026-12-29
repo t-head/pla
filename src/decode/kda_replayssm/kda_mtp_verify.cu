@@ -271,7 +271,7 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
   const auto native = verify_arg<NativeVerify, NATIVE>(args...);
   [[maybe_unused]] const auto onorm = verify_arg<OnormArgs, MODE != Out::kPlain>(args...);
   constexpr bool PROTECT = NATIVE && pla::kda_mtp::kNativeNumericalProtection;
-  static_assert(DK == DIM || (DK == 64 && !NATIVE && MODE != Out::kStageWindow16));
+  static_assert(DK == DIM || (DK == 64 && MODE != Out::kStageWindow16));
   // A lane owns at least one float4. A 32-lane DK128 mapping therefore
   // becomes two independent 16-lane DK64 rows per warp.
   constexpr int KGRPS = KDA_V_KGRPS > DK / 4 ? DK / 4 : KDA_V_KGRPS;
@@ -1850,7 +1850,7 @@ __global__ __launch_bounds__((MODE == Out::kNormWide256 || MODE == Out::kNormWid
                 "native final conditioning must fit the shared reduction table");
   // Only the DK key channels participate in the triangular reductions.
   // All DIM value channels still contribute to the output.
-  static_assert(DK == DIM || (DK == 64 && !NATIVE && VS == 1 &&
+  static_assert(DK == DIM || (DK == 64 && VS == 1 &&
                              (MODE == Out::kPlain || MODE == Out::kNorm)));
   static_assert(Layout::SUMS <= 128, "one reduction result per worker");
   constexpr int WARPS = DK / 32;
@@ -2050,10 +2050,19 @@ __global__ __launch_bounds__((MODE == Out::kNormWide256 || MODE == Out::kNormWid
         } else {
           if (key_worker) {
             const long key_inner = ((long)h * L + step) * DK + channel;
-            rawk[NATIVE ? ri : (long)ring_row * replay.rawk.row + key_inner] = PLA_FLOAT2BF16(k[step]);
-            ring_g[NATIVE ? ri : (long)ring_row * replay.gate.row + key_inner] = g;
+            const long rk_off = NATIVE
+                ? ring_offset(replay.rawk, 0, n, h, step, channel)
+                : (long)ring_row * replay.rawk.row + key_inner;
+            const long g_off = NATIVE
+                ? ring_offset(replay.gate, 0, n, h, step, channel)
+                : (long)ring_row * replay.gate.row + key_inner;
+            rawk[rk_off] = PLA_FLOAT2BF16(k[step]);
+            ring_g[g_off] = g;
           }
-          rawv[NATIVE ? ri : (long)ring_row * replay.rawv.row + inner] = PLA_FLOAT2BF16(v[step]);
+          const long rv_off = NATIVE
+              ? ring_offset(replay.rawv, 0, n, h, step, channel)
+              : (long)ring_row * replay.rawv.row + inner;
+          rawv[rv_off] = PLA_FLOAT2BF16(v[step]);
         }
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
@@ -3260,7 +3269,9 @@ void launch_verify(
 #undef PLA_TYPED_VERIFY_ARGS
 }
 
-void launch_verify_native(
+namespace {
+template <int DK>
+void launch_verify_native_typed(
     const void* x_q, const void* x_k, const void* x_v,
     const void* g_in, const void* beta_in,
     const float* w_q, const float* w_k, const float* w_v,
@@ -3276,19 +3287,22 @@ void launch_verify_native(
   const bool ppu15 = current_device_is_ppu15(&device);
   if (ppu15)
     hggcDeviceGetAttribute(&units, hggcDevAttrMultiProcessorCount, device);
-  // A resident grid amortizes channel-parallel preparation. Smaller grids
-  // retain the original serial recurrence, with the same raw-record ABI.
-  // Each live request needs at least one token; padded rows add no work.
+  // Dense [N, H, Q, width] record pitches consumed by the NATIVE record paths.
+  strides.replay.rawv = {0, (int64_t)H * Q * DIM, (int64_t)Q * DIM, DIM, 1};
+  strides.replay.rawk = {0, (int64_t)H * Q * DK, (int64_t)Q * DK, DK, 1};
+  strides.replay.gate = {0, (int64_t)H * Q * DK, (int64_t)Q * DK, DK, 1};
+  strides.replay.beta = {0, (int64_t)H * Q, (int64_t)Q, 1, 0};
   const bool parallel = kNativeNumericalProtection
-      ? Q == 4 && static_cast<int64_t>(H) * N >= 768
-      : units > 0 && static_cast<int64_t>(H) * std::min(N, native.tokens) >= units;
+      ? (DK == DIM && Q == 4 && static_cast<int64_t>(H) * N >= 768)
+      : (Q <= 8 && units > 0 &&
+         static_cast<int64_t>(H) * std::min(N, native.tokens) >= units);
   if (parallel &&
       use_verify_fast(H, N, Q) && ppu15 &&
       reinterpret_cast<uintptr_t>(w_q) % 16 == 0 &&
       reinterpret_cast<uintptr_t>(w_k) % 16 == 0 &&
       reinterpret_cast<uintptr_t>(w_v) % 16 == 0) {
     auto issue = [&](auto steps) {
-      verify_steps_kernel<decltype(steps)::value, 1, false, Out::kPlain, true>
+      verify_steps_kernel<decltype(steps)::value, 1, false, Out::kPlain, true, float, DK>
           <<<dim3(H, N, 1), 128, 0, stream>>>(
         static_cast<const BF16*>(x_q), static_cast<const BF16*>(x_k),
         static_cast<const BF16*>(x_v), static_cast<const BF16*>(g_in),
@@ -3313,7 +3327,7 @@ void launch_verify_native(
 #undef PLA_NATIVE_VERIFY_STEPS
     }
   } else {
-    verify_kernel<1, Out::kPlain, true><<<dim3(H, N, 1), THREADS, sizeof(Smem), stream>>>(
+    verify_kernel<1, Out::kPlain, true, float, DK><<<dim3(H, N, 1), THREADS, sizeof(Smem), stream>>>(
       static_cast<const BF16*>(x_q), static_cast<const BF16*>(x_k),
       static_cast<const BF16*>(x_v), static_cast<const BF16*>(g_in),
       static_cast<const BF16*>(beta_in), w_q, w_k, w_v,
@@ -3324,7 +3338,7 @@ void launch_verify_native(
       static_cast<BF16*>(rawv), static_cast<BF16*>(rawk), gate, beta,
       slots, slots, cu, H, Q, Q, scale, lower_bound, strides, native);
   }
-  if constexpr (kNativeNumericalProtection) {
+  if constexpr (kNativeNumericalProtection && DK == DIM) {
     if (ppu15) verify_precise_native<<<(static_cast<int64_t>(H) * N + 127) / 128, 128, 0, stream>>>(
       static_cast<const BF16*>(x_q), static_cast<const BF16*>(x_k),
       static_cast<const BF16*>(x_v), static_cast<const BF16*>(g_in),
@@ -3336,6 +3350,30 @@ void launch_verify_native(
       static_cast<BF16*>(rawv), static_cast<BF16*>(rawk), gate, beta,
       slots, cu, H, N, Q, scale, lower_bound, strides, native);
   }
+}
+}  // namespace
+
+void launch_verify_native(
+    const void* x_q, const void* x_k, const void* x_v,
+    const void* g_in, const void* beta_in,
+    const float* w_q, const float* w_k, const float* w_v,
+    const void* cs_q, const void* cs_k, const void* cs_v,
+    const float* a_log, const float* dt_bias, const float* h0,
+    void* out, void* ic_q, void* ic_k, void* ic_v,
+    void* rawv, void* rawk, float* gate, float* beta,
+    IndexArg slots, IndexArg cu, int H, int N, int Q,
+    float scale, float lower_bound, VerifyStrides strides,
+    NativeVerify native, hggcStream_t stream) {
+#define PLA_LAUNCH_NATIVE_VERIFY_TYPED(KD)                                    \
+  launch_verify_native_typed<KD>(x_q, x_k, x_v, g_in, beta_in, w_q, w_k, w_v, \
+      cs_q, cs_k, cs_v, a_log, dt_bias, h0, out, ic_q, ic_k, ic_v, rawv, rawk, \
+      gate, beta, slots, cu, H, N, Q, scale, lower_bound, strides, native, stream)
+  if (strides.replay.key_dim == 64) {
+    PLA_LAUNCH_NATIVE_VERIFY_TYPED(64);
+  } else {
+    PLA_LAUNCH_NATIVE_VERIFY_TYPED(128);
+  }
+#undef PLA_LAUNCH_NATIVE_VERIFY_TYPED
 }
 
 }  // namespace kda_mtp

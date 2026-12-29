@@ -134,7 +134,7 @@ __device__ __forceinline__ double warp_bfly_add_double(double x) {
 // owns one value row at a time, so each lane needs only four double state values.
 // Boundary storage may alias the source, but the current row stays in registers
 // through every accepted step; later rows have disjoint state elements.
-template <bool GLOBAL_STORE>
+template <bool GLOBAL_STORE, int KD_ = KDIM>
 __device__ __forceinline__ void fold_accurate_rows(
     const float* source, float* destination, float* boundary,
     const BF16* rawv, const BF16* rawk, const float* gates, const float* betas,
@@ -145,7 +145,7 @@ __device__ __forceinline__ void fold_accurate_rows(
   for (int local_v = warp; local_v < STAGE_BV; local_v += warps) {
     const int v = v_base + local_v;
     if (v >= V) continue;
-    const long offset = (long)v * KDIM + lane * 4;
+    const long offset = (long)v * KD_ + lane * 4;
     const float4 initial = *reinterpret_cast<const float4*>(source + offset);
     double state[4] = {initial.x, initial.y, initial.z, initial.w};
     for (int t = 0; t < n_commit; ++t) {
@@ -154,7 +154,7 @@ __device__ __forceinline__ void fold_accurate_rows(
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         key[i] = static_cast<double>(PLA_BF162FLOAT(
-            rawk[(long)t * KDIM + lane * 4 + i]));
+            rawk[(long)t * KD_ + lane * 4 + i]));
         squared += key[i] * key[i];
       }
       const double norm = sqrt(warp_bfly_add_double(squared) + 1e-6);
@@ -162,7 +162,7 @@ __device__ __forceinline__ void fold_accurate_rows(
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         key[i] /= norm;
-        state[i] *= exp(static_cast<double>(gates[(long)t * KDIM + lane * 4 + i]));
+        state[i] *= exp(static_cast<double>(gates[(long)t * KD_ + lane * 4 + i]));
         projected += state[i] * key[i];
       }
       projected = warp_bfly_add_double(projected);
@@ -375,7 +375,7 @@ void fold_kernel(
   int* precision_flag = nullptr;
   if constexpr (PROTECT) {
     precision_flag = native.precision_flags +
-        ((long)i_n * gridDim.y + blockIdx.y) * (DK / STAGE_BV) + blockIdx.x;
+        ((long)i_n * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
     // The caller zeros the contiguous flag buffer on this stream before each
     // invocation, including graph replays. Only selected tiles write a flag.
   }
@@ -669,14 +669,14 @@ void fold_kernel(
 // Scan 128 original fold tiles per CTA, then cooperate only on flagged tiles.
 // Unselected tiles never load checkpoint state. Fast fold leaves every selected
 // source tile untouched, including source-aliasing boundary cases.
-template <bool INPLACE>
+template <bool INPLACE, int KD_ = KDIM>
 __global__ __launch_bounds__(128) void fold_precise_native(
     const int64_t* layers, IndexArg source, IndexArg lengths,
     IndexArg final_indices, IndexArg boundary_indices, IndexArg boundary_lengths,
     int nlayers, int batch, int heads, int Q, int null_block_id,
-    const int* precision_flags) {
-  constexpr int TILES = KDIM / STAGE_BV;
-  const long total = (long)batch * heads * nlayers * TILES;
+    int value_dim, const int* precision_flags) {
+  const int tiles_per_row = value_dim / STAGE_BV;
+  const long total = (long)batch * heads * nlayers * tiles_per_row;
   const long first = (long)blockIdx.x * blockDim.x;
   const long candidate = first + threadIdx.x;
   const bool selected = candidate < total && __ldg(precision_flags + candidate) != 0;
@@ -690,8 +690,8 @@ __global__ __launch_bounds__(128) void fold_precise_native(
       const int bit = __ffs(pending) - 1;
       pending &= pending - 1;
       const long tile = first + warp * 32 + bit;
-      const int vtile = tile % TILES;
-      const long head_row = tile / TILES;
+      const int vtile = tile % tiles_per_row;
+      const long head_row = tile / tiles_per_row;
       const int head_layer = head_row % (heads * nlayers);
       const int row = head_row / (heads * nlayers);
       const int layer = head_layer / heads, head = head_layer % heads;
@@ -707,7 +707,7 @@ __global__ __launch_bounds__(128) void fold_precise_native(
       const float* gate = reinterpret_cast<const float*>(descriptor(pla::kda_mtp::kGate));
       const float* beta = reinterpret_cast<const float*>(descriptor(pla::kda_mtp::kBeta));
       const long record = ((long)row * heads + head) * Q;
-      const long state_head = (long)head * KDIM * KDIM;
+      const long state_head = (long)head * value_dim * KD_;
       const int final_slot = INPLACE ? slot : index_at(final_indices, row);
       float* destination = state + (long)final_slot * stride + state_head;
       float* boundary = nullptr;
@@ -718,9 +718,9 @@ __global__ __launch_bounds__(128) void fold_precise_native(
         if (track_step >= 0 && boundary_slot > null_block_id)
           boundary = state + (long)boundary_slot * stride + state_head;
       }
-      fold_accurate_rows<true>(state + (long)slot * stride + state_head,
-          destination, boundary, rawv + record * KDIM, rawk + record * KDIM,
-          gate + record * KDIM, beta + record, count, vtile * STAGE_BV, KDIM, track_step);
+      fold_accurate_rows<true, KD_>(state + (long)slot * stride + state_head,
+          destination, boundary, rawv + record * value_dim, rawk + record * KD_,
+          gate + record * KD_, beta + record, count, vtile * STAGE_BV, value_dim, track_step);
     }
   }
 }
@@ -1323,44 +1323,63 @@ void launch_conv_scatter(
 #undef PLA_CONV_ARGS
 }
 
-void launch_fold_native(const int64_t* layers, IndexArg source,
-                        IndexArg lengths, IndexArg final_indices,
-                        IndexArg boundary, IndexArg boundary_lengths,
-                        int nlayers, int batch, int heads, int Q, int slots,
-                        int null_block_id, bool has_align, int* precision_flags,
-                        hggcStream_t stream) {
+namespace {
+template <int DK>
+void launch_fold_native_typed(const int64_t* layers, IndexArg source,
+                              IndexArg lengths, IndexArg final_indices,
+                              IndexArg boundary, IndexArg boundary_lengths,
+                              int nlayers, int batch, int heads, int Q, int slots,
+                              int null_block_id, bool has_align, int* precision_flags,
+                              int value_dim, hggcStream_t stream) {
   if (!batch) return;
   constexpr int rows = 2;
-  const int smem = Q * (2 * KDIM + STAGE_BV + 1) * sizeof(float);
+  constexpr int threads = FoldTile<true, rows, DK>::threads;
+  const int smem = Q * (2 * DK + STAGE_BV + 1) * sizeof(float);
 #define PLA_NATIVE_FOLD_LAUNCH(GLOBAL_STORE, INPLACE)                          \
   do {                                                                        \
     if (smem > 48 * 1024)                                                      \
-      hggcFuncSetAttribute(fold_kernel<true, rows, true, GLOBAL_STORE, INPLACE, float>, \
+      hggcFuncSetAttribute(fold_kernel<true, rows, true, GLOBAL_STORE, INPLACE, float, false, DK>, \
                           hggcFuncAttributeMaxDynamicSharedMemorySize, smem);  \
-    fold_kernel<true, rows, true, GLOBAL_STORE, INPLACE, float>                        \
-        <<<dim3(128 / STAGE_BV, heads * nlayers, batch),                        \
-           STAGE_LANES / rows, smem, stream>>>(                               \
+    fold_kernel<true, rows, true, GLOBAL_STORE, INPLACE, float, false, DK>            \
+        <<<dim3(value_dim / STAGE_BV, heads * nlayers, batch),                       \
+           threads, smem, stream>>>(                                             \
         nullptr, nullptr, nullptr, nullptr, nullptr, source, lengths,          \
         boundary, boundary_lengths, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,              \
-        heads, heads, 128, Q, null_block_id, true,                              \
+        heads, heads, value_dim, Q, null_block_id, true,                        \
         {layers, final_indices, slots, precision_flags});                      \
   } while (false)
   if (current_device_is_ppu15()) {
     if (has_align) PLA_NATIVE_FOLD_LAUNCH(true, false);
     else PLA_NATIVE_FOLD_LAUNCH(true, true);
     if constexpr (kNativeNumericalProtection) {
-      const long tiles = (long)batch * heads * nlayers * (KDIM / STAGE_BV);
+      const long tiles = (long)batch * heads * nlayers * (value_dim / STAGE_BV);
       if (has_align)
-        fold_precise_native<false><<<(tiles + 127) / 128, 128, 0, stream>>>(
+        fold_precise_native<false, DK><<<(tiles + 127) / 128, 128, 0, stream>>>(
             layers, source, lengths, final_indices, boundary, boundary_lengths,
-            nlayers, batch, heads, Q, null_block_id, precision_flags);
+            nlayers, batch, heads, Q, null_block_id, value_dim, precision_flags);
       else
-        fold_precise_native<true><<<(tiles + 127) / 128, 128, 0, stream>>>(
+        fold_precise_native<true, DK><<<(tiles + 127) / 128, 128, 0, stream>>>(
             layers, source, lengths, final_indices, boundary, boundary_lengths,
-            nlayers, batch, heads, Q, null_block_id, precision_flags);
+            nlayers, batch, heads, Q, null_block_id, value_dim, precision_flags);
     }
   } else PLA_NATIVE_FOLD_LAUNCH(false, false);
 #undef PLA_NATIVE_FOLD_LAUNCH
+}
+}  // namespace
+
+void launch_fold_native(const int64_t* layers, IndexArg source,
+                        IndexArg lengths, IndexArg final_indices,
+                        IndexArg boundary, IndexArg boundary_lengths,
+                        int nlayers, int batch, int heads, int Q, int slots,
+                        int null_block_id, bool has_align, int* precision_flags,
+                        int key_dim, int value_dim, hggcStream_t stream) {
+#define PLA_LAUNCH_FOLD_NATIVE_TYPED(KD)                                      \
+  launch_fold_native_typed<KD>(layers, source, lengths, final_indices,        \
+      boundary, boundary_lengths, nlayers, batch, heads, Q, slots,            \
+      null_block_id, has_align, precision_flags, value_dim, stream)
+  if (key_dim == 64) PLA_LAUNCH_FOLD_NATIVE_TYPED(64);
+  else PLA_LAUNCH_FOLD_NATIVE_TYPED(128);
+#undef PLA_LAUNCH_FOLD_NATIVE_TYPED
 }
 
 namespace {
@@ -1376,9 +1395,9 @@ __device__ __forceinline__ void copy_native_conv_vector(const BF16* src, BF16* d
 
 template <bool TILED>
 __global__ void native_conv_scatter(const int64_t* layers, IndexArg lengths,
-                                   IndexArg final_indices, IndexArg boundary,
-                                   IndexArg boundary_lengths, int heads, int Q,
-                                   int slots, int null_block_id) {
+                                    IndexArg final_indices, IndexArg boundary,
+                                    IndexArg boundary_lengths, int conv_channels, int Q,
+                                    int slots, int null_block_id) {
   const int row = blockIdx.x, layer = blockIdx.y;
   const int count = index_at(lengths, row);
   if (count <= 0) return;
@@ -1388,7 +1407,7 @@ __global__ void native_conv_scatter(const int64_t* layers, IndexArg lengths,
   const int final_slot = index_at(final_indices, row);
   const int boundary_slot = index_at(boundary, row);
   const int bc = index_at(boundary_lengths, row);
-  const int dim = 3 * heads * KDIM;
+  const int dim = conv_channels;
   if constexpr (TILED) {
     const bool final_valid = final_slot > null_block_id && final_slot < slots;
     const bool boundary_valid = bc > 0 && boundary_slot > null_block_id && boundary_slot < slots;
@@ -1442,24 +1461,24 @@ __global__ void native_conv_scatter(const int64_t* layers, IndexArg lengths,
   }
 }
 }
-
 void launch_conv_native(const int64_t* layers, IndexArg lengths,
                         IndexArg final_indices, IndexArg boundary,
                         IndexArg boundary_lengths, int nlayers, int batch,
                         int heads, int Q, int slots, int null_block_id,
-                        hggcStream_t stream) {
+                        int key_dim, int value_dim, hggcStream_t stream) {
   if (!batch) return;
+  const int conv_channels = heads * (2 * key_dim + value_dim);
   const int64_t gate = conv_packed_gate();
-  if (gate >= 0 && (int64_t)batch * heads * 3 * KDIM * nlayers >= gate &&
+  if (gate >= 0 && (int64_t)batch * conv_channels * nlayers >= gate &&
       current_device_is_ppu15()) {
-    const int tiles = (3 * heads * KDIM + kConvBlock * kConvDPerThread - 1) /
+    const int tiles = (conv_channels + kConvBlock * kConvDPerThread - 1) /
                       (kConvBlock * kConvDPerThread);
     native_conv_scatter<true><<<dim3(batch, nlayers, tiles), kConvBlock, 0, stream>>>(
-        layers, lengths, final_indices, boundary, boundary_lengths, heads, Q, slots, null_block_id);
+        layers, lengths, final_indices, boundary, boundary_lengths, conv_channels, Q, slots, null_block_id);
   } else {
-    native_conv_scatter<false><<<dim3(batch, nlayers, (3 * heads * KDIM * 3 + 255) / 256),
+    native_conv_scatter<false><<<dim3(batch, nlayers, (conv_channels * 3 + 255) / 256),
                                 256, 0, stream>>>(layers, lengths, final_indices, boundary,
-                                                 boundary_lengths, heads, Q, slots, null_block_id);
+                                                  boundary_lengths, conv_channels, Q, slots, null_block_id);
   }
 }
 
