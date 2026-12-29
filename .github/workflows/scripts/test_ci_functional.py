@@ -502,11 +502,12 @@ class FunctionalCITests(unittest.TestCase):
         self.assertIn("'^[A-Za-z0-9._-]+$'", workflow)
         # Torch versions come from a dispatch input too, so every board x torch
         # pair builds its own wheel on a whitelisted preinstalled image.
-        self.assertIn("torch: ${{ fromJson(inputs.torch_versions || '[\"2.10.0\"]') }}", workflow)
+        self.assertIn("torch: ${{ fromJson(inputs.torch_versions || '[\"2.14.1\"]') }}", workflow)
         resolve = workflow.split("- name: Resolve Torch image", 1)[1].split("      - ", 1)[0]
         self.assertIn("shell: bash", resolve)
         self.assertIn("TORCH: ${{ matrix.torch }}", resolve)
         self.assertIn('*) echo "::error::Unsupported torch version', resolve)
+        self.assertEqual(resolve.count("2.14.1) image="), 1)
         for version in ("2.10.0", "2.13.0"):
             self.assertEqual(resolve.count(f"{version}) image="), 1)
         self.assertNotIn("env.SAIL_IMAGE", workflow)
@@ -560,7 +561,9 @@ class FunctionalCITests(unittest.TestCase):
             self.assertIn(f"{field}: ${{{{ needs.merge.outputs.{field} }}}}", workflow)
         for secret in ("RELEASE_USERNAME", "RELEASE_TOKEN", "TEMPLATE_TOKEN"):
             self.assertIn("secrets." + secret, workflow)
-        self.assertNotIn("://", workflow)
+        # The pip mirror is the only URL allowed here; publishing addresses
+        # must still come from the reusable upload template.
+        self.assertNotIn("://", workflow.replace("https://mirrors.aliyun.com/pypi/simple/", ""))
 
     def test_entry_requires_serial_review_gates(self):
         workflow = (runner.ROOT / ".github/workflows/ci.yml").read_text()
