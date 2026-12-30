@@ -1640,6 +1640,24 @@ void dispatch_conv_window(
 }
 }  // namespace
 
+bool try_launch_conv_scatter3(
+    const PackedConvPair (&pairs)[3],
+    IndexArg dst_idx, IndexArg step_idx, IndexArg src_idx,
+    int layers, int reqs, int src_reqs, int src_steps, int dst_reqs,
+    hggcStream_t stream) {
+  if (reqs <= 0 || layers <= 0 || layers > 65535) return false;
+  constexpr int64_t kVecsPerTile = 256 * 4;
+  const int64_t t0 = (pairs[0].vectors + kVecsPerTile - 1) / kVecsPerTile;
+  const int64_t t1 = (pairs[1].vectors + kVecsPerTile - 1) / kVecsPerTile;
+  const int64_t t2 = (pairs[2].vectors + kVecsPerTile - 1) / kVecsPerTile;
+  const int64_t total_tiles = t0 + t1 + t2;
+  if (t0 <= 0 || t1 <= 0 || t2 <= 0 || total_tiles > 65535) return false;
+  conv_scatter3_packed_kernel<<<dim3(reqs, layers, static_cast<unsigned>(total_tiles)), 256, 0, stream>>>(
+      pairs[0], pairs[1], pairs[2], static_cast<int>(t0), static_cast<int>(t0 + t1),
+      dst_idx, step_idx, src_idx, src_reqs, src_steps, dst_reqs);
+  return true;
+}
+
 void launch_conv_scatter(
     ConvDType dtype, int km1,
     const void* src, void* dst,
@@ -1660,24 +1678,6 @@ void launch_conv_scatter(
     dispatch_conv_window<float>(PLA_CONV_ARGS);
   }
 #undef PLA_CONV_ARGS
-}
-
-bool try_launch_conv_scatter3(
-    const PackedConvPair (&pairs)[3],
-    IndexArg dst_idx, IndexArg step_idx, IndexArg src_idx,
-    int layers, int reqs, int src_reqs, int src_steps, int dst_reqs,
-    hggcStream_t stream) {
-  if (reqs <= 0 || layers <= 0 || layers > 65535) return false;
-  constexpr int64_t kVecsPerTile = 256 * 4;
-  const int64_t t0 = (pairs[0].vectors + kVecsPerTile - 1) / kVecsPerTile;
-  const int64_t t1 = (pairs[1].vectors + kVecsPerTile - 1) / kVecsPerTile;
-  const int64_t t2 = (pairs[2].vectors + kVecsPerTile - 1) / kVecsPerTile;
-  const int64_t total_tiles = t0 + t1 + t2;
-  if (t0 <= 0 || t1 <= 0 || t2 <= 0 || total_tiles > 65535) return false;
-  conv_scatter3_packed_kernel<<<dim3(reqs, layers, static_cast<unsigned>(total_tiles)), 256, 0, stream>>>(
-      pairs[0], pairs[1], pairs[2], static_cast<int>(t0), static_cast<int>(t0 + t1),
-      dst_idx, step_idx, src_idx, src_reqs, src_steps, dst_reqs);
-  return true;
 }
 
 void launch_fold_native(const int64_t* layers, IndexArg source,

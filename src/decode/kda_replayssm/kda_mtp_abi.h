@@ -418,6 +418,15 @@ inline int64_t verify_fast_gate() {
   return gate;
 }
 
+// Optional DK64 packed verify path selector (0: baseline 64T, 1: 64T optimized
+// in-place SMEM/vectorized onorm/cache-policy stores, 2: 256T single-pass state
+// projection, 3: mode 1 with single-buffered 2-row projection, 4: mode 1 with
+// 1-row projection, 5: mode 1 with double-buffered 1-row projection).
+inline int64_t verify64_opt_mode() {
+  static const int64_t mode = env_gate("PLA_KDA_VERIFY64_MODE", 0);
+  return mode;
+}
+
 inline int64_t fold_stage_gate() {
   static const int64_t gate = env_gate("PLA_KDA_FOLD_GATE", 0);
   return gate;

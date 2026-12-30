@@ -1140,6 +1140,692 @@ __global__ __launch_bounds__(64) void verify64_steps(
   }
 }
 
+// ppu.st.cs lowers to the .kp4 store policy, which bypasses the LLC
+// (0% dirty-eviction penalty) for these write-only ring/conv buffers.
+__device__ __forceinline__ void verify64_st_cs_bf16(BF16* p, BF16 v) {
+  const uint16_t bits = *reinterpret_cast<const uint16_t*>(&v);
+  asm volatile("ppu.st.cs.u16 [%0], %1;" :: "l"(p), "h"(bits));
+}
+
+__device__ __forceinline__ void verify64_st_cs_f32(float* p, float v) {
+  asm volatile("ppu.st.cs.f32 [%0], %1;" :: "l"(p), "f"(v));
+}
+
+__device__ __forceinline__ void verify64_st_cs_pair(BF16* p, float2 x) {
+  const __ppu_bfloat162 packed = PLA_FLOAT22BF162_RN(x);
+  const uint32_t bits = *reinterpret_cast<const uint32_t*>(&packed);
+  asm volatile("ppu.st.cs.u32 [%0], %1;" :: "l"(p), "r"(bits));
+}
+
+// ppu.ld.cg lowers to the .kp2 streaming load policy for read-once state rows.
+__device__ __forceinline__ float4 verify64_ld_cg_f4(const float4* p) {
+  float4 out;
+  asm volatile("ppu.ld.cg.v4.f32 {%0, %1, %2, %3}, [%4];"
+               : "=f"(out.x), "=f"(out.y), "=f"(out.z), "=f"(out.w)
+               : "l"(p));
+  return out;
+}
+
+// Split triangular reduction into <=32-element chunks when 32 < SUMS <= 64
+// (S in {5, 6, 7}) so peak per-thread terms+v registers drop from 127 to 64
+// while keeping the exact same 32-lane butterfly sum per entry.
+template <int S>
+__device__ __forceinline__ void verify64_reduce_terms(
+    const float (&q)[S], const float (&k)[S], const float (&d)[S],
+    int lane, int warp, float (&partial)[2][VerifySteps<S>::SUMS]) {
+  using Layout = VerifySteps<S>;
+  if constexpr (Layout::SUMS > 32 && Layout::SUMS <= 64) {
+    constexpr int kSplit = 32;
+    constexpr int kRem = Layout::SUMS - kSplit;
+    {
+      float t0[kSplit];
+#pragma unroll
+      for (int t = 0; t < S; ++t) {
+        if (t < kSplit) t0[t] = q[t] * q[t];
+        if (S + t < kSplit) t0[S + t] = k[t] * k[t];
+        float decay = 1.f;
+#pragma unroll
+        for (int p = t; p >= 0; --p) {
+          if (p < t) decay *= d[p + 1];
+          const float kd = k[p] * decay;
+          if (p < t) {
+            const int idx = Layout::kk(t, p);
+            if (idx < kSplit) t0[idx] = kd * k[t];
+          }
+          const int qidx = Layout::kq(t, p);
+          if (qidx < kSplit) t0[qidx] = kd * q[t];
+        }
+      }
+      group_sums<kSplit, 32>(t0, lane, [&](int i, float x) { partial[warp][i] = x; });
+    }
+    {
+      float t1[kRem];
+#pragma unroll
+      for (int t = 0; t < S; ++t) {
+        if (t >= kSplit) t1[t - kSplit] = q[t] * q[t];
+        if (S + t >= kSplit) t1[S + t - kSplit] = k[t] * k[t];
+        float decay = 1.f;
+#pragma unroll
+        for (int p = t; p >= 0; --p) {
+          if (p < t) decay *= d[p + 1];
+          const float kd = k[p] * decay;
+          if (p < t) {
+            const int idx = Layout::kk(t, p);
+            if (idx >= kSplit) t1[idx - kSplit] = kd * k[t];
+          }
+          const int qidx = Layout::kq(t, p);
+          if (qidx >= kSplit) t1[qidx - kSplit] = kd * q[t];
+        }
+      }
+      group_sums<kRem, 32>(t1, lane, [&](int i, float x) { partial[warp][kSplit + i] = x; });
+    }
+  } else {
+    float terms[Layout::SUMS];
+#pragma unroll
+    for (int t = 0; t < S; ++t) {
+      terms[t] = q[t] * q[t];
+      terms[S + t] = k[t] * k[t];
+      float decay = 1.f;
+#pragma unroll
+      for (int p = t; p >= 0; --p) {
+        if (p < t) decay *= d[p + 1];
+        const float kd = k[p] * decay;
+        if (p < t) terms[Layout::kk(t, p)] = kd * k[t];
+        terms[Layout::kq(t, p)] = kd * q[t];
+      }
+    }
+    group_sums<Layout::SUMS, 32>(terms, lane, [&](int i, float x) { partial[warp][i] = x; });
+  }
+}
+
+// Mode 1 (64T): removes redundant result[S][V] (-3.5 KB SMEM), pads value_bias
+// stride to V+4=132 (zero 7-way SMEM bank conflicts), splits terms<=32 (-63 regs),
+// emits .kp4 LLC-bypass stores for write-only conv/ring buffers,
+// double-buffers .kp2 state loads across 2-row passes, and vectorizes onorm.
+// ProjRows/Prefetch shrink the projection register footprint to reach higher
+// VREG occupancy tiers (single-buffer 2-row targets <=96R, 1-row targets <=80R).
+template <int S, int ProjRows = 2, bool Prefetch = true, typename... Norm>
+__global__ __launch_bounds__(64) void verify64_steps_opt(
+    const BF16* __restrict__ x_q, const BF16* __restrict__ x_k,
+    const BF16* __restrict__ x_v, const BF16* __restrict__ g_in,
+    const BF16* __restrict__ beta_in, const float* __restrict__ w_q,
+    const float* __restrict__ w_k, const float* __restrict__ w_v,
+    const BF16* __restrict__ cs_q, const BF16* __restrict__ cs_k,
+    const BF16* __restrict__ cs_v, const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias, BF16* __restrict__ out,
+    BF16* __restrict__ ic_q, BF16* __restrict__ ic_k,
+    BF16* __restrict__ ic_v, BF16* __restrict__ rawv, BF16* __restrict__ rawk,
+    float* __restrict__ ring_g, float* __restrict__ ring_beta,
+    IndexArg slot_idx, IndexArg scratch_idx, IndexArg cu, int H, int L,
+    float scale, float lower_bound, VerifyStrides strides,
+    const float* __restrict__ h0, Norm... norm) {
+  constexpr int K = 64, V = 128, V_PAD = V + 4;
+  static_assert(S >= 2 && S <= 10 && sizeof...(Norm) <= 1);
+  using Layout = VerifySteps<S>;
+  using Pair = __ppu_bfloat162;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int h = blockIdx.x, n = blockIdx.y;
+  const int kc = h * K + tid, vc = 2 * kc, pitch = H * (2 * K + V);
+  const auto load_pair = [](const BF16* p) {
+    return PLA_BF1622FLOAT2(*reinterpret_cast<const Pair*>(p));
+  };
+  const auto store_pair = [](BF16* p, float2 x) {
+    *reinterpret_cast<Pair*>(p) = PLA_FLOAT22BF162_RN(x);
+  };
+  const float4 wq = reinterpret_cast<const float4*>(w_q)[kc];
+  const float4 wk = reinterpret_cast<const float4*>(w_k)[kc];
+  const float4 w0 = reinterpret_cast<const float4*>(w_v)[vc];
+  const float4 w1 = reinterpret_cast<const float4*>(w_v)[vc + 1];
+  const float bias = dt_bias[kc], alpha = __expf(a_log[h]);
+  const int slot = pla::kda_mtp::checked_index(slot_idx, n);
+  const int scratch = pla::kda_mtp::checked_index(scratch_idx, n);
+  const int bos = pla::kda_mtp::checked_index(cu, n);
+  const int eos = pla::kda_mtp::checked_index(cu, n + 1);
+  const auto& replay = strides.replay;
+  const int ring = replay.rings.data ? pla::kda_mtp::checked_index(replay.rings, n) : slot;
+  if (bos < 0 || eos < bos || eos > replay.tokens || eos - bos != S ||
+      slot >= replay.state_slots) return;
+  if (slot < 0) {
+#pragma unroll
+    for (int t = 0; t < S; ++t)
+      store_pair(out + (long)(bos + t) * H * V + vc, make_float2(0.f, 0.f));
+    return;
+  }
+  if (ring < 0 || ring >= replay.ring_rows ||
+      scratch < 0 || scratch >= replay.scratch_rows) return;
+
+  __shared__ float partial[2][Layout::SUMS], total[Layout::TOTAL];
+  __shared__ __align__(16) float qeff[S][K];
+  __shared__ __align__(16) float value_bias[S][V_PAD];
+  float q[S], k[S], d[S];
+  float2 v[S];
+  const long record = ((long)ring * H + h) * L * K + tid;
+  ic_q += (long)scratch * strides.ic_q.row;
+  ic_k += (long)scratch * strides.ic_k.row;
+  ic_v += (long)scratch * strides.ic_v.row;
+  const auto input = [bos](const BF16* ptr, long step) {
+    return ptr + (long)bos * step;
+  };
+  x_q = input(x_q, strides.x_q);
+  x_k = input(x_k, strides.x_k);
+  x_v = input(x_v, strides.x_v);
+  g_in = input(g_in, strides.g);
+  const long history = (long)slot * 3 * pitch;
+  float cq[3], ck[3];
+  float2 cv[3];
+#pragma unroll
+  for (int j = 0; j < 3; ++j) {
+    cq[j] = PLA_BF162FLOAT(cs_q[history + j * pitch + kc]);
+    ck[j] = PLA_BF162FLOAT(cs_k[history + j * pitch + kc]);
+    cv[j] = load_pair(cs_v + history + j * pitch + vc);
+  }
+  const auto conv = [](float x, float a, float b, float c, float4 w) {
+    float y = x * w.w;
+    y += a * w.x;
+    y += b * w.y;
+    y += c * w.z;
+    return ppu_silu(y);
+  };
+#pragma unroll
+  for (int t = 0; t < S; ++t) {
+    const float qa = PLA_BF162FLOAT(x_q[t * static_cast<int>(strides.x_q) + kc]);
+    const float ka = PLA_BF162FLOAT(x_k[t * static_cast<int>(strides.x_k) + kc]);
+    const float2 va = load_pair(x_v + t * static_cast<int>(strides.x_v) + vc);
+    const float g = PLA_BF162FLOAT(g_in[t * static_cast<int>(strides.g) + kc]);
+    const float gate = lower_bound * ppu_sigmoid(gate_product(alpha, g + bias));
+    d[t] = __expf(gate);
+    q[t] = conv(qa, cq[0], cq[1], cq[2], wq);
+    k[t] = conv(ka, ck[0], ck[1], ck[2], wk);
+    v[t] = make_float2(conv(va.x, cv[0].x, cv[1].x, cv[2].x, w0),
+                       conv(va.y, cv[0].y, cv[1].y, cv[2].y, w1));
+    cq[0] = cq[1]; cq[1] = cq[2]; cq[2] = qa;
+    ck[0] = ck[1]; ck[1] = ck[2]; ck[2] = ka;
+    cv[0] = cv[1]; cv[1] = cv[2]; cv[2] = va;
+    verify64_st_cs_bf16(rawk + record + t * K, PLA_FLOAT2BF16(k[t]));
+    verify64_st_cs_f32(ring_g + record + t * K, gate);
+    verify64_st_cs_pair(rawv + 2 * (record + t * K), v[t]);
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+      const long p = (3 * t + j) * pitch;
+      verify64_st_cs_bf16(ic_q + p + kc, PLA_FLOAT2BF16(cq[j]));
+      verify64_st_cs_bf16(ic_k + p + kc, PLA_FLOAT2BF16(ck[j]));
+      verify64_st_cs_pair(ic_v + p + vc, cv[j]);
+    }
+  }
+  if (tid < S) {
+    const float beta = ppu_sigmoid(PLA_BF162FLOAT(beta_in[(long)(bos + tid) * strides.beta + h]));
+    total[Layout::BETA_OFF + tid] = beta;
+    verify64_st_cs_f32(ring_beta + ((long)ring * H + h) * L + tid, beta);
+  }
+
+  verify64_reduce_terms<S>(q, k, d, lane, warp, partial);
+  __syncthreads();
+
+  const float inv = lane < 2 * S ? rsqrtf(partial[0][lane] + partial[1][lane] + L2_EPS)
+                                     * (lane < S ? scale : 1.f) : 0.f;
+#pragma unroll
+  for (int idx = tid; idx < (Layout::SUMS + 63) / 64 * 64; idx += 64) {
+    const bool is_q = idx >= Layout::KQ_OFF;
+    const int i = idx - (is_q ? Layout::KQ_OFF : Layout::KK_OFF);
+    const int row = (i >= 1) + (i >= 3) + (i >= 6) + (i >= 10) + (i >= 15) +
+                    (i >= 21) + (i >= 28) + (i >= 36) + (i >= 45);
+    const int col = i < 0 ? 0 : i - row * (row + 1) / 2;
+    const float kp = __shfl_sync(0xffffffffu, inv, (S + col) & 31, 32);
+    const float qt = __shfl_sync(0xffffffffu, inv, is_q ? row : S + row + 1, 32);
+    if (idx < Layout::SUMS)
+      total[idx] = idx < 2 * S ? inv : (partial[0][idx] + partial[1][idx]) * kp * qt;
+  }
+  __syncthreads();
+
+  float cum = 1.f;
+#pragma unroll
+  for (int t = 0; t < S; ++t) {
+    cum *= d[t];
+    float uk = cum * k[t] * total[S + t];
+    float2 uv = v[t];
+#pragma unroll
+    for (int p = 0; p < t; ++p) {
+      const float l = total[Layout::kk(t, p)];
+      uk = fmaf(-l, k[p], uk);
+      uv.x = fmaf(-l, v[p].x, uv.x);
+      uv.y = fmaf(-l, v[p].y, uv.y);
+    }
+    const float beta = total[Layout::BETA_OFF + t];
+    k[t] = uk * beta;
+    v[t] = make_float2(uv.x * beta, uv.y * beta);
+    float pq = cum * q[t] * total[t];
+    float2 pv = make_float2(0.f, 0.f);
+#pragma unroll
+    for (int p = 0; p <= t; ++p) {
+      const float r = total[Layout::kq(t, p)];
+      pq = fmaf(-r, k[p], pq);
+      pv.x = fmaf(r, v[p].x, pv.x);
+      pv.y = fmaf(r, v[p].y, pv.y);
+    }
+    qeff[t][tid] = pq;
+    reinterpret_cast<float2*>(value_bias[t])[tid] = pv;
+  }
+  __syncthreads();
+
+  // Software-pipelined .kp2 state projection. Prefetch=true double-buffers
+  // (32 regs for sv_cur+sv_nxt); Prefetch=false single-buffers to cut registers.
+  constexpr int Group = 8, Rows = ProjRows, RowStep = 64 / Group, Vec = K / (4 * Group);
+  constexpr int kPasses = V / (Rows * RowStep);
+  const int kg = tid % Group;
+  const int r_base = tid / Group;
+  const float4* state = reinterpret_cast<const float4*>(h0 + ((long)slot * H + h) * K * V);
+
+  float4 sv_cur[Rows][Vec];
+#pragma unroll
+  for (int p = 0; p < Rows; ++p)
+#pragma unroll
+    for (int i = 0; i < Vec; ++i)
+      sv_cur[p][i] = verify64_ld_cg_f4(state + (r_base + p * RowStep) * (K / 4) + kg + i * Group);
+
+#pragma unroll
+  for (int pass = 0; pass < kPasses; ++pass) {
+    const int row = r_base + pass * (Rows * RowStep);
+    float4 sv_nxt[Rows][Vec];
+    if constexpr (Prefetch) {
+      if (pass + 1 < kPasses) {
+        const int nxt_row = row + Rows * RowStep;
+#pragma unroll
+        for (int p = 0; p < Rows; ++p)
+#pragma unroll
+          for (int i = 0; i < Vec; ++i)
+            sv_nxt[p][i] =
+                verify64_ld_cg_f4(state + (nxt_row + p * RowStep) * (K / 4) + kg + i * Group);
+      }
+    }
+    float dot[Rows][S] = {};
+#pragma unroll
+    for (int i = 0; i < Vec; ++i)
+#pragma unroll
+      for (int t = 0; t < S; ++t) {
+        const float4 u = reinterpret_cast<const float4*>(qeff[t])[kg + i * Group];
+#pragma unroll
+        for (int p = 0; p < Rows; ++p) {
+          const float4 f = sv_cur[p][i];
+          dot[p][t] = fmaf(f.w, u.w, fmaf(f.z, u.z,
+                      fmaf(f.y, u.y, fmaf(f.x, u.x, dot[p][t]))));
+        }
+      }
+    if constexpr (!Prefetch) {
+      // sv_cur is dead after the FMA loop; reload now so DRAM latency overlaps
+      // the group_sums shuffle reduction below.
+      if (pass + 1 < kPasses) {
+        const int nxt_row = row + Rows * RowStep;
+#pragma unroll
+        for (int p = 0; p < Rows; ++p)
+#pragma unroll
+          for (int i = 0; i < Vec; ++i)
+            sv_cur[p][i] =
+                verify64_ld_cg_f4(state + (nxt_row + p * RowStep) * (K / 4) + kg + i * Group);
+      }
+    }
+#pragma unroll
+    for (int p = 0; p < Rows; ++p)
+      group_sums<S, Group>(dot[p], lane, [&](int t, float x) {
+        const int j = row + p * RowStep;
+        value_bias[t][j] += x;
+      });
+    if constexpr (Prefetch) {
+      if (pass + 1 < kPasses) {
+#pragma unroll
+        for (int p = 0; p < Rows; ++p)
+#pragma unroll
+          for (int i = 0; i < Vec; ++i)
+            sv_cur[p][i] = sv_nxt[p][i];
+      }
+    }
+  }
+  __syncthreads();
+  if constexpr (sizeof...(Norm)) {
+    const auto& onorm = (norm, ...);
+    const int i = lane * 4, ch = h * V + i;
+    // FP32 [128] views may carry a storage offset (4-byte alignment only),
+    // so the 16-byte vector load needs an alignment guard.
+    float4 w_reg;
+    if ((reinterpret_cast<uintptr_t>(onorm.weight) & 15) == 0) {
+      w_reg = __ldg(reinterpret_cast<const float4*>(onorm.weight + i));
+    } else {
+      w_reg = make_float4(onorm.weight[i], onorm.weight[i + 1],
+                          onorm.weight[i + 2], onorm.weight[i + 3]);
+    }
+    const bool gate_u2_ok =
+        ((reinterpret_cast<uintptr_t>(onorm.gate) & 7u) == 0) && ((onorm.gate_stride & 3L) == 0);
+    const bool out_u2_ok = (reinterpret_cast<uintptr_t>(out) & 7u) == 0;
+#pragma unroll
+    for (int t = warp; t < S; t += 2) {
+      const long tok = bos + t;
+      const float4 o = reinterpret_cast<const float4*>(value_bias[t])[lane];
+      const float rms = rsqrtf(
+          bfly_add(o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w, 32) * (1.f / V) + onorm.eps);
+      const BF16* gptr = static_cast<const BF16*>(onorm.gate) + tok * onorm.gate_stride + ch;
+      float2 g01, g23;
+      if (gate_u2_ok) {
+        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(gptr));
+        g01 = PLA_BF1622FLOAT2(*reinterpret_cast<const Pair*>(&raw.x));
+        g23 = PLA_BF1622FLOAT2(*reinterpret_cast<const Pair*>(&raw.y));
+      } else {
+        g01 = make_float2(PLA_BF162FLOAT(gptr[0]), PLA_BF162FLOAT(gptr[1]));
+        g23 = make_float2(PLA_BF162FLOAT(gptr[2]), PLA_BF162FLOAT(gptr[3]));
+      }
+      const float2 y01 = make_float2(
+          o.x * rms * w_reg.x * ppu_sigmoid(g01.x),
+          o.y * rms * w_reg.y * ppu_sigmoid(g01.y));
+      const float2 y23 = make_float2(
+          o.z * rms * w_reg.z * ppu_sigmoid(g23.x),
+          o.w * rms * w_reg.w * ppu_sigmoid(g23.y));
+      BF16* dst = out + tok * H * V + ch;
+      if (out_u2_ok) {
+        const Pair p0 = PLA_FLOAT22BF162_RN(y01);
+        const Pair p1 = PLA_FLOAT22BF162_RN(y23);
+        const uint2 packed = make_uint2(
+            *reinterpret_cast<const uint32_t*>(&p0),
+            *reinterpret_cast<const uint32_t*>(&p1));
+        *reinterpret_cast<uint2*>(dst) = packed;
+      } else {
+        store_pair(dst, y01);
+        store_pair(dst + 2, y23);
+      }
+    }
+  } else {
+#pragma unroll
+    for (int t = 0; t < S; ++t)
+      store_pair(out + (long)(bos + t) * H * V + vc, reinterpret_cast<const float2*>(value_bias[t])[tid]);
+  }
+}
+
+// Mode 2 (256T / 8-warp): mirrors fold_dk64_fast_kernel single-pass state
+// projection (ROWS=4, ROW_STEP=32, Vec=2). Warps 2..7 prefetch 75% of h0 via
+// .kp2 loads in parallel with Warps 0..1 running conv + .kp4 stores + split
+// triangular solve; all 256 threads project h0 in a single pass into conflict-free
+// value_bias[S][V+4], then 7 warps execute fused vectorized onorm in parallel.
+template <int S, typename... Norm>
+__global__ __launch_bounds__(256) void verify64_steps_256(
+    const BF16* __restrict__ x_q, const BF16* __restrict__ x_k,
+    const BF16* __restrict__ x_v, const BF16* __restrict__ g_in,
+    const BF16* __restrict__ beta_in, const float* __restrict__ w_q,
+    const float* __restrict__ w_k, const float* __restrict__ w_v,
+    const BF16* __restrict__ cs_q, const BF16* __restrict__ cs_k,
+    const BF16* __restrict__ cs_v, const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias, BF16* __restrict__ out,
+    BF16* __restrict__ ic_q, BF16* __restrict__ ic_k,
+    BF16* __restrict__ ic_v, BF16* __restrict__ rawv, BF16* __restrict__ rawk,
+    float* __restrict__ ring_g, float* __restrict__ ring_beta,
+    IndexArg slot_idx, IndexArg scratch_idx, IndexArg cu, int H, int L,
+    float scale, float lower_bound, VerifyStrides strides,
+    const float* __restrict__ h0, Norm... norm) {
+  constexpr int K = 64, V = 128, V_PAD = V + 4;
+  constexpr int Group = 8, Rows = 4, RowStep = 32, Vec = 2;
+  static_assert(S >= 2 && S <= 10 && sizeof...(Norm) <= 1);
+  using Layout = VerifySteps<S>;
+  using Pair = __ppu_bfloat162;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int h = blockIdx.x, n = blockIdx.y;
+  const auto load_pair = [](const BF16* p) {
+    return PLA_BF1622FLOAT2(*reinterpret_cast<const Pair*>(p));
+  };
+  const auto store_pair = [](BF16* p, float2 x) {
+    *reinterpret_cast<Pair*>(p) = PLA_FLOAT22BF162_RN(x);
+  };
+
+  const int slot = pla::kda_mtp::checked_index(slot_idx, n);
+  const int scratch = pla::kda_mtp::checked_index(scratch_idx, n);
+  const int bos = pla::kda_mtp::checked_index(cu, n);
+  const int eos = pla::kda_mtp::checked_index(cu, n + 1);
+  const auto& replay = strides.replay;
+  const int ring = replay.rings.data ? pla::kda_mtp::checked_index(replay.rings, n) : slot;
+  if (bos < 0 || eos < bos || eos > replay.tokens || eos - bos != S ||
+      slot >= replay.state_slots) return;
+  if (slot < 0) {
+    const int ch = h * V + lane * 4;
+#pragma unroll
+    for (int t = warp; t < S; t += 8) {
+      BF16* dst = out + (long)(bos + t) * H * V + ch;
+      store_pair(dst, make_float2(0.f, 0.f));
+      store_pair(dst + 2, make_float2(0.f, 0.f));
+    }
+    return;
+  }
+  if (ring < 0 || ring >= replay.ring_rows ||
+      scratch < 0 || scratch >= replay.scratch_rows) return;
+
+  __shared__ float partial[2][Layout::SUMS], total[Layout::TOTAL];
+  __shared__ __align__(16) float qeff[S][K];
+  __shared__ __align__(16) float value_bias[S][V_PAD];
+
+  const int kg = tid & 7;
+  const int v_local = tid >> 3;
+  const float4* state = reinterpret_cast<const float4*>(h0 + ((long)slot * H + h) * K * V);
+  float4 st[Rows][Vec];
+  float q[S], k[S], d[S];
+  float2 v[S];
+
+  // Phase 1: Warps 0..1 run conv + .kp4 ring/conv stores + split reduction
+  // while Warps 2..7 immediately issue 75% of h0 .kp2 loads in parallel.
+  if (tid < 64) {
+    const int kc = h * K + tid, vc = 2 * kc, pitch = H * (2 * K + V);
+    const float4 wq = reinterpret_cast<const float4*>(w_q)[kc];
+    const float4 wk = reinterpret_cast<const float4*>(w_k)[kc];
+    const float4 w0 = reinterpret_cast<const float4*>(w_v)[vc];
+    const float4 w1 = reinterpret_cast<const float4*>(w_v)[vc + 1];
+    const float bias = dt_bias[kc], alpha = __expf(a_log[h]);
+    const long record = ((long)ring * H + h) * L * K + tid;
+    BF16* ic_q_r = ic_q + (long)scratch * strides.ic_q.row;
+    BF16* ic_k_r = ic_k + (long)scratch * strides.ic_k.row;
+    BF16* ic_v_r = ic_v + (long)scratch * strides.ic_v.row;
+    const BF16* xq_r = x_q + (long)bos * strides.x_q;
+    const BF16* xk_r = x_k + (long)bos * strides.x_k;
+    const BF16* xv_r = x_v + (long)bos * strides.x_v;
+    const BF16* g_r = g_in + (long)bos * strides.g;
+    const long history = (long)slot * 3 * pitch;
+    float cq[3], ck[3];
+    float2 cv[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+      cq[j] = PLA_BF162FLOAT(cs_q[history + j * pitch + kc]);
+      ck[j] = PLA_BF162FLOAT(cs_k[history + j * pitch + kc]);
+      cv[j] = load_pair(cs_v + history + j * pitch + vc);
+    }
+    const auto conv = [](float x, float a, float b, float c, float4 w) {
+      float y = x * w.w;
+      y += a * w.x;
+      y += b * w.y;
+      y += c * w.z;
+      return ppu_silu(y);
+    };
+#pragma unroll
+    for (int t = 0; t < S; ++t) {
+      const float qa = PLA_BF162FLOAT(xq_r[t * static_cast<int>(strides.x_q) + kc]);
+      const float ka = PLA_BF162FLOAT(xk_r[t * static_cast<int>(strides.x_k) + kc]);
+      const float2 va = load_pair(xv_r + t * static_cast<int>(strides.x_v) + vc);
+      const float g = PLA_BF162FLOAT(g_r[t * static_cast<int>(strides.g) + kc]);
+      const float gate = lower_bound * ppu_sigmoid(gate_product(alpha, g + bias));
+      d[t] = __expf(gate);
+      q[t] = conv(qa, cq[0], cq[1], cq[2], wq);
+      k[t] = conv(ka, ck[0], ck[1], ck[2], wk);
+      v[t] = make_float2(conv(va.x, cv[0].x, cv[1].x, cv[2].x, w0),
+                         conv(va.y, cv[0].y, cv[1].y, cv[2].y, w1));
+      cq[0] = cq[1]; cq[1] = cq[2]; cq[2] = qa;
+      ck[0] = ck[1]; ck[1] = ck[2]; ck[2] = ka;
+      cv[0] = cv[1]; cv[1] = cv[2]; cv[2] = va;
+      verify64_st_cs_bf16(rawk + record + t * K, PLA_FLOAT2BF16(k[t]));
+      verify64_st_cs_f32(ring_g + record + t * K, gate);
+      verify64_st_cs_pair(rawv + 2 * (record + t * K), v[t]);
+#pragma unroll
+      for (int j = 0; j < 3; ++j) {
+        const long p = (3 * t + j) * pitch;
+        verify64_st_cs_bf16(ic_q_r + p + kc, PLA_FLOAT2BF16(cq[j]));
+        verify64_st_cs_bf16(ic_k_r + p + kc, PLA_FLOAT2BF16(ck[j]));
+        verify64_st_cs_pair(ic_v_r + p + vc, cv[j]);
+      }
+    }
+    if (tid < S) {
+      const float beta = ppu_sigmoid(PLA_BF162FLOAT(beta_in[(long)(bos + tid) * strides.beta + h]));
+      total[Layout::BETA_OFF + tid] = beta;
+      verify64_st_cs_f32(ring_beta + ((long)ring * H + h) * L + tid, beta);
+    }
+    verify64_reduce_terms<S>(q, k, d, lane, warp, partial);
+  } else {
+#pragma unroll
+    for (int p = 0; p < Rows; ++p)
+#pragma unroll
+      for (int i = 0; i < Vec; ++i)
+        st[p][i] = verify64_ld_cg_f4(state + (v_local + p * RowStep) * (K / 4) + kg + i * Group);
+  }
+  __syncthreads();
+
+  // Phase 2: Warps 0..1 normalize L/R triangles.
+  if (tid < 64) {
+    const float inv = lane < 2 * S ? rsqrtf(partial[0][lane] + partial[1][lane] + L2_EPS)
+                                       * (lane < S ? scale : 1.f) : 0.f;
+#pragma unroll
+    for (int idx = tid; idx < (Layout::SUMS + 63) / 64 * 64; idx += 64) {
+      const bool is_q = idx >= Layout::KQ_OFF;
+      const int i = idx - (is_q ? Layout::KQ_OFF : Layout::KK_OFF);
+      const int row = (i >= 1) + (i >= 3) + (i >= 6) + (i >= 10) + (i >= 15) +
+                      (i >= 21) + (i >= 28) + (i >= 36) + (i >= 45);
+      const int col = i < 0 ? 0 : i - row * (row + 1) / 2;
+      const float kp = __shfl_sync(0xffffffffu, inv, (S + col) & 31, 32);
+      const float qt = __shfl_sync(0xffffffffu, inv, is_q ? row : S + row + 1, 32);
+      if (idx < Layout::SUMS)
+        total[idx] = idx < 2 * S ? inv : (partial[0][idx] + partial[1][idx]) * kp * qt;
+    }
+  }
+  __syncthreads();
+
+  // Phase 3: Warps 0..1 solve qeff/value_bias, then load their 25% of h0.
+  if (tid < 64) {
+    float cum = 1.f;
+#pragma unroll
+    for (int t = 0; t < S; ++t) {
+      cum *= d[t];
+      float uk = cum * k[t] * total[S + t];
+      float2 uv = v[t];
+#pragma unroll
+      for (int p = 0; p < t; ++p) {
+        const float l = total[Layout::kk(t, p)];
+        uk = fmaf(-l, k[p], uk);
+        uv.x = fmaf(-l, v[p].x, uv.x);
+        uv.y = fmaf(-l, v[p].y, uv.y);
+      }
+      const float beta = total[Layout::BETA_OFF + t];
+      k[t] = uk * beta;
+      v[t] = make_float2(uv.x * beta, uv.y * beta);
+      float pq = cum * q[t] * total[t];
+      float2 pv = make_float2(0.f, 0.f);
+#pragma unroll
+      for (int p = 0; p <= t; ++p) {
+        const float r = total[Layout::kq(t, p)];
+        pq = fmaf(-r, k[p], pq);
+        pv.x = fmaf(r, v[p].x, pv.x);
+        pv.y = fmaf(r, v[p].y, pv.y);
+      }
+      qeff[t][tid] = pq;
+      reinterpret_cast<float2*>(value_bias[t])[tid] = pv;
+    }
+#pragma unroll
+    for (int p = 0; p < Rows; ++p)
+#pragma unroll
+      for (int i = 0; i < Vec; ++i)
+        st[p][i] = verify64_ld_cg_f4(state + (v_local + p * RowStep) * (K / 4) + kg + i * Group);
+  }
+  __syncthreads();
+
+  // Phase 4: All 256 threads project the entire [128, 64] head in 1 single pass.
+  float dot[Rows][S] = {};
+#pragma unroll
+  for (int i = 0; i < Vec; ++i)
+#pragma unroll
+    for (int t = 0; t < S; ++t) {
+      const float4 u = reinterpret_cast<const float4*>(qeff[t])[kg + i * Group];
+#pragma unroll
+      for (int p = 0; p < Rows; ++p) {
+        const float4 f = st[p][i];
+        dot[p][t] = fmaf(f.w, u.w, fmaf(f.z, u.z,
+                    fmaf(f.y, u.y, fmaf(f.x, u.x, dot[p][t]))));
+      }
+    }
+#pragma unroll
+  for (int p = 0; p < Rows; ++p)
+    group_sums<S, Group>(dot[p], lane, [&](int t, float x) {
+      value_bias[t][v_local + p * RowStep] += x;
+    });
+  __syncthreads();
+
+  // Phase 5: 1-shot parallel epilogue (up to 8 steps concurrently across 8 warps).
+  const int i = lane * 4, ch = h * V + i;
+  const bool out_u2_ok = (reinterpret_cast<uintptr_t>(out) & 7u) == 0;
+  if constexpr (sizeof...(Norm)) {
+    const auto& onorm = (norm, ...);
+    // FP32 [128] views may carry a storage offset (4-byte alignment only),
+    // so the 16-byte vector load needs an alignment guard.
+    float4 w_reg;
+    if ((reinterpret_cast<uintptr_t>(onorm.weight) & 15) == 0) {
+      w_reg = __ldg(reinterpret_cast<const float4*>(onorm.weight + i));
+    } else {
+      w_reg = make_float4(onorm.weight[i], onorm.weight[i + 1],
+                          onorm.weight[i + 2], onorm.weight[i + 3]);
+    }
+    const bool gate_u2_ok =
+        ((reinterpret_cast<uintptr_t>(onorm.gate) & 7u) == 0) && ((onorm.gate_stride & 3L) == 0);
+#pragma unroll
+    for (int t = warp; t < S; t += 8) {
+      const long tok = bos + t;
+      const float4 o = reinterpret_cast<const float4*>(value_bias[t])[lane];
+      const float rms = rsqrtf(
+          bfly_add(o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w, 32) * (1.f / V) + onorm.eps);
+      const BF16* gptr = static_cast<const BF16*>(onorm.gate) + tok * onorm.gate_stride + ch;
+      float2 g01, g23;
+      if (gate_u2_ok) {
+        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(gptr));
+        g01 = PLA_BF1622FLOAT2(*reinterpret_cast<const Pair*>(&raw.x));
+        g23 = PLA_BF1622FLOAT2(*reinterpret_cast<const Pair*>(&raw.y));
+      } else {
+        g01 = make_float2(PLA_BF162FLOAT(gptr[0]), PLA_BF162FLOAT(gptr[1]));
+        g23 = make_float2(PLA_BF162FLOAT(gptr[2]), PLA_BF162FLOAT(gptr[3]));
+      }
+      const float2 y01 = make_float2(
+          o.x * rms * w_reg.x * ppu_sigmoid(g01.x),
+          o.y * rms * w_reg.y * ppu_sigmoid(g01.y));
+      const float2 y23 = make_float2(
+          o.z * rms * w_reg.z * ppu_sigmoid(g23.x),
+          o.w * rms * w_reg.w * ppu_sigmoid(g23.y));
+      BF16* dst = out + tok * H * V + ch;
+      if (out_u2_ok) {
+        const Pair p0 = PLA_FLOAT22BF162_RN(y01);
+        const Pair p1 = PLA_FLOAT22BF162_RN(y23);
+        const uint2 packed = make_uint2(
+            *reinterpret_cast<const uint32_t*>(&p0),
+            *reinterpret_cast<const uint32_t*>(&p1));
+        *reinterpret_cast<uint2*>(dst) = packed;
+      } else {
+        store_pair(dst, y01);
+        store_pair(dst + 2, y23);
+      }
+    }
+  } else {
+#pragma unroll
+    for (int t = warp; t < S; t += 8) {
+      const float4 o = reinterpret_cast<const float4*>(value_bias[t])[lane];
+      BF16* dst = out + (long)(bos + t) * H * V + ch;
+      if (out_u2_ok) {
+        const Pair p0 = PLA_FLOAT22BF162_RN(make_float2(o.x, o.y));
+        const Pair p1 = PLA_FLOAT22BF162_RN(make_float2(o.z, o.w));
+        const uint2 packed = make_uint2(
+            *reinterpret_cast<const uint32_t*>(&p0),
+            *reinterpret_cast<const uint32_t*>(&p1));
+        *reinterpret_cast<uint2*>(dst) = packed;
+      } else {
+        store_pair(dst, make_float2(o.x, o.y));
+        store_pair(dst + 2, make_float2(o.z, o.w));
+      }
+    }
+  }
+}
+
 template <int STEPS, int VS, bool EAGER, Out MODE, bool NATIVE = false,
           typename StateT = float, int DK = DIM, typename... Args>
 __global__ __launch_bounds__((MODE == Out::kNormWide256 || MODE == Out::kNormWide256Prefetch4) ? 256 : 128) void verify_steps_kernel(
@@ -2459,6 +3145,56 @@ void launch_verify_typed(
         const auto launch = [&](auto steps) {
           constexpr int count = decltype(steps)::value;
           if (packed64) {
+            // The optional DK64 kernels take FP32 checkpoints. BF16 uses
+            // the typed packed kernel below for every VERIFY64 mode.
+            if constexpr (std::is_same_v<StateT, float>) {
+              const int64_t v64_mode = pla::kda_mtp::verify64_opt_mode();
+              if (v64_mode == 2) {
+                if (norm)
+                  verify64_steps_256<count, OnormArgs>
+                      <<<dim3(H, N), 256, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
+                else
+                  verify64_steps_256<count>
+                      <<<dim3(H, N), 256, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);
+                return;
+              }
+              if (v64_mode >= 1) {
+                if (v64_mode == 3) {
+                  if (norm)
+                    verify64_steps_opt<count, 2, false, OnormArgs>
+                        <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
+                  else
+                    verify64_steps_opt<count, 2, false>
+                        <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);
+                  return;
+                }
+                if (v64_mode == 4) {
+                  if (norm)
+                    verify64_steps_opt<count, 1, false, OnormArgs>
+                        <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
+                  else
+                    verify64_steps_opt<count, 1, false>
+                        <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);
+                  return;
+                }
+                if (v64_mode == 5) {
+                  if (norm)
+                    verify64_steps_opt<count, 1, true, OnormArgs>
+                        <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
+                  else
+                    verify64_steps_opt<count, 1, true>
+                        <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);
+                  return;
+                }
+                if (norm)
+                  verify64_steps_opt<count, 2, true, OnormArgs>
+                      <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
+                else
+                  verify64_steps_opt<count, 2, true>
+                      <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);
+                return;
+              }
+            }
             if (norm)
               verify64_steps<count, StateT, OnormArgs>
                   <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
