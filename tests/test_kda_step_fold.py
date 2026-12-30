@@ -30,6 +30,7 @@
 
 """Dense K64 step fold. No dependency on a serving framework."""
 import importlib
+import itertools
 import os
 import subprocess
 import sys
@@ -53,7 +54,7 @@ def _case(t, sliding=False, norm=False, heads=3, batch=4, layers=2, dtype=torch.
         return rand(*shape, dtype=torch.float32)
 
     def ring(dim):
-        return torch.full((layers, n, h, 8, dim), float("nan"), device="cuda")
+        return torch.full((layers, n, h, 16, dim), float("nan"), device="cuda")
 
     state = dict(
         recurrent_state=rand(layers, n, h, 128, 64, dtype=dtype) * 0.125,
@@ -470,7 +471,7 @@ class TestKdaStepFold(unittest.TestCase):
         # DLPack produces distinct StorageImpls for the same device addresses.
         wrap = torch.utils.dlpack.from_dlpack
         scratch = x["intermediate_state_indices"]
-        h = x["recurrent_state"][1].flatten()
+        h = x["recurrent_state"][1:3].flatten()
         window = x["intermediate_conv_window"]
         cases = (
             ("out", x["conv_state"][0].view(1, 6, 1, 128)),
@@ -567,13 +568,13 @@ class TestKdaStepFold(unittest.TestCase):
         else:
             _close(x["d_cache"][:1, :, :t], d)
 
-    def test_fp32_triangular_cancellation_per_token(self):
+    def test_triangular_cancellation_per_token(self):
         from pla.decode import kda_replayssm_sglang as api
 
-        for t in (2, 4, 8):
-            with self.subTest(steps=t):
+        for t, dtype in itertools.product((2, 4, 8), _STATE_DTYPES):
+            with self.subTest(steps=t, dtype=dtype):
                 b = 6
-                _, (x,), _, _ = _case(t, heads=1, batch=b, layers=1, dtype=torch.float32)
+                _, (x,), _, _ = _case(t, heads=1, batch=b, layers=1, dtype=dtype)
                 slots, rec = x["ssm_state_indices"], x["record_indices"]
                 h = x["recurrent_state"].fill_(2**26)
                 x["conv_state"].zero_()
@@ -616,6 +617,89 @@ class TestKdaStepFold(unittest.TestCase):
                                            rtol=1.e-5, atol=1.e-8)
                 self.assertTrue(torch.equal(h[slots].cpu().double(), initial))
                 self.assertFalse(x["pending_lens"].count_nonzero())
+
+    def test_mixed_qkv_address_and_record_capacity(self):
+        from pla.decode import kda_replayssm_sglang as api
+
+        state, (x,), _, win = _case(4, heads=1, batch=1, layers=1)
+        raw = x["mixed_qkv"].new_empty(4*256 + 1)
+        misaligned = torch.utils.dlpack.from_dlpack(raw[1:].view(4, 256))
+        self.assertEqual(misaligned.storage_offset(), 0)
+        self.assertEqual(misaligned.data_ptr() % 4, 2)
+        before = win.clone()
+        with self.assertRaisesRegex(RuntimeError, "misaligned"):
+            api.kda_step_fold_verify(**dict(x, mixed_qkv=misaligned))
+        # Test the shared binding directly, bypassing the Python stride check.
+        odd = raw.new_empty(4, 257)[:, :256]
+        with self.assertRaisesRegex(RuntimeError, "pair-aligned"):
+            api._C.kda_step_fold_verify(
+                odd, x["g"], x["beta"], x["conv_weight"], x["A_log"], x["dt_bias"].flatten(),
+                x["conv_state"], x["recurrent_state"], x["d_cache"], x["k_cache"],
+                x["g_cache"], x["pending_lens"], x["intermediate_conv_window"],
+                x["ssm_state_indices"], x["record_indices"], x["intermediate_state_indices"],
+                x["cu_seqlens"], raw.new_empty(1, 4, 1, 128), x["lower_bound"],
+                None, None, None, None)
+        for length in (7, 8):
+            records = {key: x[key][:, :, :length].contiguous()
+                       for key in ("d_cache", "k_cache", "g_cache")}
+            if length == 7:
+                with self.assertRaisesRegex(RuntimeError, "cache length"):
+                    api.kda_step_fold_verify(**{**x, **records})
+                self.assertTrue(torch.equal(win, before))
+                self.assertFalse(state["pending_lens"].count_nonzero())
+            else:
+                self.assertTrue(torch.isfinite(api.kda_step_fold_verify(**{**x, **records})).all())
+
+    def test_repaired_prefix_survives_materialize_and_next_verify(self):
+        for dtype in _STATE_DTYPES:
+            for t in (2, 4, 8):
+                with self.subTest(dtype=dtype, steps=t):
+                    self._check_repaired_prefix(dtype, t)
+
+    def _check_repaired_prefix(self, dtype, t):
+        from pla.decode import kda_replayssm_sglang as api
+
+        state, (x,), conv, _ = _case(t, heads=1, batch=3, layers=1, dtype=dtype)
+        slots, records = x["ssm_state_indices"], x["record_indices"]
+        h = x["recurrent_state"].fill_(2**26)
+        h[slots[2]] = -(2**26)
+        conv.zero_()
+        x["conv_weight"].zero_()[:, -1] = 1
+        x["g"].fill_(-100)
+        x["A_log"].zero_()
+        x["dt_bias"].zero_()
+        x["beta"].fill_(20).view(3, t)[2].zero_()
+        q, k, v = x["mixed_qkv"].zero_().view(3, t, 256).split((64, 64, 128), -1)
+        # One saturated update, then two orthogonal updates with no near-parallel pair.
+        q[0, 0].fill_(1)
+        k[0, 0].fill_(1)
+        q[1, 0, 2] = k[1, 0, 0] = 80
+        q[1, 1, :2] = k[1, 1, 1] = 80
+        # Moderate beta: the last addition, not the dot, loses the residual.
+        q[2, 0].fill_(128)
+        k[2, 0].fill_(128)
+        v[2, 0].fill_(2**29)
+        ref, hs, *_ = _reference(x, h[slots].cpu().double(), x["conv_state"][records].cpu().double(), t)
+        ids = torch.empty_like(records)
+        out = api.kda_step_fold_verify(**x, commit_indices=ids).view_as(ref).cpu().double()
+        for j in range(t):
+            torch.testing.assert_close(out[:, j], ref[:, j], rtol=.005, atol=1.e-12)
+        counts = records.new_tensor([1, 2, 1])
+        api.kda_step_fold_commit(pending_lens=state["pending_lens"], commit_indices=ids,
+                                 accept_lens=counts, spec_len=t)
+        saved = {name: tensor.clone() for name, tensor in state.items()}
+        api.kda_step_fold_materialize(**saved, state_batch_indices=slots, commit_indices=ids)
+        expected = hs[torch.arange(3), counts.cpu()-1]
+        got = saved["recurrent_state"][0, slots].cpu().double()
+        torch.testing.assert_close(got, expected, rtol=.002, atol=1.e-12)
+        # Reuse the pools with a normal window. The old repair must be consumed
+        # once, even when the new records overwrite the previous coefficients.
+        x["mixed_qkv"].zero_()
+        x["beta"].zero_()
+        api.kda_step_fold_verify(**x)
+        self.assertTrue(torch.equal(state["recurrent_state"], saved["recurrent_state"]))
+        self.assertFalse(state["pending_lens"].count_nonzero())
+        self.assertFalse(x["g_cache"][records, :, x["g_cache"].size(2)//2, 0].count_nonzero())
 
     def test_fp32_low_bits_and_pitched_slots(self):
         from pla.decode import kda_replayssm_sglang as api

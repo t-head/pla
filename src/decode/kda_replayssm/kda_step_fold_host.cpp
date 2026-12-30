@@ -173,6 +173,7 @@ step::State records(const Tensor& h, const Tensor& d, const Tensor& k, const Ten
                     const Tensor& pending) {
   TORCH_CHECK(d.dim() == pending.dim()+2, "invalid D rank");
   auto s = counts(pending, d.size(-2));
+  TORCH_CHECK(s.length >= 4, "KDA step fold requires room for high and low records");
   TORCH_CHECK(h.dim() == pending.dim() + 2 && h.size(-4) > 0 && h.size(-4) <= INT32_MAX,
               "invalid KDA step fold H rank or slot count");
   s.h_slots = int(h.size(-4));
@@ -248,7 +249,8 @@ void verify(const Tensor& x, const Tensor& g, const Tensor& beta, const Tensor& 
   const int64_t n = slots.numel(), tokens = x.size(0), heads = p.state.heads, width = heads * 256;
   TORCH_CHECK(pending.device() == x.device() && n > 0 && n <= 65535 &&
               tokens % n == 0 && tokens / n >= 2 && tokens / n <= 8 &&
-              tokens / n <= p.state.length, "expected 2..8 dense tokens per sequence");
+              tokens / n <= p.state.length / 2,
+              "expected 2..8 dense tokens per sequence and cache length >= 2 * steps");
   const int steps = int(tokens/n);
   TORCH_CHECK(std::isfinite(bound) && std::isfinite(float(bound)) && bound < 0,
               "expected negative finite lower_bound");
@@ -258,6 +260,8 @@ void verify(const Tensor& x, const Tensor& g, const Tensor& beta, const Tensor& 
     return v.stride(0);
   };
   p.xs = rows(x,width,"mixed_qkv");
+  aligned(x,4);
+  TORCH_CHECK(p.xs % 2 == 0, "mixed_qkv needs a pair-aligned row stride");
   p.gs = rows(g,heads*64,"g");
   p.bs = rows(beta,heads,"beta");
   check(w,x,at::kFloat,{width,4},"conv_weight");

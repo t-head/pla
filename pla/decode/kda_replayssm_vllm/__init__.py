@@ -285,10 +285,12 @@ def kda_step_fold_verify(
     One layer, K=64, V=128, T=2..8. mixed_qkv is [B*T, H*256] in Q|K|V
     order. Conv state is [slots, 3, H*256], window [scratch, T, 3, H*256].
     Dense and overlapping sliding windows are supported. recurrent_state
-    selects BF16 or FP32 H [state_slots,H,128,64]. FP32 H uses FP32 fold
-    and projection arithmetic. Activations and output remain BF16.
-    D, normalized K and log-gate are separate contiguous
-    FP32 [slots,H,L,128/64/64] buffers, with T <= L <= 32. pending_lens is
+    selects BF16 or FP32 H [state_slots,H,128,64]. Both use FP32 projections
+    and BF16 activations and output. D, normalized K and log-gate are separate
+    contiguous FP32 [slots,H,L,128/64/64] buffers with 2*T <= L <= 32.
+    Reserve L >= 2*max(T) when changing window sizes. The second half stores
+    low parts for repaired D/K and a repair flag in the gate buffer. Preserve
+    both halves until Fold. They describe a single window. pending_lens is
     int32 [slots,H], initially zero. Each live slot, record and scratch row is
     unique within the batch. ssm_state_indices select H and record_indices
     select the records, pending lengths and conv state. Negative slots denote
