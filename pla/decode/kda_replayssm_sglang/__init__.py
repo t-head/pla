@@ -297,7 +297,8 @@ def kda_step_fold_verify(
     To commit after sampling, supply a separate contiguous int32 [B] tensor
     as commit_indices. VERIFY writes the record index for each live row and
     -1 for each skipped row. Layers with identical mappings and pool sizes
-    can share this buffer. Pass it unchanged to kda_step_fold_commit.
+    can share this buffer. Pass it unchanged to kda_step_fold_commit and,
+    if materializing this batch, to kda_step_fold_materialize.
 
     This updates H only for the previous prefix and overwrites the records.
     Never feed the resulting records to the raw K/V replay API.
@@ -339,13 +340,16 @@ def kda_step_fold_commit(
     Use the commit_indices output of VERIFY, never the raw record_indices.
     pending_lens may cover one layer or all layers [layers,slots,heads].
     accept_lens counts accepted positions including the bonus, in [0,spec_len].
-    For optional conv rollback pass the all-layer width-major pools and
-    zero-based step indices (-1 skips). H remains deferred until next VERIFY.
+    For conv rollback pass the all-layer width-major pools, zero-based step
+    indices (-1 skips) and the same intermediate_state_indices as VERIFY.
+    Scratch rows can differ from batch rows. H remains deferred.
     """
-    conv = (conv_state, intermediate_conv_window, last_correct_step_indices)
-    if any(x is not None for x in (*conv, intermediate_state_indices)):
+    conv = (conv_state, intermediate_conv_window, last_correct_step_indices,
+            intermediate_state_indices)
+    if any(x is not None for x in conv):
         if any(x is None for x in conv):
-            raise ValueError("conv rollback needs state, window and last correct steps")
+            raise ValueError("conv rollback requires state, window, last correct steps "
+                             "and VERIFY's intermediate_state_indices")
         # Check metadata before the first in-place write to the conv pool.
         if (pending_lens.ndim != 3 or pending_lens.dtype != torch.int32
                 or not pending_lens.is_contiguous() or conv_state.ndim != 4
@@ -380,14 +384,20 @@ def kda_step_fold_materialize(
     g_cache: torch.Tensor,
     pending_lens: torch.Tensor,
     state_batch_indices: torch.Tensor,
-    record_indices: torch.Tensor,
+    commit_indices: Optional[torch.Tensor] = None,
+    export_record_indices: Optional[torch.Tensor] = None,
 ) -> None:
-    """Flush selected slots before copying, exporting or reading H outside VERIFY.
+    """Consume pending lengths once before reading H outside VERIFY.
 
-    Accepts either per-layer buffers or buffers with a leading layer dimension.
-    The operation consumes pending lengths and is idempotent.
+    For the current batch, pair VERIFY's ssm_state_indices with its filtered
+    commit_indices. A skipped row can still have a valid raw record index.
+    For an independent export or copy, pass export_record_indices with the
+    caller's selected H slots. Each pair must belong to the same request.
+    Both modes accept per-layer or all-layer buffers.
     """
+    if (commit_indices is None) == (export_record_indices is None):
+        raise ValueError("pass exactly one of commit_indices or export_record_indices")
     _C.kda_step_fold_materialize(
         recurrent_state, d_cache, k_cache, g_cache, pending_lens, state_batch_indices,
-        record_indices,
+        commit_indices if commit_indices is not None else export_record_indices,
     )

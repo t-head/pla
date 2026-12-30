@@ -177,10 +177,12 @@ def _run_steps(t, sliding, norm, dtype):
         record.copy_(record.roll(1))
     selected = torch.cat((slots, slots[:1], slots.new_tensor([-1])))
     selected_rec = torch.cat((record, record[:1], record.new_tensor([-1])))
-    api.kda_step_fold_materialize(**state, state_batch_indices=selected, record_indices=selected_rec)
+    api.kda_step_fold_materialize(**state, state_batch_indices=selected,
+                                  export_record_indices=selected_rec)
     _close(h, golden, h_limit)
     snapshot = h.clone()
-    api.kda_step_fold_materialize(**state, state_batch_indices=selected, record_indices=selected_rec)
+    api.kda_step_fold_materialize(**state, state_batch_indices=selected,
+                                  export_record_indices=selected_rec)
     assert torch.equal(snapshot, h) and not state["pending_lens"].count_nonzero()
 
 
@@ -210,11 +212,12 @@ def _bypass_worker():
     rollback = {}
     if hasattr(api._C, "conv_window_scatter"):
         rollback = dict(conv_state=conv, intermediate_conv_window=win,
-                        last_correct_step_indices=torch.ones_like(indices))
+                        last_correct_step_indices=torch.ones_like(indices),
+                        intermediate_state_indices=x["intermediate_state_indices"])
     api.kda_step_fold_commit(pending_lens=pending, commit_indices=indices,
                              accept_lens=torch.full_like(indices, 2), spec_len=2, **rollback)
     api.kda_step_fold_materialize(**state, state_batch_indices=x["ssm_state_indices"],
-                                  record_indices=x["record_indices"])
+                                  commit_indices=indices)
     for actual, expected in zip(watched, before):
         assert torch.equal(actual, expected)
 
@@ -253,6 +256,19 @@ def _check_padding_commit(api, *, rollback):
     assert torch.equal(pending, expected)
     assert torch.equal(conv, saved_conv)
 
+    # Rows 3 and 5 have valid H and record slots but failed VERIFY. Their
+    # records still contain NaNs and their old pending lengths must survive.
+    slots = x["ssm_state_indices"]
+    h = state["recurrent_state"]
+    before = h.clone()
+    api.kda_step_fold_materialize(**state, state_batch_indices=slots, commit_indices=indices)
+    expected[:, 0] = 0
+    assert torch.equal(pending, expected)
+    assert torch.isfinite(h).all()
+    assert not torch.equal(h[:, slots[0]], before[:, slots[0]])
+    before[:, slots[0]] = h[:, slots[0]]
+    assert torch.equal(h, before)
+
 
 @unittest.skipUnless(
     torch.cuda.is_available() and torch.cuda.get_device_capability() == (8, 9),
@@ -272,6 +288,32 @@ class TestKdaStepFold(unittest.TestCase):
     def test_commit_skips_unverified_rows(self):
         from pla.decode import kda_replayssm_sglang as api
         _check_padding_commit(api, rollback=True)
+
+    def test_conv_rollback_uses_verify_scratch(self):
+        from pla.decode import kda_replayssm_sglang as api
+
+        state, (x,), conv, win = _case(4, batch=2, heads=1, layers=1)
+        scratch = x["intermediate_state_indices"]
+        self.assertEqual(scratch.tolist(), [1, 0])
+        indices = torch.empty_like(x["record_indices"])
+        api.kda_step_fold_verify(**x, commit_indices=indices)
+        before = conv.clone()
+        args = dict(pending_lens=state["pending_lens"], commit_indices=indices,
+                    accept_lens=torch.ones_like(indices), spec_len=4, conv_state=conv,
+                    intermediate_conv_window=win, last_correct_step_indices=torch.zeros_like(indices))
+        with self.assertRaisesRegex(ValueError, "intermediate_state_indices"):
+            api.kda_step_fold_commit(**args)
+        self.assertTrue(torch.equal(conv, before))
+        self.assertFalse(state["pending_lens"].count_nonzero())
+
+        api.kda_step_fold_commit(**args, intermediate_state_indices=scratch)
+        # The first accepted token replaces the oldest entry in each history.
+        record = x["record_indices"]
+        expected = before.clone()
+        expected[:, record, :2] = before[:, record, 1:]
+        expected[0, record, 2] = x["mixed_qkv"][::4]
+        self.assertTrue(torch.equal(conv, expected))
+        self.assertTrue((state["pending_lens"][:, record] == 1).all())
 
     def test_step_graph_and_padding(self):
         for dtype in _STATE_DTYPES:
@@ -374,7 +416,7 @@ class TestKdaStepFold(unittest.TestCase):
             accept_lens=counts, spec_len=t,
         )
         saved = {name: v.clone() for name, v in state.items()}
-        api.kda_step_fold_materialize(**saved, state_batch_indices=slots, record_indices=slots)
+        api.kda_step_fold_materialize(**saved, state_batch_indices=slots, commit_indices=indices)
         for name in ("mixed_qkv", "beta", "g"):
             x[name].normal_()
         fused = api.kda_step_fold_verify(**x)
@@ -414,7 +456,8 @@ class TestKdaStepFold(unittest.TestCase):
         saved = {name: v.clone() for name, v in state.items() if name != "recurrent_state"}
         saved["recurrent_state"] = raw.clone()[..., :-4].view_as(h)
         api.kda_step_fold_materialize(
-            **saved, state_batch_indices=x["ssm_state_indices"], record_indices=x["record_indices"])
+            **saved, state_batch_indices=x["ssm_state_indices"],
+            export_record_indices=x["record_indices"])
         out = api.kda_step_fold_verify(**x)
         self.assertTrue(torch.equal(h, saved["recurrent_state"]))
         self.assertTrue((h[0, 5, :, :, 0] == 1 + 2.0**-16).all())

@@ -120,7 +120,7 @@ class TestKdaStepFoldVllm(unittest.TestCase):
             pending_lens=state["pending_lens"], commit_indices=indices,
             accept_lens=a.cuda(), spec_len=t)
         vllm.kda_step_fold_materialize(
-            **state, state_batch_indices=slots, record_indices=record)
+            **state, state_batch_indices=slots, commit_indices=indices)
         row = torch.arange(slots.numel())
         step = (a.long() - 1).clamp_min(0)
         active = a > 0
@@ -132,7 +132,7 @@ class TestKdaStepFoldVllm(unittest.TestCase):
         # materialize consumes pending lengths and is idempotent.
         snapshot = state["recurrent_state"].clone()
         vllm.kda_step_fold_materialize(
-            **state, state_batch_indices=slots, record_indices=record)
+            **state, state_batch_indices=slots, commit_indices=indices)
         self.assertTrue(torch.equal(snapshot, state["recurrent_state"]))
         self.assertFalse(state["pending_lens"].count_nonzero())
 
