@@ -2304,7 +2304,9 @@ void precision_repair(torch::Tensor q, torch::Tensor k, torch::Tensor v,
     TORCH_CHECK(!load_indexed_state || (n == 1 && t > 0 && t <= 3 && final && indices &&
         !snapshot.numel() && !flags && a.fuse_suffix), "invalid tiny indexed repair arguments");
     a.load_indexed_state = load_indexed_state;
-    int repair_block_cap = (a.flags != nullptr && is_tc02_39) ? 39 : 256;
+    // A guard mask can select every head in a packed batch. Keep the full
+    // repair grid and let the staged kernel exit early for an all-zero mask.
+    int repair_block_cap = 256;
     if (is_tc02_39 && staged_tokens == 32 && h == 8 &&
         ((n == 64 && (hg == 2 || hg == 4)) ||
          (hg == 2 && a.live_initial && n >= 40 && n <= 48 && t >= 16384 && t <= 20480))) {
