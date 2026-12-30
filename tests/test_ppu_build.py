@@ -360,6 +360,13 @@ class PPUBuildExtensionTests(unittest.TestCase):
 
 
 class ReplayNamespaceTests(unittest.TestCase):
+    SHARED_SOURCES = {
+        "src/decode/kda_replayssm/kda_mtp_verify.cu",
+        "src/decode/kda_replayssm/kda_mtp_fold.cu",
+        "src/decode/kda_replayssm/kda_step_fold_host.cpp",
+        "src/decode/kda_replayssm/kda_step_fold_verify.cu",
+    }
+
     def load_setup(self, namespaces):
         setuptools = types.ModuleType("setuptools")
         setuptools.Extension = FakeExtension
@@ -376,17 +383,21 @@ class ReplayNamespaceTests(unittest.TestCase):
             spec.loader.exec_module(setup)
         return setup, captured["ext_modules"]
 
+    def assert_replay_sources(self, extension, binding_sources):
+        sources = {Path(source).relative_to(ROOT).as_posix() for source in extension.sources}
+        self.assertEqual(sources, self.SHARED_SOURCES | binding_sources)
+        self.assertTrue(all(Path(source).is_file() for source in extension.sources))
+        self.assertEqual(extension.ppu15_sources, [
+            str(ROOT / "src/decode/kda_replayssm/kda_step_fold_verify.cu"),
+        ])
+
     def test_native_namespace_builds_without_sglang_binding(self):
         setup, extensions = self.load_setup("pla.decode.kda_replayssm_vllm")
         self.assertEqual([ext.name for ext in extensions], ["pla.decode.kda_replayssm_vllm._C"])
-        sources = {Path(source).relative_to(ROOT).as_posix() for source in extensions[0].sources}
-        self.assertEqual(sources, {
-            "src/decode/kda_replayssm/kda_mtp_verify.cu",
-            "src/decode/kda_replayssm/kda_mtp_fold.cu",
+        self.assert_replay_sources(extensions[0], {
             "src/decode/kda_replayssm_vllm/kda_replayssm_vllm.cpp",
             "src/decode/kda_replayssm_vllm/commit_plan.cu",
         })
-        self.assertTrue(all(Path(source).is_file() for source in extensions[0].sources))
         spec = importlib.util.spec_from_file_location("replay_build_test", ROOT / "scripts/build.py")
         build = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(build)
@@ -401,16 +412,11 @@ class ReplayNamespaceTests(unittest.TestCase):
             with self.subTest(selector=selector):
                 _, extensions = self.load_setup(selector)
                 self.assertEqual([ext.name for ext in extensions], [f"{backend}._C"])
-                sources = {Path(source).relative_to(ROOT).as_posix()
-                           for source in extensions[0].sources}
-                self.assertEqual(sources, {
-                    "src/decode/kda_replayssm/kda_mtp_verify.cu",
-                    "src/decode/kda_replayssm/kda_mtp_fold.cu",
+                self.assert_replay_sources(extensions[0], {
                     "src/decode/kda_replayssm_sglang/kda_replayssm_sglang.cpp",
                     "src/decode/kda_replayssm_sglang/kda_mtp_verify_host.cpp",
                     "src/decode/kda_replayssm_sglang/kda_mtp_fold_host.cpp",
                 })
-                self.assertTrue(all(Path(source).is_file() for source in extensions[0].sources))
 
     def test_legacy_sglang_imports_use_the_same_backend(self):
         legacy = "pla.decode.kda_mtp_sglang"

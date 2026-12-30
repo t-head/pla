@@ -37,6 +37,7 @@
 
 #include <cmath>
 #include <optional>
+#include "../../bypass_exec.h"
 #include "../../ppu_torch_stream.h"
 #include "kda_step_fold.h"
 
@@ -160,7 +161,9 @@ void verify(const Tensor& x, const Tensor& g, const Tensor& beta, const Tensor& 
             const Tensor& d, const Tensor& k, const Tensor& log_g, const Tensor& pending,
             const Tensor& win, const Tensor& slots, const Tensor& record, const Tensor& scratch, const Tensor& cu,
             const Tensor& out, double bound, const std::optional<Tensor>& gate,
-            const std::optional<Tensor>& nw, std::optional<double> eps) {
+            const std::optional<Tensor>& nw, std::optional<double> eps,
+            const std::optional<Tensor>& commit_indices) {
+  if (pla::bypass::enabled()) return;
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && pending.dim() == 2, "expected single-layer KDA inputs");
   c10::cuda::CUDAGuard guard(x.device());
   require_tc02();
@@ -215,8 +218,6 @@ void verify(const Tensor& x, const Tensor& g, const Tensor& beta, const Tensor& 
               "KDA step fold: out must not overlap window");
   at::assert_no_overlap(conv,win);
   at::assert_no_overlap(x,out);
-  const auto out_begin = reinterpret_cast<uintptr_t>(out.data_ptr());
-  const auto out_end = out_begin + out.numel() * out.element_size();
   auto check_projection_overlap = [&](const Tensor& input) {
     const auto begin = reinterpret_cast<uintptr_t>(input.data_ptr());
     const uintptr_t row_bytes = input.size(1) * input.element_size();
@@ -249,11 +250,23 @@ void verify(const Tensor& x, const Tensor& g, const Tensor& beta, const Tensor& 
     TORCH_CHECK(std::isfinite(float(*eps)) && float(*eps) > 0, "invalid RMS epsilon");
     p.norm=gate->data_ptr(); p.nw=nw->data_ptr<float>(); p.eps=float(*eps);
   }
+  if (commit_indices) {
+    check(*commit_indices, x, at::kInt, {n}, "commit_indices");
+    // A single head writes these indices while other heads still read the inputs.
+    for (const auto* t : {&slots, &record, &scratch, &cu, &pending, &out, &win,
+                          &h, &d, &k, &log_g, &conv, &x, &g, &beta, &w, &al, &dt}) {
+      TORCH_CHECK(!commit_indices->is_alias_of(*t), "commit_indices needs separate storage");
+    }
+    TORCH_CHECK(!gate || (!commit_indices->is_alias_of(*gate) && !commit_indices->is_alias_of(*nw)),
+                "commit_indices needs separate storage");
+    p.commit_indices = commit_indices->data_ptr<int>();
+  }
   step::verify(p,steps,pla::current_stream());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void commit(const Tensor& pending, const Tensor& slots, const Tensor& lens, int64_t steps) {
+  if (pla::bypass::enabled()) return;
   auto s = counts(pending,steps);
   c10::cuda::CUDAGuard guard(pending.device());
   require_tc02();
@@ -265,6 +278,7 @@ void commit(const Tensor& pending, const Tensor& slots, const Tensor& lens, int6
 
 void materialize(const Tensor& h,const Tensor& d,const Tensor& k,const Tensor& g,
                  const Tensor& pending,const Tensor& slots,const Tensor& record) {
+  if (pla::bypass::enabled()) return;
   auto s = records(h,d,k,g,pending);
   c10::cuda::CUDAGuard guard(pending.device());
   require_tc02();

@@ -29,6 +29,10 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 """Dense K64 step fold. No dependency on a serving framework."""
+import importlib
+import os
+import subprocess
+import sys
 import unittest
 
 import torch
@@ -133,6 +137,7 @@ def _run_steps(t, sliding, norm, dtype):
     h_limit = 1.e-5 if dtype == torch.float32 else .002
     slots = args[0]["ssm_state_indices"]
     record = args[0]["record_indices"]
+    indices = torch.empty_like(record)
     scratch = args[0]["intermediate_state_indices"]
     h = state["recurrent_state"]
     golden = h.cpu().double()
@@ -147,7 +152,7 @@ def _run_steps(t, sliding, norm, dtype):
             ref, hs, ws, d, k, g = _reference(
                 x, golden[layer, cpu_slots], saved_conv[layer, cpu_record], t
             )
-            o = api.kda_step_fold_verify(**x)
+            o = api.kda_step_fold_verify(**x, commit_indices=indices)
             _close(o.view_as(ref), ref)
             _close(h[layer, slots], golden[layer, cpu_slots], h_limit)
             assert not state["pending_lens"][layer].count_nonzero()
@@ -163,7 +168,7 @@ def _run_steps(t, sliding, norm, dtype):
             for key in ("mixed_qkv", "g", "beta"):
                 x[key].normal_()
         api.kda_step_fold_commit(
-            pending_lens=state["pending_lens"], state_batch_indices=record,
+            pending_lens=state["pending_lens"], commit_indices=indices,
             accept_lens=a.cuda(), spec_len=t, conv_state=conv, intermediate_conv_window=win,
             last_correct_step_indices=(a-1).long().cuda(), intermediate_state_indices=scratch,
         )
@@ -179,6 +184,76 @@ def _run_steps(t, sliding, norm, dtype):
     assert torch.equal(snapshot, h) and not state["pending_lens"].count_nonzero()
 
 
+def _check_bypass(namespace):
+    # The extension snapshots PLA_BYPASS_EXEC at import, before the first call.
+    env = dict(os.environ, PLA_BYPASS_EXEC="1",
+               PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
+    subprocess.run(
+        [sys.executable, "-B", "-c",
+         "from test_kda_step_fold import _bypass_worker; _bypass_worker()", namespace],
+        cwd=os.path.dirname(os.path.abspath(__file__)), env=env, check=True, timeout=120,
+    )
+
+
+def _bypass_worker():
+    api = importlib.import_module(sys.argv[1])
+    os.environ["PLA_BYPASS_EXEC"] = "0"
+    state, (x,), conv, win = _case(2, heads=1, batch=1, layers=1)
+    for name in ("d_cache", "k_cache", "g_cache"):
+        state[name].zero_()
+    pending = state["pending_lens"].fill_(1)
+    indices = torch.ones_like(x["record_indices"])
+    out = conv.new_full((1, 2, 1, 128), -7)
+    watched = (*state.values(), conv, win, indices, out)
+    before = [t.clone() for t in watched]
+    assert api.kda_step_fold_verify(**x, out=out, commit_indices=indices) is out
+    rollback = {}
+    if hasattr(api._C, "conv_window_scatter"):
+        rollback = dict(conv_state=conv, intermediate_conv_window=win,
+                        last_correct_step_indices=torch.ones_like(indices))
+    api.kda_step_fold_commit(pending_lens=pending, commit_indices=indices,
+                             accept_lens=torch.full_like(indices, 2), spec_len=2, **rollback)
+    api.kda_step_fold_materialize(**state, state_batch_indices=x["ssm_state_indices"],
+                                  record_indices=x["record_indices"])
+    for actual, expected in zip(watched, before):
+        assert torch.equal(actual, expected)
+
+
+def _check_padding_commit(api, *, rollback):
+    state, args, conv, win = _case(4, batch=6)
+    x = args[0]
+    # Row 1 aliases a live record. Row 2 has stale records with a pending
+    # prefix. The remaining invalid rows exercise the other VERIFY guards.
+    x["ssm_state_indices"][1:3] = -1
+    record = x["record_indices"]
+    record.copy_(record.new_tensor([0, 0, 2, 3, -1, 5]))
+    scratch = x["intermediate_state_indices"]
+    scratch[3] = -1
+    pending = state["pending_lens"]
+    pending[:, 2:] = 2
+    expected = pending.clone()
+    expected[:, 0] = 3
+    saved_conv = conv.clone()
+    original = record.clone()
+    indices = torch.zeros_like(record)
+    for layer in args:
+        layer["cu_seqlens"][-1] += 1
+        out = api.kda_step_fold_verify(**layer, commit_indices=indices)
+        assert not out[:, 4:].count_nonzero()
+    assert indices.tolist() == [0, -1, -1, -1, -1, -1]
+    assert torch.equal(record, original)
+    counts = record.new_tensor([3, 0, 4, 3, 1, 2])
+    kwargs = {}
+    if rollback:
+        saved_conv[:, 0] = win[:, scratch[0], 2]
+        kwargs = dict(conv_state=conv, intermediate_conv_window=win,
+                      last_correct_step_indices=counts - 1, intermediate_state_indices=scratch)
+    api.kda_step_fold_commit(pending_lens=pending, commit_indices=indices,
+                             accept_lens=counts, spec_len=4, **kwargs)
+    assert torch.equal(pending, expected)
+    assert torch.equal(conv, saved_conv)
+
+
 @unittest.skipUnless(
     torch.cuda.is_available() and torch.cuda.get_device_capability() == (8, 9),
     "TC02 required",
@@ -191,6 +266,13 @@ class TestKdaStepFold(unittest.TestCase):
                     with self.subTest(t=t, sliding=sliding, norm=norm, dtype=dtype):
                         _run_steps(t, sliding, norm, dtype)
 
+    def test_bypass_preserves_buffers(self):
+        _check_bypass("pla.decode.kda_replayssm_sglang")
+
+    def test_commit_skips_unverified_rows(self):
+        from pla.decode import kda_replayssm_sglang as api
+        _check_padding_commit(api, rollback=True)
+
     def test_step_graph_and_padding(self):
         for dtype in _STATE_DTYPES:
             with self.subTest(dtype=dtype):
@@ -201,25 +283,29 @@ class TestKdaStepFold(unittest.TestCase):
         state, (x,), _, _ = _case(4, sliding=True, layers=1, dtype=dtype)
         slots = x["ssm_state_indices"]
         record = x["record_indices"]
-        slots[-1] = -1
-        record[-1] = -1
+        indices = torch.empty_like(record)
         x["out"] = torch.empty(1, 16, 3, 128, device="cuda", dtype=torch.bfloat16)
         stream = torch.cuda.Stream()
         counts = torch.zeros(4, dtype=torch.int32, device="cuda")
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             def call():
-                api.kda_step_fold_verify(**x)
+                api.kda_step_fold_verify(**x, commit_indices=indices)
                 api.kda_step_fold_commit(pending_lens=state["pending_lens"],
-                                         state_batch_indices=record, accept_lens=counts, spec_len=4)
+                                         commit_indices=indices, accept_lens=counts, spec_len=4)
             call()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=stream):
                 call()
             old = x["recurrent_state"].clone()
+            # Turn a live row into padding after capture, keeping its record valid.
+            last_slot = slots[-1].clone()
+            slots[-1] = -1
             counts.copy_(torch.tensor([0, 2, 4, 4], device="cuda"))
             graph.replay()
             assert torch.equal(x["recurrent_state"], old)
+            assert indices[-1].item() == -1
+            assert not state["pending_lens"][:, record[-1]].count_nonzero()
             counts.zero_()
             graph.replay()
             assert not x["out"][0, -4:].count_nonzero()
@@ -227,6 +313,11 @@ class TestKdaStepFold(unittest.TestCase):
             assert not torch.equal(x["recurrent_state"][slots[1]], old[slots[1]])
             assert torch.equal(x["recurrent_state"][-1], old[-1])
             assert not state["pending_lens"].count_nonzero()
+            slots[-1] = last_slot
+            counts[-1] = 1
+            graph.replay()
+            assert torch.equal(indices, record)
+            assert (state["pending_lens"][:, record[-1]] == 1).all()
         torch.cuda.synchronize()
 
     def test_bad_step_layout_and_legacy_symbols(self):
@@ -238,6 +329,9 @@ class TestKdaStepFold(unittest.TestCase):
                           ("k_cache", x["g_cache"]),
                           ("d_cache", x["d_cache"].bfloat16()),
                           ("pending_lens", x["pending_lens"].long()),
+                          ("commit_indices", x["record_indices"]),
+                          ("commit_indices", x["record_indices"].long()),
+                          ("commit_indices", x["record_indices"][:1].clone()),
                           ("intermediate_conv_window", x["intermediate_conv_window"][:, :2])):
             with self.assertRaises(RuntimeError):
                 api.kda_step_fold_verify(**{**x, name: bad})
@@ -271,11 +365,12 @@ class TestKdaStepFold(unittest.TestCase):
             replayssm_g=torch.empty_like(x["g_cache"]),
             replayssm_beta=x["g_cache"].new_empty(x["g_cache"].shape[:-1]),
         )
-        first = api.kda_step_fold_verify(**x)
+        indices = torch.empty_like(slots, dtype=torch.int32)
+        first = api.kda_step_fold_verify(**x, commit_indices=indices)
         _close(first, native.cpu().double())
         counts = torch.arange(b, dtype=torch.int32, device="cuda") % (t+1)
         api.kda_step_fold_commit(
-            pending_lens=state["pending_lens"], state_batch_indices=slots,
+            pending_lens=state["pending_lens"], commit_indices=indices,
             accept_lens=counts, spec_len=t,
         )
         saved = {name: v.clone() for name, v in state.items()}
@@ -340,7 +435,7 @@ class TestKdaStepFold(unittest.TestCase):
             api.kda_step_fold_verify(**{**x, "mixed_qkv": unaligned})
         with self.assertRaises(ValueError):
             api.kda_step_fold_commit(
-                pending_lens=state["pending_lens"], state_batch_indices=slots,
+                pending_lens=state["pending_lens"], commit_indices=torch.zeros_like(x["record_indices"]),
                 accept_lens=slots.float(), spec_len=4, conv_state=conv,
                 intermediate_conv_window=win, last_correct_step_indices=torch.zeros_like(slots),
                 intermediate_state_indices=x["intermediate_state_indices"],

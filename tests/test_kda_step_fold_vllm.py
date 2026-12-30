@@ -47,7 +47,9 @@ import unittest  # noqa: E402
 
 import torch  # noqa: E402
 
-from test_kda_step_fold import _STATE_DTYPES, _case, _reference, _close  # noqa: E402
+from test_kda_step_fold import (  # noqa: E402
+    _STATE_DTYPES, _case, _check_bypass, _check_padding_commit, _close, _reference,
+)
 
 
 @unittest.skipUnless(
@@ -86,6 +88,13 @@ class TestKdaStepFoldVllm(unittest.TestCase):
                         out2 = sglang.kda_step_fold_verify(**args2[0])
                         self.assertTrue(torch.equal(out, out2))
 
+    def test_bypass_preserves_buffers(self):
+        _check_bypass("pla.decode.kda_replayssm_vllm")
+
+    def test_commit_skips_unverified_rows(self):
+        from pla.decode import kda_replayssm_vllm as vllm
+        _check_padding_commit(vllm, rollback=False)
+
     def test_deferred_commit_and_materialize(self):
         for dtype in _STATE_DTYPES:
             with self.subTest(dtype=dtype):
@@ -104,10 +113,11 @@ class TestKdaStepFoldVllm(unittest.TestCase):
         saved_conv = conv.cpu().double()
         ref, hs, ws, d, k, g = _reference(
             x, golden[0, slots.cpu()], saved_conv[0, record.cpu()], t)
-        vllm.kda_step_fold_verify(**x)
+        indices = torch.empty_like(record)
+        vllm.kda_step_fold_verify(**x, commit_indices=indices)
         a = torch.tensor([0, 1, t - 1, t], dtype=torch.int32)
         vllm.kda_step_fold_commit(
-            pending_lens=state["pending_lens"], state_batch_indices=record,
+            pending_lens=state["pending_lens"], commit_indices=indices,
             accept_lens=a.cuda(), spec_len=t)
         vllm.kda_step_fold_materialize(
             **state, state_batch_indices=slots, record_indices=record)

@@ -48,6 +48,7 @@ struct Verify {
   const void *x, *gate, *beta, *conv, *norm;
   const float *w, *al, *dt, *nw;
   void *o, *win;
+  int* commit_indices;  // Optional [batch] output, -1 for skipped rows.
   IndexArg idx, record, scratch, cu;
   int batch, scratch_rows;
   int64_t xs, gs, bs, ws, wt, ns;

@@ -278,6 +278,7 @@ def kda_step_fold_verify(
     onorm_weight: Optional[torch.Tensor] = None,
     onorm_eps: Optional[float] = None,
     out: Optional[torch.Tensor] = None,
+    commit_indices: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Consume the previous accepted prefix and verify a dense window on TC02.
 
@@ -290,10 +291,13 @@ def kda_step_fold_verify(
     FP32 [slots,H,L,128/64/64] buffers, with T <= L <= 32. pending_lens is
     int32 [slots,H], initially zero. Each live slot, record and scratch row is
     unique within the batch. ssm_state_indices select H and record_indices
-    select the records, pending lengths and conv state. Use record_indices
-    as state_batch_indices for commit. Negative slots denote padding.
-    cu_seqlens is dense
-    (equal-length windows); ragged batches are not supported by this path.
+    select the records, pending lengths and conv state. Negative slots denote
+    padding. cu_seqlens must describe equal-length windows.
+
+    To commit after sampling, supply a separate contiguous int32 [B] tensor
+    as commit_indices. VERIFY writes the record index for each live row and
+    -1 for each skipped row. Layers with identical mappings and pool sizes
+    can share this buffer. Pass it unchanged to kda_step_fold_commit.
 
     This updates H only for the previous prefix and overwrites the records.
     Never feed the resulting records to the raw K/V replay API.
@@ -314,7 +318,7 @@ def kda_step_fold_verify(
         conv_weight, A_log.view(-1), dt_bias.view(-1), conv_state, recurrent_state,
         d_cache, k_cache, g_cache, pending_lens, intermediate_conv_window,
         ssm_state_indices, record_indices, intermediate_state_indices, cu_seqlens, out,
-        float(lower_bound), onorm_gate, onorm_weight, onorm_eps,
+        float(lower_bound), onorm_gate, onorm_weight, onorm_eps, commit_indices,
     )
     return out
 
@@ -322,12 +326,13 @@ def kda_step_fold_verify(
 def kda_step_fold_commit(
     *,
     pending_lens: torch.Tensor,
-    state_batch_indices: torch.Tensor,
+    commit_indices: torch.Tensor,
     accept_lens: torch.Tensor,
     spec_len: int,
 ) -> None:
     """Publish accepted lengths once after sampling (deferred H fold).
 
+    Use the commit_indices output of VERIFY, never the raw record_indices.
     pending_lens may cover one layer or all layers [layers,slots,heads].
     accept_lens counts accepted positions including the bonus, in [0,spec_len].
     H stays deferred until the next VERIFY or materialize. Before the next VERIFY,
@@ -338,7 +343,7 @@ def kda_step_fold_commit(
     """
     if not 2 <= spec_len <= 8:
         raise ValueError("spec_len must be in [2, 8]")
-    _C.kda_step_fold_commit(pending_lens, state_batch_indices, accept_lens, spec_len)
+    _C.kda_step_fold_commit(pending_lens, commit_indices, accept_lens, spec_len)
 
 
 def kda_step_fold_materialize(

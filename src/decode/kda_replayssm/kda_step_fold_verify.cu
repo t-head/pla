@@ -605,8 +605,13 @@ __global__ __launch_bounds__(128) void kda_k64_step_fold_verify(Verify in) {
   const int H=in.state.heads, L=in.state.length;
   const int slot=checked_index(in.idx,n),record=checked_index(in.record,n),scratch=checked_index(in.scratch,n);
   const int bos=n*S;
-  if(unsigned(slot)>=in.state.h_slots || unsigned(record)>=in.state.slots || unsigned(scratch)>=in.scratch_rows ||
-     checked_index(in.cu,n)!=bos || checked_index(in.cu,n+1)!=bos+S){
+  const bool valid = unsigned(slot) < in.state.h_slots && unsigned(record) < in.state.slots &&
+                     unsigned(scratch) < in.scratch_rows && checked_index(in.cu, n) == bos &&
+                     checked_index(in.cu, n + 1) == bos + S;
+  // Commit and conv rollback must skip exactly the rows rejected by VERIFY.
+  if (in.commit_indices && h == 0 && tid == 0)
+    in.commit_indices[n] = valid ? record : -1;
+  if (!valid) {
     for(int t=0;t<S;t++)static_cast<BF*>(in.o)[((long)(bos+t)*H+h)*V+tid]=BF(0.f);
     return;
   }
@@ -632,9 +637,9 @@ __global__ __launch_bounds__(128) void kda_k64_step_fold_verify(Verify in) {
   finish(in,H,h,bos,f,in.norm!=nullptr);
 }
 
-// A small metadata launch publishes the accepted prefix for all layers.
-__global__ void publish(State s, IndexArg slots, IndexArg lens, int max_steps) {
-  const int slot = checked_index(slots, blockIdx.x);
+// VERIFY writes -1 for padding, even when its raw record aliases a live row.
+__global__ void publish(State s, IndexArg commit_indices, IndexArg lens, int max_steps) {
+  const int slot = checked_index(commit_indices, blockIdx.x);
   if (unsigned(slot) >= s.slots) return;
   const int a = checked_index(lens, blockIdx.x);
   for (int i = threadIdx.x; i < s.layers * s.heads; i += blockDim.x) {

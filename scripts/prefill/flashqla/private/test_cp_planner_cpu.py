@@ -1328,28 +1328,26 @@ class FatBinaryKernelContractTest(unittest.TestCase):
     def setUpClass(cls):
         setup_path = Path(__file__).resolve().parents[4] / "setup.py"
         setup = ast.parse(setup_path.read_text(), filename=str(setup_path))
-        replay = "pla.decode.gdn_replayssm"
-        extension_block = next((
-            node for node in setup.body if isinstance(node, ast.If)
-            and any(isinstance(child, ast.Constant) and child.value == replay + "._C"
-                    for child in ast.walk(node))
-        ), None)
-        cls.single_image_arch = {}
-        if extension_block is None:
-            return
-
-        # Evaluate only the registration block with a stub Extension, so the
-        # CPU contract uses the source lists that PPUBuildExtension receives.
+        # GDN registers one extension in an if block. KDA registers both
+        # adapters in a loop. Read the actual per-image lists from setup.py.
+        targets = {"ppu10_sources": 100, "ppu15_sources": 150}
+        blocks = [
+            node for node in setup.body if isinstance(node, (ast.If, ast.For))
+            and any(isinstance(child, ast.Attribute) and isinstance(child.ctx, ast.Store)
+                    and child.attr in targets for child in ast.walk(node))
+        ]
         namespace = dict(
-            NAMESPACES=(replay,), Path=Path, os=os, here=str(setup_path.parent),
+            NAMESPACES=("pla.decode.gdn_replayssm", "pla.decode.kda_replayssm_sglang",
+                        "pla.decode.kda_replayssm_vllm"),
+            Path=Path, os=os, here=str(setup_path.parent),
             HGCC_THREADS="1", ext_modules=[], Extension=types.SimpleNamespace,
         )
-        exec(compile(ast.Module([extension_block], type_ignores=[]),
+        exec(compile(ast.Module(blocks, type_ignores=[]),
                      str(setup_path), "exec"), namespace)
-        extension, = namespace["ext_modules"]
         cls.single_image_arch = {
             Path(source).resolve(): arch
-            for attr, arch in (("ppu10_sources", 100), ("ppu15_sources", 150))
+            for extension in namespace["ext_modules"]
+            for attr, arch in targets.items()
             for source in getattr(extension, attr, ())
         }
 
