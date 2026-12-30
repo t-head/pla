@@ -48,7 +48,8 @@ import unittest  # noqa: E402
 import torch  # noqa: E402
 
 from test_kda_step_fold import (  # noqa: E402
-    _STATE_DTYPES, _case, _check_bypass, _check_padding_commit, _close, _reference,
+    _STATE_DTYPES, _case, _check_bypass, _check_commit_aliases, _check_padding_commit,
+    _close, _reference,
 )
 
 
@@ -94,6 +95,10 @@ class TestKdaStepFoldVllm(unittest.TestCase):
     def test_commit_skips_unverified_rows(self):
         from pla.decode import kda_replayssm_vllm as vllm
         _check_padding_commit(vllm, rollback=False)
+
+    def test_commit_rejects_pending_aliases(self):
+        from pla.decode import kda_replayssm_vllm as vllm
+        _check_commit_aliases(self, vllm, rollback=False)
 
     def test_deferred_commit_and_materialize(self):
         for dtype in _STATE_DTYPES:

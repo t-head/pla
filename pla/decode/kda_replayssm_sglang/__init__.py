@@ -369,6 +369,8 @@ def kda_step_fold_commit(
         if (not pending_lens.is_cuda
                 or torch.cuda.get_device_capability(pending_lens.device) != (8, 9)):
             raise ValueError("KDA step fold requires TC02")
+        # Reject aliases before scatter can advance conv_state.
+        _C._validate_kda_step_fold_commit(pending_lens, commit_indices, accept_lens, spec_len)
         _C.conv_window_scatter(
             conv_state.transpose(-1, -2), intermediate_conv_window.transpose(-1, -2),
             commit_indices, last_correct_step_indices, intermediate_state_indices,

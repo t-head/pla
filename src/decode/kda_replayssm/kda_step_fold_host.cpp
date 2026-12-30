@@ -311,6 +311,9 @@ void verify(const Tensor& x, const Tensor& g, const Tensor& beta, const Tensor& 
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// SGLang rolls back the convolution window before publishing. Validate the
+// same inputs before that first write and on every direct commit.
+template<bool Publish>
 void commit(const Tensor& pending, const Tensor& slots, const Tensor& lens, int64_t steps) {
   if (pla::bypass::enabled()) return;
   auto s = counts(pending,steps);
@@ -318,8 +321,15 @@ void commit(const Tensor& pending, const Tensor& slots, const Tensor& lens, int6
   require_tc02();
   const auto n = slots.numel();
   TORCH_CHECK(n <= 65535 && steps <= 8, "invalid step metadata");
-  step::commit(s,index_arg(slots,pending,n),index_arg(lens,pending,n),int(n),pla::current_stream());
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  const auto slot_arg = index_arg(slots, pending, n);
+  const auto lens_arg = index_arg(lens, pending, n);
+  // One block can overwrite another block's unread index or length.
+  check_buffers({{"pending", pending}},
+                {{"commit_indices", slots}, {"accept_lens", lens}});
+  if constexpr (Publish) {
+    step::commit(s, slot_arg, lens_arg, int(n), pla::current_stream());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
 }
 
 void materialize(const Tensor& h,const Tensor& d,const Tensor& k,const Tensor& g,
@@ -341,6 +351,7 @@ void materialize(const Tensor& h,const Tensor& d,const Tensor& k,const Tensor& g
 
 void register_kda_step_fold(pybind11::module_& m) {
   m.def("kda_step_fold_verify", &verify);
-  m.def("kda_step_fold_commit", &commit);
+  m.def("_validate_kda_step_fold_commit", &commit<false>);
+  m.def("kda_step_fold_commit", &commit<true>);
   m.def("kda_step_fold_materialize", &materialize);
 }

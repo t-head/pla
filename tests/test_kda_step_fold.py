@@ -222,6 +222,40 @@ def _bypass_worker():
         assert torch.equal(actual, expected)
 
 
+def _check_commit_aliases(case, api, *, rollback):
+    # The length or index vector may be a view of the destination, even
+    # through a different dtype. A rejected commit must not roll back conv.
+    indices = torch.tensor([1, 0], device="cuda", dtype=torch.int32)
+    lengths = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
+    conv = torch.zeros(1, 2, 3, 256, device="cuda", dtype=torch.bfloat16)
+    kwargs = {}
+    if rollback:
+        kwargs = dict(conv_state=conv, last_correct_step_indices=lengths - 1,
+                      intermediate_state_indices=indices.clone(),
+                      intermediate_conv_window=conv.new_ones((1, 2, 4, 3, 256)))
+    shape = (1, 2, 1) if rollback else (2, 1)
+    for name in ("accept_lens", "commit_indices"):
+        for dtype in (torch.int32, torch.int64):
+            with case.subTest(buffer=name, dtype=dtype, rollback=rollback):
+                inputs = dict(commit_indices=indices, accept_lens=lengths)
+                alias = inputs[name].to(dtype).clone()
+                inputs[name] = alias
+                pending = alias.view(torch.int32)[-2:].view(shape)
+                before = pending.clone()
+                with case.assertRaisesRegex(RuntimeError, "pending must not overlap " + name):
+                    api.kda_step_fold_commit(pending_lens=pending, spec_len=4, **inputs, **kwargs)
+                case.assertTrue(torch.equal(pending, before))
+                case.assertFalse(conv.count_nonzero())
+
+    # The strided input spans the destination but reads only outside it.
+    buf = indices.new_tensor([1, 0, 0, 2])
+    api.kda_step_fold_commit(pending_lens=buf[1:3].view(shape), commit_indices=indices,
+                             accept_lens=buf[::3], spec_len=4, **kwargs)
+    case.assertEqual(buf.tolist(), [1, 2, 1, 2])
+    if rollback:
+        case.assertTrue((conv == 1).all())
+
+
 def _check_padding_commit(api, *, rollback):
     state, args, conv, win = _case(4, batch=6)
     x = args[0]
@@ -288,6 +322,11 @@ class TestKdaStepFold(unittest.TestCase):
     def test_commit_skips_unverified_rows(self):
         from pla.decode import kda_replayssm_sglang as api
         _check_padding_commit(api, rollback=True)
+
+    def test_commit_rejects_pending_aliases(self):
+        from pla.decode import kda_replayssm_sglang as api
+        for rollback in (False, True):
+            _check_commit_aliases(self, api, rollback=rollback)
 
     def test_conv_rollback_uses_verify_scratch(self):
         from pla.decode import kda_replayssm_sglang as api
