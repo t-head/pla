@@ -330,9 +330,11 @@ def kda_step_fold_commit(
 
     pending_lens may cover one layer or all layers [layers,slots,heads].
     accept_lens counts accepted positions including the bonus, in [0,spec_len].
-    H stays deferred until the next VERIFY or materialize. Conv-state rollback is
-    handled by the vLLM commit context, not here (this binding exposes no
-    conv_window_scatter); use kda_replay_verify's commit path for conv rollback.
+    H stays deferred until the next VERIFY or materialize. Before the next VERIFY,
+    callers must copy intermediate_conv_window[scratch, accept_len - 1] into
+    conv_state[record] for each live request with accept_len > 0, using VERIFY's
+    scratch/record mappings; zero acceptance leaves conv_state unchanged.
+    KDAReplayCommitContext is incompatible with these K64 states and records.
     """
     if not 2 <= spec_len <= 8:
         raise ValueError("spec_len must be in [2, 8]")

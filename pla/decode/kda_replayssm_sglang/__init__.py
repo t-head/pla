@@ -357,6 +357,9 @@ def kda_step_fold_commit(
             raise ValueError("expected one accepted length per state index")
         if not 2 <= spec_len <= min(8, intermediate_conv_window.shape[2]):
             raise ValueError("invalid window size")
+        if (not pending_lens.is_cuda
+                or torch.cuda.get_device_capability(pending_lens.device) != (8, 9)):
+            raise ValueError("KDA step fold requires TC02")
         _C.conv_window_scatter(
             conv_state.transpose(-1, -2), intermediate_conv_window.transpose(-1, -2),
             state_batch_indices, last_correct_step_indices, intermediate_state_indices,

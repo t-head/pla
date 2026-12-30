@@ -121,6 +121,22 @@ step::State records(const Tensor& h, const Tensor& d, const Tensor& k, const Ten
   const int64_t vec = 16 / h.element_size();
   TORCH_CHECK(s.h_slot_stride % vec == 0 && s.h_layer_stride % vec == 0,
               "KDA step fold: H slot/layer strides must be 16B-aligned");
+  const int64_t page = int64_t(s.heads) * vk;
+  TORCH_CHECK((s.h_slots == 1 || s.h_slot_stride >= page) &&
+              (s.layers == 1 || s.h_layer_stride >= page),
+              "KDA step fold: H slot/layer blocks must not overlap");
+  if (s.h_slots > 1 && s.layers > 1) {
+    // Check the nearest slot offsets for each positive layer difference.
+    for (int layer = 1; layer < s.layers; ++layer) {
+      const int64_t distance = int64_t(layer) * s.h_layer_stride;
+      const int64_t nearest = distance / s.h_slot_stride;
+      const int64_t slot = nearest < s.h_slots ? nearest : int64_t(s.h_slots - 1);
+      TORCH_CHECK(distance - slot * s.h_slot_stride >= page &&
+                  (slot + 1 >= s.h_slots ||
+                   (slot + 1) * s.h_slot_stride - distance >= page),
+                  "KDA step fold: H slot/layer blocks must not overlap");
+    }
+  }
   check(d, pending, at::kFloat, shape(s.length,128), "D");
   check(k, pending, at::kFloat, shape(s.length,64), "K");
   check(g, pending, at::kFloat, shape(s.length,64), "log gate");
@@ -184,8 +200,37 @@ void verify(const Tensor& x, const Tensor& g, const Tensor& beta, const Tensor& 
   aligned(w,16);
   aligned(out,4);
   at::assert_no_overlap(h,out);
+  at::assert_no_overlap(d,out);
+  at::assert_no_overlap(k,out);
+  at::assert_no_overlap(log_g,out);
+  // Sliding windows can overlap internally, so compare their byte span.
+  int64_t win_extent = 1;
+  for (int dim = 0; dim < win.dim(); ++dim)
+    win_extent += (win.size(dim) - 1) * win.stride(dim);
+  const auto out_begin = reinterpret_cast<uintptr_t>(out.data_ptr());
+  const auto win_begin = reinterpret_cast<uintptr_t>(win.data_ptr());
+  const auto out_end = out_begin + out.numel() * out.element_size();
+  const auto win_end = win_begin + win_extent * win.element_size();
+  TORCH_CHECK(out_end <= win_begin || win_end <= out_begin,
+              "KDA step fold: out must not overlap window");
   at::assert_no_overlap(conv,win);
   at::assert_no_overlap(x,out);
+  const auto out_begin = reinterpret_cast<uintptr_t>(out.data_ptr());
+  const auto out_end = out_begin + out.numel() * out.element_size();
+  auto check_projection_overlap = [&](const Tensor& input) {
+    const auto begin = reinterpret_cast<uintptr_t>(input.data_ptr());
+    const uintptr_t row_bytes = input.size(1) * input.element_size();
+    const uintptr_t stride_bytes = input.stride(0) * input.element_size();
+    // Find the first input row whose end lies beyond the output's beginning.
+    const auto first_end = begin + row_bytes;
+    const uintptr_t first = out_begin < first_end ? 0
+        : (out_begin - first_end) / stride_bytes + 1;
+    TORCH_CHECK(first >= static_cast<uintptr_t>(input.size(0)) ||
+                begin + first * stride_bytes >= out_end,
+                "KDA step fold: out must not overlap g or beta inputs");
+  };
+  check_projection_overlap(g);
+  check_projection_overlap(beta);
   p.idx = index_arg(slots,x,n);
   p.record = index_arg(record,x,n);
   p.scratch = index_arg(scratch,x,n);
@@ -201,7 +246,7 @@ void verify(const Tensor& x, const Tensor& g, const Tensor& beta, const Tensor& 
   if (gate) {
     p.ns = rows(*gate,heads*128,"onorm_gate");
     check(*nw,x,at::kFloat,{128},"onorm_weight");
-    TORCH_CHECK(std::isfinite(float(*eps)) && *eps > 0, "invalid RMS epsilon");
+    TORCH_CHECK(std::isfinite(float(*eps)) && float(*eps) > 0, "invalid RMS epsilon");
     p.norm=gate->data_ptr(); p.nw=nw->data_ptr<float>(); p.eps=float(*eps);
   }
   step::verify(p,steps,pla::current_stream());
