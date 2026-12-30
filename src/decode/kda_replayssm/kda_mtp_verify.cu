@@ -2338,8 +2338,8 @@ __device__ __forceinline__ float v64n_bfly32_sum(float x) {
 // writes, warps 0..1 solve exact WY factors (L, R, qeff, pv, W, U, K_hat),
 // and all 8 warps emit output via 8x m16n8k8.f32.f32 and update state via
 // 8x m16n8k8 + 4x m16n16k8.f32.f32 MMAs.
-template <bool CONV_SD>
-__global__ __launch_bounds__(256) void verify64_native_wide(
+template <bool CONV_SD, int MIN_BLOCKS>
+__global__ __launch_bounds__(256, MIN_BLOCKS) void verify64_native_wide(
     const BF16* __restrict__ x_q, const BF16* __restrict__ x_k,
     const BF16* __restrict__ x_v, const BF16* __restrict__ g_in,
     const BF16* __restrict__ beta_in, const float* __restrict__ w_q,
@@ -2543,26 +2543,45 @@ __global__ __launch_bounds__(256) void verify64_native_wide(
     reinterpret_cast<float2*>(s_k[warp])[lane] = make_float2(k2.x * inv_k, k2.y * inv_k);
     __syncthreads();
 
-    // Step B part 1b (ALL 8 warps unconditionally -> zero __ppukernelstub): 8 pairs/warp.
-    float out_s = 0.f;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const int idx = warp * 8 + i;
-      const bool is_q_pair = idx >= 28;
-      const int t = kLR_T[idx];
-      const int p = kLR_P[idx];
+    // Compute each KK and KQ column in forward time to reuse decay products.
+    // Warp w gets w strict-lower KK entries and 8-w KQ entries.
+    if constexpr (MIN_BLOCKS == 3) {
       float2 dec = make_float2(1.f, 1.f);
-      for (int j = p + 1; j <= t; ++j) {
-        const float2 dj = reinterpret_cast<const float2*>(s_d[j])[lane];
-        dec.x *= dj.x;
-        dec.y *= dj.y;
+#pragma unroll
+      for (int i = 0; i < CHUNK; ++i) {
+        const bool kk = i < warp;
+        const int p = kk ? CHUNK - 1 - warp : warp;
+        const int t = kk ? CHUNK - warp + i : i;
+        const float2 d = reinterpret_cast<const float2*>(s_d[t])[lane];
+        dec.x = i == warp ? 1.f : dec.x * d.x;
+        dec.y = i == warp ? 1.f : dec.y * d.y;
+        const float2 kp = reinterpret_cast<const float2*>(s_k[p])[lane];
+        const float2 xt = reinterpret_cast<const float2*>(kk ? s_k[t] : s_q[t])[lane];
+        const float s = v64n_bfly32_sum(kp.x * dec.x * xt.x + kp.y * dec.y * xt.y);
+        const int offset = kk ? t * (t - 1) / 2 : kKKPairs + t * (t + 1) / 2;
+        if (lane == 0) s_LR[offset + p] = s;
       }
-      const float2 kp = reinterpret_cast<const float2*>(s_k[p])[lane];
-      const float2 xt = reinterpret_cast<const float2*>(is_q_pair ? s_q[t] : s_k[t])[lane];
-      const float s = v64n_bfly32_sum(kp.x * dec.x * xt.x + kp.y * dec.y * xt.y);
-      if (lane == i) out_s = s;
+    } else {
+      float out_s = 0.f;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int idx = warp * 8 + i;
+        const bool is_q_pair = idx >= 28;
+        const int t = kLR_T[idx];
+        const int p = kLR_P[idx];
+        float2 dec = make_float2(1.f, 1.f);
+        for (int j = p + 1; j <= t; ++j) {
+          const float2 dj = reinterpret_cast<const float2*>(s_d[j])[lane];
+          dec.x *= dj.x;
+          dec.y *= dj.y;
+        }
+        const float2 kp = reinterpret_cast<const float2*>(s_k[p])[lane];
+        const float2 xt = reinterpret_cast<const float2*>(is_q_pair ? s_q[t] : s_k[t])[lane];
+        const float s = v64n_bfly32_sum(kp.x * dec.x * xt.x + kp.y * dec.y * xt.y);
+        if (lane == i) out_s = s;
+      }
+      if (lane < 8) s_LR[warp * 8 + lane] = out_s;
     }
-    if (lane < 8) s_LR[warp * 8 + lane] = out_s;
     __syncthreads();
 
     // Step B part 2 (ALL 8 warps / 256 threads in parallel, 1 column/thread):
@@ -4905,8 +4924,16 @@ void launch_verify_native_typed(
       const bool conv_ds = strides.cs_q.window == 1;
       if (conv_sd || conv_ds) {
         if (Q > 10) {
-          if (conv_sd)
-            verify64_native_wide<true><<<dim3(H, N, 1), 256, 0, stream>>>(
+          // On the M890P two waves of the default wide kernel lose to a
+          // single wave of the recurrent kernel. Reduce per-wave work here.
+          // Use host-side capacities only: cu and slots may change on replay.
+          const int64_t blocks = static_cast<int64_t>(H) * N;
+          const bool reuse_prefix = Q == 32 && units == 39 &&
+              native.tokens == static_cast<int64_t>(N) * Q &&
+              blocks > 3 * units && blocks <= 5 * units;
+          auto launch_wide = [&](auto sd, auto min_blocks) {
+            verify64_native_wide<decltype(sd)::value, decltype(min_blocks)::value>
+                <<<dim3(H, N, 1), 256, 0, stream>>>(
                 static_cast<const BF16*>(x_q), static_cast<const BF16*>(x_k),
                 static_cast<const BF16*>(x_v), static_cast<const BF16*>(g_in),
                 static_cast<const BF16*>(beta_in), w_q, w_k, w_v,
@@ -4916,17 +4943,15 @@ void launch_verify_native_typed(
                 static_cast<BF16*>(ic_k), static_cast<BF16*>(ic_v),
                 static_cast<BF16*>(rawv), static_cast<BF16*>(rawk), gate, beta,
                 slots, cu, H, Q, scale, lower_bound, strides, h0, native);
-          else
-            verify64_native_wide<false><<<dim3(H, N, 1), 256, 0, stream>>>(
-                static_cast<const BF16*>(x_q), static_cast<const BF16*>(x_k),
-                static_cast<const BF16*>(x_v), static_cast<const BF16*>(g_in),
-                static_cast<const BF16*>(beta_in), w_q, w_k, w_v,
-                static_cast<const BF16*>(cs_q), static_cast<const BF16*>(cs_k),
-                static_cast<const BF16*>(cs_v), a_log, dt_bias,
-                static_cast<BF16*>(out), static_cast<BF16*>(ic_q),
-                static_cast<BF16*>(ic_k), static_cast<BF16*>(ic_v),
-                static_cast<BF16*>(rawv), static_cast<BF16*>(rawk), gate, beta,
-                slots, cu, H, Q, scale, lower_bound, strides, h0, native);
+          };
+          auto issue_wide = [&](auto sd) {
+            if (reuse_prefix)
+              launch_wide(sd, std::integral_constant<int, 3>{});
+            else
+              launch_wide(sd, std::integral_constant<int, 1>{});
+          };
+          if (conv_sd) issue_wide(std::true_type{});
+          else issue_wide(std::false_type{});
           return;
         }
         const int64_t grid_ctas = static_cast<int64_t>(H) * N;
