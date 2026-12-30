@@ -56,5 +56,5 @@ struct Verify {
 };
 void verify(Verify, int, hggcStream_t);
 void commit(State, IndexArg, IndexArg, int, hggcStream_t);
-void flush(State, IndexArg, IndexArg, int, hggcStream_t);
+void flush(State, IndexArg, IndexArg, int, int*, hggcStream_t);
 }  // namespace pla::kda_mtp::step

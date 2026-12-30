@@ -336,6 +336,38 @@ void commit(const Tensor& pending, const Tensor& slots, const Tensor& lens, int6
   }
 }
 
+// Validate every rollback write against the inputs of both kernels, before
+// scatter can invalidate an index or an acceptance length read by publish.
+void validate_rollback(const Tensor& pending, const Tensor& slots, const Tensor& lens,
+                       int64_t steps, const Tensor& conv, const Tensor& window,
+                       const Tensor& last, const Tensor& scratch) {
+  if (pla::bypass::enabled()) return;
+  commit<false>(pending, slots, lens, steps);
+  TORCH_CHECK(conv.dim() == 4 && window.dim() == 5 &&
+              conv.device() == pending.device() && window.device() == pending.device() &&
+              conv.stride(3) == 1 && conv.stride(2) == conv.size(3) &&
+              window.stride(4) == 1 && window.stride(3) == window.size(4),
+              "expected width-major KDA rollback pools");
+  index_arg(last, pending, slots.numel());
+  index_arg(scratch, pending, slots.numel());
+  const Buffer state("conv_state", conv), counts_out("pending", pending);
+  check_buffers({state, counts_out}, {{"commit_indices", slots}, {"accept_lens", lens},
+                                     {"last_correct_step_indices", last},
+                                     {"intermediate_state_indices", scratch}});
+  // A pitched window can have three outer strides. Check layer views
+  // separately in that case to preserve disjoint views of a common pool.
+  const auto check_window = [&](const Tensor& view) {
+    const Buffer src("intermediate_conv_window", view);
+    state.check_disjoint(src);
+    counts_out.check_disjoint(src);
+  };
+  if (window.is_contiguous()) {
+    check_window(window);
+  } else {
+    for (int64_t i = 0; i < window.size(0); ++i) check_window(window[i]);
+  }
+}
+
 void materialize(const Tensor& h,const Tensor& d,const Tensor& k,const Tensor& g,
                  const Tensor& pending,const Tensor& slots,const Tensor& record) {
   if (pla::bypass::enabled()) return;
@@ -348,14 +380,17 @@ void materialize(const Tensor& h,const Tensor& d,const Tensor& k,const Tensor& g
   const auto record_arg = index_arg(record, pending, n);
   check_buffers({{"H", h}, {"D", d}, {"K", k}, {"log_g", g}, {"pending", pending}},
                 {{"slots", slots}, {"record", record}});
-  step::flush(s, slot_arg, record_arg, int(n), pla::current_stream());
+  if (!n) return;
+  // One int per H slot regardless of the layer and head counts.
+  auto owners = at::empty({s.h_slots}, pending.options());
+  step::flush(s, slot_arg, record_arg, int(n), owners.data_ptr<int>(), pla::current_stream());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 }  // namespace
 
 void register_kda_step_fold(pybind11::module_& m) {
   m.def("kda_step_fold_verify", &verify);
-  m.def("_validate_kda_step_fold_commit", &commit<false>);
+  m.def("_validate_kda_step_fold_commit", &validate_rollback);
   m.def("kda_step_fold_commit", &commit<true>);
   m.def("kda_step_fold_materialize", &materialize);
 }

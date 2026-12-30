@@ -133,7 +133,11 @@ struct __align__(128) FoldFP32 {
   float d[8][V], k[8][K], decay[K];
 };
 // Match each lane's four contiguous FP32 values to two K8 fragments.
-DEV int fp32_column(int k) {
+template<class StateT>
+DEV int projection_column(int k) {
+  // The 16-byte state load contains eight BF16 or four FP32 channels.
+  if constexpr (std::is_same_v<StateT, BF>)
+    return (2*(k/32) + (k/4)%2)*16 + (k%4)*4 + (k/8)%4;
   return (k / 16) * 16 + (k % 4) * 4 + (k / 4) % 4;
 }
 
@@ -442,15 +446,22 @@ DEV int front(const Verify& in, int H, int L, int record, int scratch, int bos,
       total[Layout::BETA_OFF + tid] = beta;
     }
 
-    // Reduce norms before forming the S*S triangle entries. At S=8 this
-    // avoids a single live array padded from 80 to 96 entries per thread.
-    float norms[2*S], terms[S*S];
+    // One warp reduction suffices when norms and both triangles fit.
+    // Otherwise reduce norms first to limit live registers for long windows.
+    constexpr bool joint = Layout::SUMS <= 32;
+    constexpr int first = joint ? 0 : 2*S;
+    float norms[2*S], terms[Layout::SUMS - first];
 #pragma unroll
     for (int t = 0; t < S; ++t) {
       norms[t] = q[t] * q[t];
       norms[S+t] = k[t] * k[t];
     }
-    group_sums<2*S, 32>(norms, lane, [&](int i, float x) { partial[warp][i] = x; });
+    if constexpr (joint) {
+#pragma unroll
+      for (int i = 0; i < 2*S; ++i) terms[i] = norms[i];
+    } else {
+      group_sums<2*S, 32>(norms, lane, [&](int i, float x) { partial[warp][i] = x; });
+    }
 #pragma unroll
     for (int t = 0; t < S; ++t) {
       float decay = 1.f;
@@ -458,11 +469,13 @@ DEV int front(const Verify& in, int H, int L, int record, int scratch, int bos,
       for (int p = t; p >= 0; --p) {
         if (p < t) decay *= d[p + 1];
         const float kd = k[p] * decay;
-        if (p < t) terms[Layout::kk(t, p)-2*S] = kd * k[t];
-        terms[Layout::kq(t, p)-2*S] = kd * q[t];
+        if (p < t) terms[Layout::kk(t, p) - first] = kd * k[t];
+        terms[Layout::kq(t, p) - first] = kd * q[t];
       }
     }
-    group_sums<S*S, 32>(terms, lane, [&](int i, float x) { partial[warp][i+2*S] = x; });
+    group_sums<Layout::SUMS - first, 32>(terms, lane, [&](int i, float x) {
+      partial[warp][i + first] = x;
+    });
   }
   __syncthreads();
   if (tid<64) {
@@ -484,6 +497,13 @@ DEV int front(const Verify& in, int H, int L, int record, int scratch, int bos,
     const float qt = __shfl_sync(0xffffffffu, inv, is_q ? row : S + row + 1, 32);
     if (tid < Layout::SUMS) {
       total[tid] = tid < 2 * S ? inv : (partial[0][tid] + partial[1][tid]) * kp * qt;
+      // An isolated update can nearly erase H in the key direction
+      // even if no current query or later key observes that direction.
+      if (tid >= S && tid < 2 * S) {
+        const float kk = partial[0][tid] + partial[1][tid];
+        if (total[Layout::BETA_OFF + tid - S] * (kk * inv * inv) >= 1.f - 0x1p-10f)
+          atomicExch(&repair, 1);
+      }
       // Nearly parallel pairs can already be ill-conditioned before solving.
       if (tid >= Layout::KK_OFF) {
         const float corr = fabsf(total[tid]) * (is_q ? 1.f / scale : 1.f);
@@ -536,9 +556,7 @@ DEV int front(const Verify& in, int H, int L, int record, int scratch, int bos,
       reinterpret_cast<float2*>(work.sol.U[t])[tid]=v[t];
       // Each K8 MMA consumes two columns from each of four lanes. A
       // 16-byte BF16 load holds twice as many columns as its FP32 peer.
-      const int col = std::is_same_v<StateT, BF>
-          ? (2*(tid/32) + (tid/4)%2)*16 + (tid%4)*4 + (tid/8)%4
-          : fp32_column(tid);
+      const int col = projection_column<StateT>(tid);
       work.coeff.qw[2*t][col] = pq;
       work.coeff.qw[2*t+1][col] = k[t];
       if constexpr (std::is_same_v<StateT, float>) {
@@ -547,11 +565,12 @@ DEV int front(const Verify& in, int H, int L, int record, int scratch, int bos,
       }
       reinterpret_cast<float2*>(value_bias[t])[tid] = pv;
     }
-    if (collapsed) atomicExch(&repair, 1);
+    // Keep the state contribution when a product of gates would underflow.
+    // The same repair tag protects the subsequent accepted-prefix Fold.
+    if (collapsed || cum < 0x1p-115f) atomicExch(&repair, 1);
 #pragma unroll
     for (int t = 2 * S; t < 16; ++t) work.coeff.qw[t][tid] = 0.f;
     if constexpr (std::is_same_v<StateT, float>) {
-      // Reduce all of the coefficient norms together once per warp.
       group_sums<2 * S, 32>(coeff_norm, lane, [&](int t, float sum) {
         work.coeff.abs_sum[t][warp] = sum;
       });
@@ -722,11 +741,11 @@ DEV void finish(const Verify &in,int H,int h,int bos,Front<S>& f,int norm){
   }
 }
 
-// Repair if |bias| + |projection| > 2^19 * |sum| + 1/8. The relative
-// threshold is 16 FP32 epsilons. The absolute floor avoids replaying an
-// entire head for cancellation of tiny terms.
-DEV float cancellation(float risk, float sum, float bias, float projection) {
-  return fmaxf(risk, fmaf(-0x1p19f, fabsf(sum), fabsf(bias) + fabsf(projection)));
+// Measure the residual in output units. D lacks the 1/sqrt(K) query
+// scale. As for O, use 16 FP32 epsilons with an absolute floor so tiny
+// terms alone do not force a full recurrence.
+DEV float cancellation(float result, float bias, float term) {
+  return fmaf(-0x1p19f, fabsf(result), fabsf(bias) + fabsf(term));
 }
 
 // Both paths project with FP32 MMA. BF16 checkpoints are widened in
@@ -740,10 +759,18 @@ DEV void project(const StateRows<StateT>& state, const StateT* checkpoint,
   using C = awmma::fragment<awmma::accumulator, 16, 16, 8, float>;
   constexpr int W = Tile::Lanes;
   static_assert(W == 4 && Tile::Rows == 4 && Tile::Parts == 4);
-  float risk = 0.f;
+  float risk = Tile::bf16 ? -INFINITY : 0.f;
   unsigned repairs = 0;
   const int lane = threadIdx.x & 31, row = threadIdx.x / W;
-  float peak[Tile::Rows] = {};
+  float peak[Tile::Rows] = {}, squares[4] = {};
+  const auto fragment_a = [](float4 x, float4 y, int i) {
+    A h;
+    h.x[0] = i == 0 ? x.x : x.z;
+    h.x[1] = i == 0 ? y.x : y.z;
+    h.x[2] = i == 0 ? x.y : x.w;
+    h.x[3] = i == 0 ? y.y : y.w;
+    return h;
+  };
   C acc[2];
   awmma::fill_fragment(acc[0], 0.f);
   awmma::fill_fragment(acc[1], 0.f);
@@ -768,13 +795,13 @@ DEV void project(const StateRows<StateT>& state, const StateT* checkpoint,
           if constexpr (Tile::bf16) return unpack_state(state.x[r][j]);
           else return state.x[r][j];
         };
-        const float4 x = fragment(2*g), y = fragment(2*g+1);
-        A h;
-        h.x[0] = i == 0 ? x.x : x.z;
-        h.x[1] = i == 0 ? y.x : y.z;
-        h.x[2] = i == 0 ? x.y : x.w;
-        h.x[3] = i == 0 ? y.y : y.w;
+        const A h = fragment_a(fragment(2*g), fragment(2*g+1), i);
         awmma::mma_sync(acc[g], h, coeff, acc[g]);
+        if constexpr (Tile::bf16) {
+#pragma unroll
+          for (int z = 0; z < 4; ++z)
+            squares[z] = fmaf(h.x[z], h.x[z], squares[z]);
+        }
       }
     }
   }
@@ -794,7 +821,7 @@ DEV void project(const StateRows<StateT>& state, const StateT* checkpoint,
       for (int i = 0; i < 2; ++i) {
         const int t = (lane % W) + W * i;
         if (t < S) {
-          const float value = acc[r / 2].x[4 * i + 2 * (r % 2) + side];
+          float& value = acc[r / 2].x[4 * i + 2 * (r % 2) + side];
           float delta = value;
           if constexpr (!Tile::bf16) {
             const auto& norm = p.abs_sum[side * S + t];
@@ -803,17 +830,67 @@ DEV void project(const StateRows<StateT>& state, const StateT* checkpoint,
             repairs |= unsigned(danger) << (4 * r + 2 * side + i);
             if (danger) delta = 0.f;
           }
-          if (side) sol.U[t][v] -= delta;
-          else {
-            const float bias = f.bias[t][v];
-            risk = cancellation(risk, bias + value, bias, value);
-            f.bias[t][v] = bias + delta;
+          // Both O = bias + Hq and D = U - Hk may lose the residual.
+          float& dst = side ? sol.U[t][v] : f.bias[t][v];
+          const float bias = dst;
+          dst = side ? bias - delta : bias + delta;
+          const float scale = side ? 0.125f : 1.f;
+          if constexpr (Tile::bf16) {
+            value = scale * fmaf(-0x1p19f, fabsf(dst), fabsf(bias));
+            risk = fmaxf(risk, value);
+          } else {
+            risk = fmaxf(risk, scale * cancellation(dst, bias, delta));
           }
         }
       }
     }
   }
 
+  if constexpr (Tile::bf16) {
+    // Gate decay and I - beta*k*k^T are contractions. The solved Q and
+    // scaled K columns have L2 norm <= 1/8. Cauchy-Schwarz bounds the
+    // absolute dot by the four-row Frobenius norm / 8 (allow rounding).
+    float energy = (squares[0] + squares[1]) + (squares[2] + squares[3]);
+#pragma unroll
+    for (int i = W / 2; i; i >>= 1)
+      energy += __shfl_xor_sync(0xffffffffu, energy, i, 32);
+    if (!__ballot_sync(0xffffffffu, sqrtf(energy) * 0.126f + risk > 0.125f)) return;
+
+    // Refine the bound only in suspect warps. Reuse the actual rounded
+    // checkpoint to compute sum |H_i * c_i| before deciding on FP64.
+    C mag[2];
+    awmma::fill_fragment(mag[0], 0.f);
+    awmma::fill_fragment(mag[1], 0.f);
+#pragma unroll 1
+    for (int j = 0; j < Tile::Parts; ++j) {
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        B coeff;
+        awmma::load_matrix_sync(coeff, &p.qw[0][j * 16 + i * 8], K);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) coeff.x[k] = fabsf(coeff.x[k]);
+#pragma unroll
+        for (int g = 0; g < 2; ++g) {
+          const auto load = [&](int r) {
+            const auto* ptr = checkpoint + (row + r * Tile::Stride) * K + Tile::column(lane % W, j);
+            return unpack_state(*reinterpret_cast<const uint2*>(ptr));
+          };
+          A h = fragment_a(load(2*g), load(2*g+1), i);
+#pragma unroll
+          for (int k = 0; k < 4; ++k) h.x[k] = fabsf(h.x[k]);
+          awmma::mma_sync(mag[g], h, coeff, mag[g]);
+        }
+      }
+    }
+#pragma unroll
+    for (int g = 0; g < 2; ++g) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        if (lane % W + W * (j / 4) < S)
+          risk = fmaxf(risk, acc[g].x[j] + (j & 1 ? 0.125f : 1.f) * mag[g].x[j]);
+      }
+    }
+  }
   if (risk > 0.125f) atomicExch(&repair, 1);
   if constexpr (Tile::bf16) return;
   // Normally one vote finishes the projection. Only flagged dots reread
@@ -831,18 +908,16 @@ DEV void project(const StateRows<StateT>& state, const StateT* checkpoint,
     double sum = 0.;
 #pragma unroll
     for (int c = lane; c < K; c += 32)
-      sum += double(float(checkpoint[v * K + c])) * coeff[fp32_column(c)];
+      sum += double(float(checkpoint[v * K + c])) * coeff[projection_column<StateT>(c)];
 #pragma unroll
     for (int i = 16; i; i >>= 1)
       sum += __shfl_xor_sync(0xffffffffu, sum, i, 32);
     if (lane == src) {
-      if (side) sol.U[t][v] -= float(sum);
-      else {
-        const float bias = f.bias[t][v], term = float(sum);
-        f.bias[t][v] = bias + term;
-        if (cancellation(0.f, bias + term, bias, term) > 0.125f)
-          atomicExch(&repair, 1);
-      }
+      float& dst = side ? sol.U[t][v] : f.bias[t][v];
+      const float bias = dst, term = float(sum);
+      dst = side ? bias - term : bias + term;
+      if (cancellation(dst, bias, term) > (side ? 1.f : 0.125f))
+        atomicExch(&repair, 1);
     }
   }
 }
@@ -900,20 +975,29 @@ __global__ void publish(State s, IndexArg commit_indices, IndexArg lens, int max
   }
 }
 
-// For reads without another VERIFY. Atomic consumption makes repeated indices
-// safe and a second materialization a no-op.
+// Each destination has one source record. Elect one writer for identical
+// pairs, even when a source is exported to several different checkpoints.
+__global__ void select_destinations(State s, IndexArg slots, IndexArg records,
+                                    int n, int* owners) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const int slot = checked_index(slots, i), rec = checked_index(records, i);
+  if (unsigned(slot) < s.h_slots && unsigned(rec) < s.slots)
+    atomicExch(owners + slot, i);
+}
+
+// All destinations read the original pending count on the same stream.
 template<class StateT>
-__global__ __launch_bounds__(128) void materialize(State s, IndexArg slots, IndexArg records) {
+__global__ __launch_bounds__(128) void materialize(State s, IndexArg slots, IndexArg records,
+                                                   const int* owners) {
   const int n = blockIdx.y, head = blockIdx.x, layer = blockIdx.z;
   const int slot = checked_index(slots, n);
   const int record = checked_index(records, n);
   if (unsigned(slot) >= s.h_slots || unsigned(record) >= s.slots) return;
+  if (owners[slot] != n) return;
   const long rec_row = (long(layer) * s.slots + record) * s.heads + head;
   const int tid = threadIdx.x;
-  __shared__ int count;
-  if (!tid) count = atomicExch(s.pending + rec_row, 0);
-  __syncthreads();
-  const int a = count;
+  const int a = s.pending[rec_row];
   if (a <= 0 || a > 8 || a > s.length / 2) return;
   __shared__ FoldFP32 hist;
   auto* state = static_cast<StateT*>(s.h) + long(layer)*s.h_layer_stride
@@ -926,6 +1010,17 @@ __global__ __launch_bounds__(128) void materialize(State s, IndexArg slots, Inde
   __syncthreads();
   StateRows<StateT> rows;
   rows.load_and_fold(state, hist, a);
+}
+
+// Stream ordering guarantees all readers have completed before clearing.
+__global__ void clear_exported(State s, IndexArg slots, IndexArg records, const int* owners) {
+  const int n = blockIdx.x;
+  const int slot = checked_index(slots, n), record = checked_index(records, n);
+  if (unsigned(slot) >= s.h_slots || unsigned(record) >= s.slots || owners[slot] != n) return;
+  for (int i = threadIdx.x; i < s.layers * s.heads; i += blockDim.x) {
+    const long row = (long(i / s.heads) * s.slots + record) * s.heads + i % s.heads;
+    atomicExch(s.pending + row, 0);
+  }
 }
 
 template<class StateT>
@@ -947,13 +1042,14 @@ void verify(Verify in, int steps, hggcStream_t stream) {
 void commit(State s, IndexArg slots, IndexArg lens, int n, hggcStream_t stream) {
   if (n) publish<<<n,128,0,stream>>>(s, slots, lens, s.length);
 }
-void flush(State s, IndexArg slots, IndexArg records, int n, hggcStream_t stream) {
-  if (!n) return;
+void flush(State s, IndexArg slots, IndexArg records, int n, int* owners, hggcStream_t stream) {
+  select_destinations<<<(n + 127) / 128, 128, 0, stream>>>(s, slots, records, n, owners);
   const dim3 grid(s.heads, n, s.layers);
   if (s.dtype == StateDType::kFloat32)
-    materialize<float><<<grid,128,0,stream>>>(s, slots, records);
+    materialize<float><<<grid, 128, 0, stream>>>(s, slots, records, owners);
   else
-    materialize<BF><<<grid,128,0,stream>>>(s, slots, records);
+    materialize<BF><<<grid, 128, 0, stream>>>(s, slots, records, owners);
+  clear_exported<<<n, 128, 0, stream>>>(s, slots, records, owners);
 }
 }  // namespace pla::kda_mtp::step
 #undef DEV

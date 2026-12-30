@@ -366,6 +366,9 @@ def kda_step_fold_materialize(
     commit_indices. A skipped row can still have a valid raw record index.
     For an independent export or copy, pass export_record_indices with the
     caller's selected H slots. Each pair must belong to the same request.
+    A record can update multiple distinct checkpoint slots in one call.
+    Each destination must refer to just one record. Repeated pairs fold
+    only once. Pending counts are cleared after all selected slots update.
     Both modes accept per-layer or all-layer buffers.
     """
     if (commit_indices is None) == (export_record_indices is None):

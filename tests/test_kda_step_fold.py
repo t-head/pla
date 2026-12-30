@@ -160,9 +160,13 @@ def _run_steps(t, sliding, norm, dtype):
             assert torch.equal(win[layer, scratch].cpu().double(), ws)
             for key, expected in (("d_cache", d), ("k_cache", k), ("g_cache", g)):
                 _close(x[key][record, :, :t], expected, .001)
-                # Rejected positions and tail must never contaminate the next state.
+                # Poison rejected records without corrupting the repair tag or
+                # the low parts belonging to the accepted prefix.
+                half = x[key].shape[2] // 2
                 for i, count in enumerate(a.tolist()):
-                    x[key][record[i], :, count:].fill_(float("nan"))
+                    x[key][record[i], :, count:half].fill_(float("nan"))
+                    if key != "g_cache":
+                        x[key][record[i], :, half + count:].fill_(float("nan"))
             active = a > 0
             golden[layer, cpu_slots[active]] = hs[row, step][active]
             saved_conv[layer, cpu_record[active]] = ws[row, step][active]
@@ -523,17 +527,16 @@ class TestKdaStepFold(unittest.TestCase):
             materialize(page-4)
         materialize(page)
 
-    def test_fp32_projection_cancellation(self):
+    def test_projection_cancellation(self):
         from pla.decode import kda_replayssm_sglang as api
 
         cases = ((2, False), (8, False), (7, True), (8, True))
-        for t, fold in cases:
-            for start in (0, 64):
-                with self.subTest(t=t, fold=fold, projection="O" if start == 0 else "D"):
-                    self._check_projection_cancellation(api, t, fold, start)
+        for (t, fold), dtype, start in itertools.product(cases, _STATE_DTYPES, (0, 64)):
+            with self.subTest(t=t, fold=fold, dtype=dtype, projection="O" if start == 0 else "D"):
+                self._check_projection_cancellation(api, t, fold, start, dtype)
 
-    def _check_projection_cancellation(self, api, t, fold, start):
-        _, (x,), _, _ = _case(t, heads=1, batch=1, layers=1, dtype=torch.float32)
+    def _check_projection_cancellation(self, api, t, fold, start, dtype):
+        _, (x,), _, _ = _case(t, heads=1, batch=1, layers=1, dtype=dtype)
         h = x["recurrent_state"].zero_()
         # Within one lane, and across three lanes of a four-lane group.
         for row, cols in enumerate(((0, 1, 2), (0, 8, 12))):
@@ -700,6 +703,143 @@ class TestKdaStepFold(unittest.TestCase):
         self.assertTrue(torch.equal(state["recurrent_state"], saved["recurrent_state"]))
         self.assertFalse(state["pending_lens"].count_nonzero())
         self.assertFalse(x["g_cache"][records, :, x["g_cache"].size(2)//2, 0].count_nonzero())
+
+    def test_rollback_rejects_physical_aliases_before_writes(self):
+        from pla.decode import kda_replayssm_sglang as api
+
+        # Independent storage wrappers must still be compared by byte address.
+        def alias(t, shape):
+            view = t.view(torch.int32).flatten()[:2].view(shape)
+            return torch.utils.dlpack.from_dlpack(view)
+
+        for dst, src in itertools.product(("conv_state", "pending_lens"), (
+                "commit_indices", "accept_lens", "last_correct_step_indices",
+                "intermediate_state_indices", "intermediate_conv_window")):
+            with self.subTest(dst=dst, src=src):
+                conv = torch.zeros(1, 2, 3, 256, device="cuda", dtype=torch.bfloat16)
+                window = conv.new_ones((1, 2, 4, 3, 256))
+                ids = torch.arange(2, device="cuda", dtype=torch.int32)
+                args = dict(conv_state=conv, intermediate_conv_window=window,
+                            pending_lens=ids.new_zeros((1, 2, 1)), commit_indices=ids,
+                            accept_lens=ids + 1, last_correct_step_indices=ids.clone(),
+                            intermediate_state_indices=ids.clone(), spec_len=4)
+                if src == "intermediate_conv_window":
+                    args[dst] = (torch.utils.dlpack.from_dlpack(window[:, :, 0])
+                                 if dst == "conv_state" else alias(window, (1, 2, 1)))
+                else:
+                    args[src] = alias(args[dst], (2,)).copy_(args[src])
+                before = [args[k].clone() for k in ("conv_state", "pending_lens")]
+                with self.assertRaisesRegex(RuntimeError, "overlap"):
+                    api.kda_step_fold_commit(**args)
+                for key, copy in zip(("conv_state", "pending_lens"), before):
+                    self.assertTrue(torch.equal(args[key].view(torch.int32), copy.view(torch.int32)))
+
+        args.update(conv_state=conv, pending_lens=alias(conv, (1, 2, 1)))
+        with self.assertRaisesRegex(RuntimeError, "overlap"):
+            api.kda_step_fold_commit(**args)
+
+    def test_materialize_one_record_to_multiple_checkpoints(self):
+        from pla.decode import kda_replayssm_sglang as api
+
+        for dtype in _STATE_DTYPES:
+            state, _, _, _ = _case(4, heads=2, layers=2, dtype=dtype)
+            h, pending = state["recurrent_state"], state["pending_lens"]
+            h.zero_()
+            h[:, 1] = 1
+            state["g_cache"].zero_()
+            state["d_cache"].fill_(2.)
+            state["k_cache"].fill_(.5)
+            # Mix repaired and ordinary records, multiple layers, duplicate
+            # pairs, a masked destination and an unrelated pending request.
+            state["g_cache"][:, 0, 1, 8, 0] = 1.
+            state["d_cache"][:, 0, 1, 8:] = 0.
+            state["k_cache"][:, 0, 1, 8:] = 0.
+            slots = pending.new_tensor([0, 1, 1, -1, 2, 3, 3, -1])
+            records = pending.new_tensor([0, 0, 0, 1, 0, 0, 0, -1])
+            pending[:, 0] = 2
+            pending[:, 1] = 1
+
+            def export():
+                api.kda_step_fold_materialize(**state, state_batch_indices=slots,
+                                             export_record_indices=records)
+
+            export()
+            self.assertTrue((h[:, [0, 2, 3]] == 2).all())
+            self.assertTrue((h[:, 1] == 3).all())
+            self.assertFalse(pending[:, 0].count_nonzero())
+            self.assertTrue((pending[:, 1] == 1).all())
+            export()
+            self.assertTrue((h[:, [0, 2, 3]] == 2).all())
+            self.assertTrue((h[:, 1] == 3).all())
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                export()
+            slots[1:3] = 4
+            pending[:, 0] = 1
+            graph.replay()
+            self.assertTrue((h[:, [0, 2, 3]] == 3).all())
+            self.assertTrue((h[:, 1] == 3).all())
+            self.assertTrue((h[:, 4] == 1).all())
+            self.assertFalse(pending[:, 0].count_nonzero())
+            self.assertTrue((pending[:, 1] == 1).all())
+
+    def test_state_and_projection_residuals(self):
+        for dtype, t in itertools.product(_STATE_DTYPES, range(2, 9)):
+            with self.subTest(dtype=dtype, steps=t):
+                self._check_state_and_projection_residuals(dtype, t)
+
+    def _check_state_and_projection_residuals(self, dtype, t):
+        from pla.decode import kda_replayssm_sglang as api
+
+        state, (x,), conv, _ = _case(t, heads=1, batch=4, layers=1, dtype=dtype)
+        slots, rec = x["ssm_state_indices"], x["record_indices"]
+        h = x["recurrent_state"].zero_()
+        conv.zero_()
+        x["conv_weight"].zero_()[:, -1] = 1
+        x["lower_bound"] = -120.
+        x["g"].fill_(-100).view(4, t, 64)[1].zero_()
+        x["A_log"].zero_()
+        x["dt_bias"].zero_()
+        x["beta"].zero_().view(4, t)[0, 0] = 20
+        q, k, v = x["mixed_qkv"].zero_().view(4, t, 256).split((64, 64, 128), -1)
+        # No query observes this key. Only the accepted H reveals the error.
+        h[slots[0]] = 2**26
+        k[0, 0].fill_(80)
+        # exp(-120) underflows as a float, but H * exp(-120) is representable.
+        h[slots[1]] = 1.e38
+        q[1, :2].fill_(80)
+        # A well-conditioned dot followed by cancellation in D = U - Hk.
+        h[slots[2], 0, :, 0] = 2**26
+        h[slots[2], 0, :, 1] = 1
+        k[2, 0, :4] = 256
+        v[2, 0].fill_(2**25)
+        q[2, 0, 6] = 80
+        # Large terms cancel across MMA fragments, exposing a unit term.
+        h[slots[3], 0, :, 0] = 2**26
+        h[slots[3], 0, :, 4] = 1
+        h[slots[3], 0, :, 32] = -(2**26)
+        q[3, 0].fill_(80)
+        k[3, 0, 35] = 80
+        ref, hs, _, ds, *_ = _reference(
+            x, h[slots].cpu().double(), x["conv_state"][rec].cpu().double(), t)
+        ids = torch.empty_like(rec)
+        out = api.kda_step_fold_verify(**x, commit_indices=ids).view_as(ref)
+        torch.testing.assert_close(out.cpu().double(), ref, rtol=.005, atol=0.)
+        torch.testing.assert_close(x["d_cache"][rec[2], 0, 0].cpu().double(),
+                                   ds[2, 0, 0], rtol=1.e-5, atol=0.)
+        counts = rec.new_tensor([1, 2, 1, 1])
+        api.kda_step_fold_commit(pending_lens=state["pending_lens"], commit_indices=ids,
+                                 accept_lens=counts, spec_len=t)
+        saved = {name: tensor.clone() for name, tensor in state.items()}
+        api.kda_step_fold_materialize(**saved, state_batch_indices=slots, commit_indices=ids)
+        expected = hs[torch.arange(4), counts.cpu()-1]
+        torch.testing.assert_close(saved["recurrent_state"][0, slots].cpu().double(),
+                                   expected, rtol=.005, atol=0.)
+        x["mixed_qkv"].zero_()
+        x["beta"].zero_()
+        api.kda_step_fold_verify(**x)
+        self.assertTrue(torch.equal(state["recurrent_state"], saved["recurrent_state"]))
+        self.assertFalse(state["pending_lens"].count_nonzero())
 
     def test_fp32_low_bits_and_pitched_slots(self):
         from pla.decode import kda_replayssm_sglang as api
