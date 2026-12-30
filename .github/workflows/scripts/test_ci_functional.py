@@ -30,11 +30,11 @@ class FunctionalCITests(unittest.TestCase):
 
     def test_inventory_matches_checkin_counts_and_assets(self):
         selected = cases()
-        self.assertEqual(Counter(case.phase for case in selected), {"decode": 38, "prefill": 31})
-        self.assertEqual(len({case.name for case in selected}), 69)
-        for board, prefill_count in (("OAM-810E", 25), ("ZW-M890P", 29)):
+        self.assertEqual(Counter(case.phase for case in selected), {"decode": 40, "prefill": 31})
+        self.assertEqual(len({case.name for case in selected}), 71)
+        for board, decode_count, prefill_count in (("OAM-810E", 38, 25), ("ZW-M890P", 40, 29)):
             self.assertEqual(Counter(case.phase for case in cases(board)),
-                             {"decode": 38, "prefill": prefill_count})
+                             {"decode": decode_count, "prefill": prefill_count})
         runner.validate_inventory(selected)
         self.assertEqual(sum("--kernel=cuda" in case.argv for case in selected), 1)
         self.assertFalse(any("--max-cases" in arg for case in selected for arg in case.argv))
@@ -44,6 +44,13 @@ class FunctionalCITests(unittest.TestCase):
         self.assertEqual((case.phase, case.timeout, case.report), ("decode", 1800, "markers"))
         self.assertEqual(case.argv, ("tests/test_kda_replayssm_vllm.py", "--phase=functional"))
         self.assertIn("pla/decode/kda_replayssm_vllm", runner.EXTENSION_DIRS)
+
+    def test_kda_step_fold_is_registered_for_tc02(self):
+        for backend, filename in (("sglang", "test_kda_step_fold.py"),
+                                  ("vllm", "test_kda_step_fold_vllm.py")):
+            case = next(c for c in cases() if c.name == f"kda-step-fold-{backend}")
+            self.assertEqual((case.phase, case.report, case.argv), ("decode", "pytest", (filename,)))
+            self.assertEqual(case.boards, ("ZW-M890P",))
 
     def test_kda_tc02_prefill_is_registered(self):
         case = next(case for case in cases() if case.name == "kda-prefill-tc02")

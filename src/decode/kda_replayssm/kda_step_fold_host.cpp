@@ -30,13 +30,15 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-#include <ATen/MemoryOverlap.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/extension.h>
 
 #include <cmath>
+#include <cstdint>
+#include <initializer_list>
 #include <optional>
+#include <utility>
 #include "../../bypass_exec.h"
 #include "../../ppu_torch_stream.h"
 #include "kda_step_fold.h"
@@ -68,6 +70,86 @@ IndexArg index_arg(const Tensor& t, const Tensor& like, int64_t n) {
               t.stride(0) > 0 && (t.scalar_type() == at::kInt || t.scalar_type() == at::kLong),
               "expected a device int32/int64 index vector");
   return {t.data_ptr(), t.scalar_type() == at::kLong, t.stride(0)};
+}
+
+// Describe the bytes the kernel actually touches, including views that share
+// an address but have different StorageImpls. Validated layouts have at most
+// two pitched dimensions (layer/slot for H, request/step for the window).
+struct Buffer {
+  const char* name;
+  uintptr_t begin = 0, end = 0, width = 0;
+  uintptr_t rows = 1, pitch = 0, groups = 1, group_pitch = 0;
+
+  Buffer(const char* name, const Tensor& t) : name(name) {
+    if (t.numel() == 0) return;
+    begin = reinterpret_cast<uintptr_t>(t.data_ptr());
+    if (t.is_contiguous()) {
+      width = t.nbytes();
+    } else {
+      width = t.element_size();
+      for (int i = t.dim() - 1; i >= 0; --i) {
+        const uintptr_t n = t.size(i), step = t.stride(i) * t.element_size();
+        if (n == 1) continue;
+        if (rows == 1 && step <= width) {
+          // Sliding conv windows overlap internally.
+          width += (n - 1) * step;
+        } else if (rows == 1) {
+          rows = n;
+          pitch = step;
+        } else {
+          TORCH_INTERNAL_ASSERT(groups == 1);
+          groups = n;
+          group_pitch = step;
+        }
+      }
+      // Keep the outer loop short for many slots and few layers or steps.
+      if (groups > rows) {
+        std::swap(groups, rows);
+        std::swap(group_pitch, pitch);
+      }
+    }
+    end = begin + width + (rows - 1) * pitch + (groups - 1) * group_pitch;
+  }
+
+  Buffer(const char* name, const std::optional<Tensor>& t)
+      : name(name) {
+    if (t) *this = Buffer(name, *t);
+  }
+
+  // Find the first occupied row ending after lo, without scanning every slot.
+  bool touches(uintptr_t lo, uintptr_t hi) const {
+    if (rows == 1) return lo < end && begin < hi;
+    for (uintptr_t g = 0; g < groups; ++g) {
+      const auto base = begin + g * group_pitch;
+      const auto first_end = base + width;
+      const auto first = lo < first_end ? 0 : (lo - first_end) / pitch + 1;
+      if (first < rows && base + first * pitch < hi) return true;
+    }
+    return false;
+  }
+
+  bool overlaps(const Buffer& b) const {
+    if (end <= b.begin || b.end <= begin) return false;
+    if (groups * rows > b.groups * b.rows) return b.overlaps(*this);
+    for (uintptr_t i = 0; i < groups; ++i) {
+      for (uintptr_t j = 0; j < rows; ++j) {
+        const auto lo = begin + i * group_pitch + j * pitch;
+        if (b.touches(lo, lo + width)) return true;
+      }
+    }
+    return false;
+  }
+
+  void check_disjoint(const Buffer& other) const {
+    TORCH_CHECK(!overlaps(other), "KDA step fold: ", name, " must not overlap ", other.name);
+  }
+};
+
+void check_buffers(std::initializer_list<Buffer> writes, std::initializer_list<Buffer> reads) {
+  for (auto dst = writes.begin(); dst != writes.end(); ++dst) {
+    for (auto prev = writes.begin(); prev != dst; ++prev) dst->check_disjoint(*prev);
+    for (const auto& src : reads) dst->check_disjoint(src);
+  }
 }
 
 step::State counts(const Tensor& pending, int64_t length) {
@@ -143,12 +225,6 @@ step::State records(const Tensor& h, const Tensor& d, const Tensor& k, const Ten
   check(g, pending, at::kFloat, shape(s.length,64), "log gate");
   aligned(h,16);
   aligned(d,16);
-  at::assert_no_overlap(h,d);
-  at::assert_no_overlap(h,k);
-  at::assert_no_overlap(h,g);
-  at::assert_no_overlap(k,g);
-  at::assert_no_overlap(d,k);
-  at::assert_no_overlap(d,g);
   s.h = h.data_ptr();
   s.d = d.data_ptr<float>();
   s.key = k.data_ptr<float>();
@@ -202,41 +278,6 @@ void verify(const Tensor& x, const Tensor& g, const Tensor& beta, const Tensor& 
   aligned(win,4);
   aligned(w,16);
   aligned(out,4);
-  at::assert_no_overlap(h,out);
-  at::assert_no_overlap(d,out);
-  at::assert_no_overlap(k,out);
-  at::assert_no_overlap(log_g,out);
-  // Sliding windows can overlap internally, so compare their byte span.
-  int64_t win_extent = 1;
-  for (int dim = 0; dim < win.dim(); ++dim)
-    win_extent += (win.size(dim) - 1) * win.stride(dim);
-  const auto out_begin = reinterpret_cast<uintptr_t>(out.data_ptr());
-  const auto win_begin = reinterpret_cast<uintptr_t>(win.data_ptr());
-  const auto out_end = out_begin + out.numel() * out.element_size();
-  const auto win_end = win_begin + win_extent * win.element_size();
-  TORCH_CHECK(out_end <= win_begin || win_end <= out_begin,
-              "KDA step fold: out must not overlap window");
-  at::assert_no_overlap(conv,win);
-  at::assert_no_overlap(x,out);
-  auto check_projection_overlap = [&](const Tensor& input) {
-    const auto begin = reinterpret_cast<uintptr_t>(input.data_ptr());
-    const uintptr_t row_bytes = input.size(1) * input.element_size();
-    const uintptr_t stride_bytes = input.stride(0) * input.element_size();
-    auto check_target_overlap = [&](uintptr_t target_begin, uintptr_t target_end,
-                                    const char* name) {
-      const auto first_end = begin + row_bytes;
-      const uintptr_t first = target_begin < first_end ? 0
-          : (target_begin - first_end) / stride_bytes + 1;
-      TORCH_CHECK(first >= static_cast<uintptr_t>(input.size(0)) ||
-                  begin + first * stride_bytes >= target_end,
-                  "KDA step fold: ", name, " must not overlap projection inputs");
-    };
-    check_target_overlap(out_begin, out_end, "out");
-    check_target_overlap(win_begin, win_end, "window");
-  };
-  check_projection_overlap(x);
-  check_projection_overlap(g);
-  check_projection_overlap(beta);
   p.idx = index_arg(slots,x,n);
   p.record = index_arg(record,x,n);
   p.scratch = index_arg(scratch,x,n);
@@ -251,22 +292,21 @@ void verify(const Tensor& x, const Tensor& g, const Tensor& beta, const Tensor& 
               "norm requires gate, weight and eps together");
   if (gate) {
     p.ns = rows(*gate,heads*128,"onorm_gate");
-    check_projection_overlap(*gate);
     check(*nw,x,at::kFloat,{128},"onorm_weight");
     TORCH_CHECK(std::isfinite(float(*eps)) && float(*eps) > 0, "invalid RMS epsilon");
     p.norm=gate->data_ptr(); p.nw=nw->data_ptr<float>(); p.eps=float(*eps);
   }
   if (commit_indices) {
     check(*commit_indices, x, at::kInt, {n}, "commit_indices");
-    // A single head writes these indices while other heads still read the inputs.
-    for (const auto* t : {&slots, &record, &scratch, &cu, &pending, &out, &win,
-                          &h, &d, &k, &log_g, &conv, &x, &g, &beta, &w, &al, &dt}) {
-      TORCH_CHECK(!commit_indices->is_alias_of(*t), "commit_indices needs separate storage");
-    }
-    TORCH_CHECK(!gate || (!commit_indices->is_alias_of(*gate) && !commit_indices->is_alias_of(*nw)),
-                "commit_indices needs separate storage");
     p.commit_indices = commit_indices->data_ptr<int>();
   }
+  // Validate before any head can write the window, records or commit mapping.
+  check_buffers({{"H", h}, {"D", d}, {"K", k}, {"log_g", log_g}, {"pending", pending},
+                 {"out", out}, {"window", win}, {"commit_indices", commit_indices}},
+                {{"conv_state", conv}, {"mixed_qkv", x}, {"g", g}, {"beta", beta},
+                 {"weight", w}, {"A_log", al}, {"dt_bias", dt}, {"onorm_gate", gate},
+                 {"onorm_weight", nw}, {"slots", slots}, {"record", record},
+                 {"scratch", scratch}, {"cu_seqlens", cu}});
   step::verify(p,steps,pla::current_stream());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -290,7 +330,11 @@ void materialize(const Tensor& h,const Tensor& d,const Tensor& k,const Tensor& g
   require_tc02();
   const auto n = slots.numel();
   TORCH_CHECK(n <= 65535, "too many slots");
-  step::flush(s,index_arg(slots,pending,n),index_arg(record,pending,n),int(n),pla::current_stream());
+  const auto slot_arg = index_arg(slots, pending, n);
+  const auto record_arg = index_arg(record, pending, n);
+  check_buffers({{"H", h}, {"D", d}, {"K", k}, {"log_g", g}, {"pending", pending}},
+                {{"slots", slots}, {"record", record}});
+  step::flush(s, slot_arg, record_arg, int(n), pla::current_stream());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 }  // namespace

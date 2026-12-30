@@ -136,7 +136,10 @@ using PA=awmma::fragment<awmma::matrix_a,16,16,16,BF,awmma::row_major>;
 using PB=awmma::fragment<awmma::matrix_b,16,16,16,BF,awmma::col_major>;
 using Acc=awmma::fragment<awmma::accumulator,16,16,16,float>;
 struct __align__(128) Projection { BF hi[16][64],lo[16][64]; };
-struct __align__(128) ProjectionFP32 { float qw[16][K]; };
+struct __align__(128) ProjectionFP32 {
+  float qw[16][K];
+  float abs_sum[16][2];  // L1 norm per half of each coefficient vector.
+};
 
 // Precompute the K suffix products for the accepted prefix only.
 DEV void prep(FoldFP32& p, const State& b, long base, int a, int c) {
@@ -476,6 +479,12 @@ DEV void front(const Verify& in,int H,int L,int record,int scratch,int bos,
       } else {
         work.coeff.qw[t][tid] = pq;
         work.coeff.qw[S+t][tid] = k[t];
+        const float q_sum = bfly_add(fabsf(pq), 32);
+        const float w_sum = bfly_add(fabsf(k[t]), 32);
+        if (lane == 0) {
+          work.coeff.abs_sum[t][warp] = q_sum;
+          work.coeff.abs_sum[S+t][warp] = w_sum;
+        }
       }
       reinterpret_cast<float2*>(value_bias[t])[tid] = pv;
     }
@@ -557,6 +566,25 @@ DEV void project(const StateRows<BF>& rows, Projection& p, Front<S>& f, Solved<S
   }
 }
 
+// Recompute only ill-conditioned FP32 projections. All lanes in a warp
+// participate in the shuffles, even when only one row needs repair.
+DEV float precise_dot(const float4 (&h)[StateRows<float>::Parts], const float* coeff) {
+  using Tile = StateRows<float>;
+  double sum = 0.;
+#pragma unroll
+  for (int j = 0; j < Tile::Parts; ++j) {
+    const float4 v = state_load4(coeff + Tile::column(threadIdx.x % Tile::Lanes, j));
+    sum += double(h[j].x) * v.x;
+    sum += double(h[j].y) * v.y;
+    sum += double(h[j].z) * v.z;
+    sum += double(h[j].w) * v.w;
+  }
+#pragma unroll
+  for (int i = Tile::Lanes / 2; i; i >>= 1)
+    sum += __shfl_xor_sync(0xffffffffu, sum, i, 32);
+  return float(sum);
+}
+
 // Keep only two rows of S accumulators live. Qeff and W reuse the
 // same FP32 fragments but feed different updates: O += H Qeff, D -= H W.
 template<int S>
@@ -567,6 +595,20 @@ DEV void project(const StateRows<float>& state, const ProjectionFP32& p, Front<S
   const int lane = threadIdx.x & 31, row = threadIdx.x / W;
 #pragma unroll
   for (int off = 0; off < Tile::Rows; off += R) {
+    // sum |H_i c_i| <= max |H_i| * sum |c_i|, shared by both projections.
+    float peak[R] = {};
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+      for (int j = 0; j < Tile::Parts; ++j) {
+        const float4 h = state.x[off + r][j];
+        peak[r] = fmaxf(peak[r], fmaxf(fmaxf(fabsf(h.x), fabsf(h.y)),
+                                       fmaxf(fabsf(h.z), fabsf(h.w))));
+      }
+#pragma unroll
+      for (int i = W / 2; i; i >>= 1)
+        peak[r] = fmaxf(peak[r], __shfl_xor_sync(0xffffffffu, peak[r], i, 32));
+    }
 #pragma unroll
     for (int side = 0; side < 2; ++side) {
       float sums[R][S] = {};
@@ -589,10 +631,32 @@ DEV void project(const StateRows<float>& state, const ProjectionFP32& p, Front<S
 #pragma unroll
       for (int r = 0; r < R; ++r) {
         const int v = row + (off + r) * Tile::Stride;
-        group_sums<S, W>(sums[r], lane, [&](int t, float value) {
+        const auto emit = [&](int t, float value) {
           if (side == 0) f.bias[t][v] += value;
           else sol.U[t][v] -= value;
+        };
+        unsigned repair = 0;
+        group_sums<S, W>(sums[r], lane, [&](int t, float value) {
+          const auto& norm = p.abs_sum[side * S + t];
+          const float bound = peak[r] * (norm[0] + norm[1]);
+          // 32 FP32 epsilons cover 16 FMAs and the two group reductions.
+          if (bound > 0.f && fabsf(value) <= 0x1p-18f * bound)
+            repair |= 1u << t;
+          else
+            emit(t, value);
         });
+        if (__ballot_sync(0xffffffffu, repair != 0)) {
+#pragma unroll
+          for (int i = W / 2; i; i >>= 1)
+            repair |= __shfl_xor_sync(0xffffffffu, repair, i, 32);
+#pragma unroll 1
+          for (int t = 0; t < S; ++t) {
+            const bool fix = (repair & (1u << t)) != 0;
+            if (!__ballot_sync(0xffffffffu, fix)) continue;
+            const float value = precise_dot(state.x[off + r], p.qw[side * S + t]);
+            if (fix && lane % W == 0) emit(t, value);
+          }
+        }
       }
     }
   }

@@ -424,6 +424,91 @@ class TestKdaStepFold(unittest.TestCase):
         reference = api.kda_step_fold_verify(**{**x, **{k: v[0] for k, v in saved.items()}})
         self.assertTrue(torch.equal(fused, reference))
 
+    def test_verify_rejects_physical_aliases_before_writes(self):
+        from pla.decode import kda_replayssm_sglang as api
+
+        state, (x,), conv, win = _case(6, heads=1, batch=1, layers=1)
+        # DLPack produces distinct StorageImpls for the same device addresses.
+        wrap = torch.utils.dlpack.from_dlpack
+        scratch = x["intermediate_state_indices"]
+        h = x["recurrent_state"][1].flatten()
+        window = x["intermediate_conv_window"]
+        cases = (
+            ("out", x["conv_state"][0].view(1, 6, 1, 128)),
+            ("out", wrap(x["d_cache"]).view(torch.bfloat16).flatten()[2:770].view(1, 6, 1, 128)),
+            ("intermediate_conv_window", h[:6*3*256].view(1, 6, 3, 256)),
+            ("intermediate_conv_window",
+             x["d_cache"].view(torch.bfloat16).flatten()[:6*3*256].view(1, 6, 3, 256)),
+            ("pending_lens", window.view(torch.int32).flatten()[:4].view(4, 1)),
+            ("d_cache", wrap(h).view(torch.float32).view_as(x["d_cache"])),
+            ("g_cache", wrap(x["k_cache"])),
+            ("commit_indices", wrap(scratch)),
+            ("commit_indices", wrap(x["pending_lens"]).flatten()[:1]),
+        )
+        watched = (*state.values(), conv, win, scratch)
+        before = [a.clone() for a in watched]
+        for name, view in cases:
+            with self.subTest(name=name, shape=view.shape):
+                with self.assertRaisesRegex(RuntimeError, "overlap"):
+                    api.kda_step_fold_verify(**{**x, name: view})
+        for actual, expected in zip(watched, before):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+
+    def test_pitched_state_allows_gaps_but_rejects_partial_overlap(self):
+        from pla.decode import kda_replayssm_sglang as api
+
+        state, args, _, _ = _case(4, heads=1, batch=1, layers=2, dtype=torch.float32)
+        x = args[0]
+        page, gap = 128 * 64, state["d_cache"].numel()
+        raw = torch.zeros(2, 4, page + gap, device="cuda")
+        h = raw[..., :page].view_as(state["recurrent_state"])
+        state["recurrent_state"], x["recurrent_state"] = h, h[0]
+        # The last 16 bytes of an occupied slot must not be used by out or D.
+        def output(start):
+            return raw[0, 1, start:start+256].view(torch.bfloat16).view(1, 4, 1, 128)
+
+        with self.assertRaisesRegex(RuntimeError, "overlap"):
+            api.kda_step_fold_verify(**x, out=output(page-4))
+        out = output(page)
+        self.assertIs(api.kda_step_fold_verify(**x, out=out), out)
+        self.assertTrue(torch.isfinite(out).all())
+
+        def materialize(start):
+            d = raw[1, 2, start:start+gap].view_as(state["d_cache"])
+            api.kda_step_fold_materialize(
+                **{**state, "d_cache": d}, state_batch_indices=x["ssm_state_indices"],
+                export_record_indices=x["record_indices"])
+
+        with self.assertRaisesRegex(RuntimeError, "overlap"):
+            materialize(page-4)
+        materialize(page)
+
+    def test_fp32_projection_cancellation(self):
+        from pla.decode import kda_replayssm_sglang as api
+
+        for t, start in ((2, 0), (2, 64), (8, 0), (8, 64)):
+            with self.subTest(t=t, projection="O" if start == 0 else "D"):
+                _, (x,), _, _ = _case(t, heads=1, batch=1, layers=1, dtype=torch.float32)
+                h = x["recurrent_state"].zero_()
+                # Within one lane, and across three lanes of a four-lane group.
+                for row, cols in enumerate(((0, 1, 2), (0, 8, 12))):
+                    for col, value in zip(cols, (2**26, 1, -(2**26))):
+                        h[1, 0, row, col] = value
+                x["conv_state"].zero_()
+                x["conv_weight"].zero_()[:, -1] = 1
+                x["mixed_qkv"].zero_()[:, start:start+64] = 1
+                x["mixed_qkv"][:, 64-start+4] = 1
+                x["g"].fill_(-100)
+                for name in ("beta", "A_log", "dt_bias"):
+                    x[name].zero_()
+                ref, _, _, d, _, _ = _reference(
+                    x, h[1:2].cpu().double(), x["conv_state"][:1].cpu().double(), t)
+                out = api.kda_step_fold_verify(**x)
+                if start == 0:
+                    _close(out, ref)
+                else:
+                    _close(x["d_cache"][:1, :, :t], d)
+
     def test_fp32_low_bits_and_pitched_slots(self):
         from pla.decode import kda_replayssm_sglang as api
 
