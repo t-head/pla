@@ -58,7 +58,7 @@ __device__ __forceinline__ float gate_product(float exp_a, float gate_sum) {
 }
 __device__ __forceinline__ float bfly_add(float x, int width) {
   for (int off = width >> 1; off >= 1; off >>= 1)
-    x += __shfl_xor_sync(0xffffffffu, x, off, 32);
+    x += __shfl_xor_sync(__activemask(), x, off, 32);
   return x;
 }
 __device__ __forceinline__ float onorm_value(const OnormArgs& onorm, long tok,
@@ -203,9 +203,9 @@ struct StateRows {
   using Fragment = std::conditional_t<bf16, uint2, float4>;
   Fragment x[Rows][Parts];
 
-  // The VERIFY front can hide part of the FP32 checkpoint load during
-  // the triangular solve. Materialize loads the entire tile here.
-  static constexpr int PrefetchRows = bf16 ? 0 : 1;
+  // Overlap half the FP32 checkpoint load with the triangular solve.
+  // BF16 fits in half as many transactions and loads after the solve.
+  static constexpr int PrefetchRows = bf16 ? 0 : 2;
   using Vec = std::conditional_t<bf16, uint4, float4>;
   template<int Begin, int End>
   DEV void load(const StateT* state) {
@@ -338,7 +338,24 @@ DEV void save_window(const Verify& in, int H, int record, int scratch, int bos) 
   }
 }
 
-// The two halves of each record hold the same window, high and low.
+// A finite checkpoint may give |D| > FLT_MAX even if D*K and H' fit.
+// For those entries scale by 2^-8 and swap the words. A rounded high
+// word dominates its rounding error, so the order uniquely tags the scale.
+// K=64, T<=8: the initial row norm and eight unit-norm updates bound
+// |D| by (sqrt(K)+T)*FLT_MAX for finite V and non-positive log gates.
+DEV float2 encode_delta(double d) {
+  const bool wide = ::fabs(d) > 0x1.fffffep127;
+  const double x = wide ? d * 0x1p-8 : d;
+  const float hi = float(x), lo = float(x - double(hi));
+  return wide ? make_float2(lo, hi) : make_float2(hi, lo);
+}
+
+DEV double decode_delta(float hi, float lo) {
+  const double d = double(hi) + double(lo);
+  return fabsf(lo) > fabsf(hi) ? d * 0x1p8 : d;
+}
+
+// Both halves describe the same window. Only a scaled D reverses word order.
 // A repaired head must consume both before the next VERIFY reuses the slots.
 template<class StateT>
 DEV void fold_precise(const State& s, StateT* state, long base, int a, int lane, int stride) {
@@ -349,7 +366,7 @@ DEV void fold_precise(const State& s, StateT* state, long base, int a, int lane,
     double x = float(state[i]);
 #pragma unroll 1
     for (int t = 0; t < a; ++t) {
-      const double d = double(s.d[(base+t)*V+v]) + s.d[(low+t)*V+v];
+      const double d = decode_delta(s.d[(base+t)*V+v], s.d[(low+t)*V+v]);
       const double k = double(s.key[(base+t)*K+c]) + s.key[(low+t)*K+c];
       x = x * ::exp(double(s.log_g[(base+t)*K+c])) + d * k;
     }
@@ -385,7 +402,8 @@ DEV int front(const Verify& in, int H, int L, int record, int scratch, int bos,
   const long base=((long)record*H+h)*L;
   const long rec_off=base*K+tid;
   __shared__ int remaining;
-  if (!tid) repair = 0;
+  // An RMS gain above 2^20 can expose a lost coordinate directly.
+  if (!tid) repair = in.norm && in.eps < 0x1p-40f ? -1 : 0;
   if (tid >= 64) {
     // A live VERIFY row owns its record. Read the pending length while
     // the other warps convolve, then clear it after the first CTA barrier.
@@ -515,6 +533,10 @@ DEV int front(const Verify& in, int H, int L, int record, int scratch, int bos,
         const float update = total[Layout::BETA_OFF + tid - S] * (sum * inv * inv);
         work.coeff.retained[tid - S] = sum > 0.f ? 1.f - update : 0.f;
         unstable |= update >= 1.f - 0x1p-10f;
+        // When the regularizer is below 1/16 of FP32 relative epsilon,
+        // a rounded unit key can erase a residual even for dense Q and
+        // substantial decay. Only request inspection, not FP64 yet.
+        if (sum * 0x1p-27f >= L2_EPS) atomicCAS(&repair, 0, -1);
       }
       // Nearly parallel pairs can already be ill-conditioned before solving.
       if (tid >= Layout::KK_OFF) {
@@ -528,10 +550,13 @@ DEV int front(const Verify& in, int H, int L, int record, int scratch, int bos,
   if(tid<64){
     // Once the triangles are complete k and v can hold the solved updates.
     float coeff_norm[2 * S];
-    bool collapsed = false;
+    bool collapsed = false, inspect = false;
     float cum = 1.f;
 #pragma unroll
     for (int t = 0; t < S; ++t) {
+      // A weakly damped or unobserved update can lose one state
+      // coordinate without affecting either projection in this step.
+      inspect |= k[t] != 0.f && (q[t] == 0.f || d[t] >= 1.f - 0x1p-20f);
       cum *= d[t];
       const float wk = cum * k[t] * total[S + t];
       float uk = wk;
@@ -582,6 +607,7 @@ DEV int front(const Verify& in, int H, int L, int record, int scratch, int bos,
     // Keep the state contribution when a product of gates would underflow.
     // The same repair tag protects the subsequent accepted-prefix Fold.
     if (collapsed || cum < 0x1p-115f) atomicExch(&repair, 1);
+    else if (inspect) atomicCAS(&repair, 0, -1);  // Never downgrade a full repair.
 #pragma unroll
     for (int t = 4 * S; t < 16; ++t) work.coeff.qw[t][tid] = 0.f;
     if constexpr (std::is_same_v<StateT, float>) {
@@ -640,8 +666,8 @@ DEV void precise_verify(const Verify& in, int bos, int record, long base, const 
     }
 #pragma unroll
     for (int i = 16; i; i >>= 1) {
-      qq += __shfl_xor_sync(0xffffffffu, qq, i, 32);
-      kk += __shfl_xor_sync(0xffffffffu, kk, i, 32);
+      qq += __shfl_xor_sync(__activemask(), qq, i, 32);
+      kk += __shfl_xor_sync(__activemask(), kk, i, 32);
     }
     const double ik = ::rsqrt(kk + 1.e-6);
     if (!lane) {
@@ -669,7 +695,7 @@ DEV void precise_verify(const Verify& in, int bos, int record, long base, const 
   // Reread just one folded row at a time on this exceptional path. This
   // keeps the full FP32 tile out of the FP64 recurrence's live registers.
   // Four lanes own a V row. Keep H and D in double across tokens. Split
-  // each D and normalized K into its public FP32 value and a low part.
+  // each D and normalized K into two FP32 words for the next Fold.
   constexpr int W = Tile::Lanes;
   const int part = lane % W;
 #pragma unroll 1
@@ -716,8 +742,9 @@ DEV void precise_verify(const Verify& in, int bos, int record, long base, const 
         hq += __shfl_xor_sync(0xffffffffu, hq, i, 32);
       __syncwarp();  // Finish all V reads before reusing its slot for D.
       if (!part) {
-        work.sol.U[t][v] = float(d);
-        in.state.d[2 * low + t*V + v] = float(d - double(float(d)));
+        const float2 encoded = encode_delta(d);
+        work.sol.U[t][v] = encoded.x;
+        in.state.d[2 * low + t*V + v] = encoded.y;
         f.bias[t][v] = float(hq * p.inv_q[t]);
       }
     }
@@ -734,7 +761,7 @@ DEV float4 normalize_row(float4 o, float eps) {
   }
   double sq = double(o.x)*o.x + double(o.y)*o.y + double(o.z)*o.z + double(o.w)*o.w;
 #pragma unroll
-  for (int i = 16; i; i >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, i, 32);
+  for (int i = 16; i; i >>= 1) sq += __shfl_xor_sync(__activemask(), sq, i, 32);
   const double inv = ::rsqrt(sq * (1. / V) + eps);
   return make_float4(float(o.x * inv), float(o.y * inv), float(o.z * inv), float(o.w * inv));
 }
@@ -782,11 +809,10 @@ DEV float state_risk(Projection<S>& p, int t, int v, float d) {
   const float a = *p.beta_v(t, v);
   // Near cancellation |a| is half the combined magnitude to first order.
   const float residual = fmaf(-p.retained[t], d, a);
-  // A single coordinate can cancel even when the projection does not.
-  // |d*k_i| <= |d|. Above 128 one FP32 ulp can already exceed 1e-5.
-  // Like cancellation(), the score triggers above 1 in D units.
-  const float large_update = fabsf(d) - (128.f - 1.f);
-  return fmaxf(large_update, 2.f * fmaf(-0x1p18f, fabsf(residual), fabsf(a)));
+  // Keep the large-update guard in addition to the prefix check. Above
+  // 128 one FP32 ulp exceeds 1e-5. A bit test catches NaN/Inf with fast math.
+  if ((__float_as_uint(d) & 0x7fffffffu) > __float_as_uint(128.f)) return INFINITY;
+  return 2.f * fmaf(-0x1p18f, fabsf(residual), fabsf(a));
 }
 
 // Both paths project with FP32 MMA. BF16 checkpoints are widened in
@@ -965,6 +991,36 @@ DEV void project(const StateRows<StateT>& state, const StateT* checkpoint,
   }
 }
 
+// A small projection residual is sufficient but not necessary for a
+// coordinate to cancel. Inspect the actual prefixes before publishing D/K.
+// This path reads the checkpoint, never changes it, and only uses this CTA.
+template<int S, class StateT>
+DEV void check_coordinates(const State& s, long base, const StateT* h,
+                           const Solved<S>& sol, int& repair) {
+  const int c = threadIdx.x % K;
+  float k[S], decay[S];
+#pragma unroll
+  for (int t = 0; t < S; ++t) {
+    const long off = (base + t) * K + c;
+    k[t] = s.key[off];
+    decay[t] = __expf(s.log_g[off]);
+  }
+  __syncthreads();  // All warps have read the inspection flag.
+  bool lost = false;
+#pragma unroll 2
+  for (int v = threadIdx.x / K; v < V; v += 2) {
+    float x = float(h[v * K + c]);
+#pragma unroll
+    for (int t = 0; t < S; ++t) {
+      const float before = x * decay[t];
+      x = fmaf(sol.U[t][v], k[t], before);
+      lost |= before != 0.f && fabsf(x) <= 0x1p-20f * fabsf(before);
+    }
+  }
+  if (lost) atomicExch(&repair, 1);
+  __syncthreads();
+}
+
 // Each request owns one state slot. No other CTA writes its (slot, head).
 template<int S, class StateT>
 __global__ __launch_bounds__(128) void kda_k64_step_fold_verify(Verify in) {
@@ -983,6 +1039,7 @@ __global__ __launch_bounds__(128) void kda_k64_step_fold_verify(Verify in) {
     return;
   }
   const long rec_row=(long)record*H+h, base=rec_row*L;
+  // 0: normal, -1: inspect prefixes, 1: recompute in FP64.
   __shared__ int repair;
   auto* state = static_cast<StateT*>(in.state.h) + long(slot)*in.state.h_slot_stride + long(h)*V*K;
   __shared__ Front<S> f;
@@ -993,11 +1050,13 @@ __global__ __launch_bounds__(128) void kda_k64_step_fold_verify(Verify in) {
   __syncthreads();
   project<S>(rows, state, work.coeff, f, work.sol, repair);
   __syncthreads();
+  if (repair < 0) check_coordinates(in.state, base, state, work.sol, repair);
+  const bool precise = repair > 0;
   if (!tid) {
-    in.state.log_g[repair_tag(in.state, base)] = float(repair);
+    in.state.log_g[repair_tag(in.state, base)] = float(precise);
     in.state.pending[rec_row] = 0;
   }
-  if (repair) {
+  if (precise) {
     precise_verify<S>(in, bos, record, base*K, state, f, work);
     __syncthreads();
   }

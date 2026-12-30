@@ -288,9 +288,10 @@ def kda_step_fold_verify(
     selects BF16 or FP32 H [state_slots,H,128,64]. Both use FP32 projections
     and BF16 activations and output. D, normalized K and log-gate are separate
     contiguous FP32 [slots,H,L,128/64/64] buffers with 2*T <= L <= 32.
-    Reserve L >= 2*max(T) when changing window sizes. The second half stores
-    low parts for repaired D/K and a repair flag in the gate buffer. Preserve
-    both halves until Fold. They describe a single window. pending_lens is
+    Reserve L >= 2*max(T) when changing window sizes. Preserve both halves
+    as one opaque window until Fold. Repaired D/K use paired FP32 words
+    and a repair flag in the second half of the gate buffer. Out-of-range
+    D uses a scaled pair in reverse order. pending_lens is
     int32 [slots,H], initially zero. Each live slot, record and scratch row is
     unique within the batch. ssm_state_indices select H and record_indices
     select the records, pending lengths and conv state. Negative slots denote

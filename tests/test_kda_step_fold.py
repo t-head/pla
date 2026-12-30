@@ -937,6 +937,74 @@ class TestKdaStepFold(unittest.TestCase):
                 torch.testing.assert_close(observed.cpu().double(), ref, rtol=.005, atol=0.)
                 self.assertTrue(torch.equal(state["recurrent_state"], exported["recurrent_state"]))
 
+    def test_replay_range_and_coordinate_residual(self):
+        from pla.decode import kda_replayssm_sglang as api
+
+        for dtype, t in itertools.product(_STATE_DTYPES, range(2, 9)):
+            with self.subTest(dtype=dtype, steps=t):
+                state, x, (q, k, v) = self._undamped_window(dtype, t, 8, norm=True)
+                slots, rec = x["ssm_state_indices"], x["record_indices"]
+                h = x["recurrent_state"]
+                x["onorm_gate"].zero_()
+                x["onorm_weight"].fill_(1.)
+                # Both signs of D exceed FP32, while H and D*K stay finite.
+                # Odd V rows of the first head use ordinary D in the same record.
+                h[slots[0]] = 2.**127
+                h[slots[0], 0, 1::2] = 1.
+                h[slots[1]] = -(2.**127)
+                k[:2, 0].fill_(80.)
+                # One coordinate cancels while the net projection stays large.
+                # Mix different scales, coordinates and acceptance boundaries.
+                for i, pos, col, mag in ((2, 0, 0, 32.), (3, t-1, 60, 16.), (4, t-1, 12, 32.)):
+                    h[slots[i], 0, :, col] = -mag
+                    k[i, pos, col:col+4] = 80.
+                    v[i, pos].fill_(3.5 * mag)
+                # A routine update in the same launch must not inherit a scale.
+                h[slots[5]] = 1.
+                k[5, 0].fill_(80.)
+                v[5, 0].fill_(2.)
+                # Half decay with a disjoint query and with a dense query.
+                # Round lower_bound to the actual FP32 argument for the oracle.
+                x["lower_bound"] = -2 * torch.tensor(2., dtype=torch.float32).log().item()
+                x["g"].view(8, t, 64)[6:, 0].zero_()
+                h[slots[6:], 0, :, 8] = -64.
+                q[6, 0, 33] = 2.
+                q[7, 0].fill_(2.)
+                k[6:, 0, 8:12] = 80.
+                v[6:, 0].fill_(112.)
+                history = x["conv_state"][rec].cpu().double()
+                first, hs, _, ds, *_ = _reference(x, h[slots].cpu().double(), history, t)
+                self.assertTrue((ds[:2, 0, 0, ::2].abs() > torch.finfo(torch.float32).max).all())
+                self.assertTrue((ds[0, 0, 0, 1::2].abs() < 8).all())
+                ids = torch.empty_like(rec)
+                out = api.kda_step_fold_verify(**x, commit_indices=ids).view_as(first)
+                self.assertTrue(torch.equal(out.cpu(), first.to(out.dtype)))
+                for start in (0, x["d_cache"].size(2) // 2):
+                    self.assertTrue(torch.isfinite(x["d_cache"][rec[:2], :, start:start+t]).all())
+                counts = rec.new_tensor([1, t, 1, t, t-1, 1, 1, 1])
+                api.kda_step_fold_commit(pending_lens=state["pending_lens"], commit_indices=ids,
+                                         accept_lens=counts, spec_len=t)
+                saved = {name: buf.clone() for name, buf in state.items()}
+                api.kda_step_fold_materialize(**saved, state_batch_indices=slots, commit_indices=ids)
+                expected = hs[torch.arange(len(counts)), counts.cpu()-1]
+                torch.testing.assert_close(saved["recurrent_state"][0, slots].cpu().double(),
+                                           expected, rtol=1.e-4, atol=0.)
+                # The next query sees the tiny residual through RMS normalization.
+                x["onorm_eps"] = 1.e-20
+                q.zero_()
+                k.zero_()
+                v.zero_()
+                for i, col in enumerate((0, 0, 0, 60, 12, 0, 8, 8)):
+                    q[i, :, col] = 80.
+                ref, *_ = _reference(x, expected, history, t)
+                self.assertGreater(ref[2, 0, 0, 0].abs().item(), 0.3)
+                self.assertGreater(ref[7, 0, 0, 0].abs().item(), 0.49)
+                out = api.kda_step_fold_verify(**x).view_as(ref)
+                # Mixed-scale rows can normalize into the BF16 subnormal range.
+                # Compare the stored bits with the rounded dense oracle.
+                self.assertTrue(torch.equal(out.cpu(), ref.to(out.dtype)))
+                self.assertTrue(torch.equal(state["recurrent_state"], saved["recurrent_state"]))
+
     def test_fp32_low_bits_and_pitched_slots(self):
         from pla.decode import kda_replayssm_sglang as api
 
