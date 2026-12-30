@@ -841,6 +841,102 @@ class TestKdaStepFold(unittest.TestCase):
         self.assertTrue(torch.equal(state["recurrent_state"], saved["recurrent_state"]))
         self.assertFalse(state["pending_lens"].count_nonzero())
 
+    @staticmethod
+    def _undamped_window(dtype, t, batch, norm=False):
+        state, (x,), conv, _ = _case(t, heads=1, batch=batch, layers=1, dtype=dtype, norm=norm)
+        conv.zero_()
+        x["conv_weight"].zero_()[:, -1] = 1
+        x["g"].fill_(-100)
+        for name in ("A_log", "dt_bias", "beta", "recurrent_state", "mixed_qkv"):
+            x[name].zero_()
+        return state, x, x["mixed_qkv"].view(batch, t, 256).split((64, 64, 128), -1)
+
+    def test_finite_inputs_overflow_reductions(self):
+        from pla.decode import kda_replayssm_sglang as api
+
+        for dtype, t in itertools.product(_STATE_DTYPES, (2, 4, 8)):
+            with self.subTest(dtype=dtype, steps=t):
+                _, x, (q, k, v) = self._undamped_window(dtype, t, 4)
+                slots, rec = x["ssm_state_indices"], x["record_indices"]
+                x["recurrent_state"][slots[:2]] = 1.
+                # A single square overflows in row 0. Only the reduction
+                # overflows in row 1. The last two rows exercise K and KQ.
+                q[0].fill_(2.**64)
+                q[1].fill_(2.**62)
+                q[2].fill_(1.)
+                q[3].fill_(2.**64)
+                k[2:].fill_(2.**64)
+                v[2:].fill_(4.)
+                ref, _, _, d, key, _ = _reference(
+                    x, x["recurrent_state"][slots].cpu().double(),
+                    x["conv_state"][rec].cpu().double(), t)
+                out = api.kda_step_fold_verify(**x).view_as(ref)
+                torch.testing.assert_close(out.cpu().double(), ref, rtol=.005, atol=0.)
+                for name, expected in (("d_cache", d), ("k_cache", key)):
+                    torch.testing.assert_close(x[name][rec, :, :t].cpu().double(),
+                                               expected, rtol=1.e-5, atol=0.)
+
+    def test_rms_overflow_retains_normalized_values(self):
+        from pla.decode import kda_replayssm_sglang as api
+
+        for dtype in _STATE_DTYPES:
+            _, x, (q, _, _) = self._undamped_window(dtype, 8, 4, norm=True)
+            slots, rec = x["ssm_state_indices"], x["record_indices"]
+            q.fill_(1.)
+            x["onorm_gate"].zero_()
+            x["onorm_weight"].fill_(1.)
+            # Finite squares with an overflowing sum, an overflowing
+            # square, and an inverse RMS below the normal FP32 range.
+            for i, exponent in enumerate((61, 64, 127, 0)):
+                x["recurrent_state"][slots[i]] = 2.**exponent
+            x["recurrent_state"][:, :, ::2].neg_()
+            ref, *_ = _reference(x, x["recurrent_state"][slots].cpu().double(),
+                                 x["conv_state"][rec].cpu().double(), 8)
+            out = api.kda_step_fold_verify(**x).view_as(ref)
+            torch.testing.assert_close(out.cpu().double(), ref, rtol=.005, atol=0.)
+
+    def test_accepted_update_without_query(self):
+        from pla.decode import kda_replayssm_sglang as api
+
+        for dtype, t in itertools.product(_STATE_DTYPES, range(2, 9)):
+            with self.subTest(dtype=dtype, steps=t):
+                state, x, (q, k, v) = self._undamped_window(dtype, t, 5)
+                slots, rec = x["ssm_state_indices"], x["record_indices"]
+                # All queries are zero. Only the next window sees the residual.
+                x["recurrent_state"][slots, 0, :, 0] = -(2.**26) + 192
+                for i, pos in enumerate((0, t-1, t-1)):
+                    k[i, pos, 0] = 1.
+                    v[i, pos].fill_(2.**26)
+                # Only the first H coordinate cancels for a multi-axis K.
+                x["recurrent_state"][slots[3], 0, :, 0] = -(2.**26)
+                k[3, 0, :4] = 1.
+                v[3, 0].fill_(3.5 * 2.**26)
+                # The same conditioning issue can occur at moderate scale.
+                x["recurrent_state"][slots[4], 0, :, 0] = -32.
+                k[4, 0, 0] = 1.
+                v[4, 0].fill_(32.)
+                ids = torch.empty_like(rec)
+                _, hs, *_ = _reference(x, x["recurrent_state"][slots].cpu().double(),
+                                       x["conv_state"][rec].cpu().double(), t)
+                self.assertFalse(api.kda_step_fold_verify(**x, commit_indices=ids).count_nonzero())
+                # Accept the first/last update or reject the last one.
+                counts = rec.new_tensor([1, t, t-1, 1, 1])
+                api.kda_step_fold_commit(pending_lens=state["pending_lens"], commit_indices=ids,
+                                         accept_lens=counts, spec_len=t)
+                exported = {name: tensor.clone() for name, tensor in state.items()}
+                api.kda_step_fold_materialize(**exported, state_batch_indices=slots,
+                                             commit_indices=ids)
+                expected = hs[torch.arange(len(counts)), counts.cpu()-1]
+                torch.testing.assert_close(exported["recurrent_state"][0, slots].cpu().double(),
+                                           expected, rtol=1.e-4, atol=0.)
+                k.zero_()
+                v.zero_()
+                q[:, :, 0] = 1.
+                ref, *_ = _reference(x, expected, x["conv_state"][rec].cpu().double(), t)
+                observed = api.kda_step_fold_verify(**x).view_as(ref)
+                torch.testing.assert_close(observed.cpu().double(), ref, rtol=.005, atol=0.)
+                self.assertTrue(torch.equal(state["recurrent_state"], exported["recurrent_state"]))
+
     def test_fp32_low_bits_and_pitched_slots(self):
         from pla.decode import kda_replayssm_sglang as api
 

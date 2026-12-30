@@ -62,11 +62,10 @@ __device__ __forceinline__ float bfly_add(float x, int width) {
   return x;
 }
 __device__ __forceinline__ float onorm_value(const OnormArgs& onorm, long tok,
-                                             long channel, int v, float o,
-                                             float rms) {
+                                             long channel, int v, float o) {
   const float gate = PLA_BF162FLOAT(
       static_cast<const BF*>(onorm.gate)[tok * onorm.gate_stride + channel]);
-  return o * rms * onorm.weight[v] * ppu_sigmoid(gate);
+  return o * onorm.weight[v] * ppu_sigmoid(gate);
 }
 // Butterfly transpose-reduce. On entry each lane holds N partials; every level
 // keeps one half of the live values, adds in the partner lane's copy of that
@@ -141,9 +140,14 @@ DEV int projection_column(int k) {
   return (k / 16) * 16 + (k % 4) * 4 + (k / 4) % 4;
 }
 
-struct __align__(128) Projection {
-  float qw[16][K];
-  float abs_sum[16][2];  // L1 norm of each half of the Qeff and W vectors.
+template<int S> struct __align__(128) Projection {
+  // The MMA uses only 2*S of its 16 columns. Pack beta*V after the
+  // solved columns, reusing the spare space for short windows.
+  float qw[4*S < 16 ? 16 : 4*S][K];
+  float retained[S];
+  DEV float* beta_v(int t, int v) { return &qw[2*S + 2*t + v/K][v%K]; }
+
+  float abs_sum[2*S][2];  // L1 norm of each half of the Qeff and W vectors.
 };
 
 // Precompute the K suffix products for the accepted prefix only.
@@ -159,6 +163,11 @@ DEV void prep(FoldFP32& p, const State& b, long base, int a, int c) {
     }
   }
   p.decay[c] = suffix;
+}
+
+// hgcc --use_fast_math may assume finite operands in floating comparisons.
+DEV bool nonfinite(float x) {
+  return (__float_as_uint(x) & 0x7fffffffu) >= 0x7f800000u;
 }
 
 DEV float4 unpack_state(uint2 raw) {
@@ -277,7 +286,7 @@ struct StateRows {
 };
 
 template<int S> struct __align__(128) Front {
-  float bias[S][128];
+  float bias[S][V];
 };
 template<int S> struct __align__(128) Solved {
   float U[S][128];
@@ -293,7 +302,7 @@ template<int S> struct __align__(128) Packed {
     FoldFP32 hist;
     PreciseStep precise;
   };
-  Projection coeff;
+  Projection<S> coeff;
   Solved<S> sol;
 };
 
@@ -496,20 +505,23 @@ DEV int front(const Verify& in, int H, int L, int record, int scratch, int bos,
     const float kp = __shfl_sync(0xffffffffu, inv, (S + col) & 31, 32);
     const float qt = __shfl_sync(0xffffffffu, inv, is_q ? row : S + row + 1, 32);
     if (tid < Layout::SUMS) {
-      total[tid] = tid < 2 * S ? inv : (partial[0][tid] + partial[1][tid]) * kp * qt;
+      const float sum = partial[0][tid] + partial[1][tid];
+      // Check the unnormalized sum too: rsqrt(+inf) is a finite zero.
+      bool unstable = nonfinite(sum);
+      total[tid] = tid < 2 * S ? inv : sum * kp * qt;
       // An isolated update can nearly erase H in the key direction
       // even if no current query or later key observes that direction.
       if (tid >= S && tid < 2 * S) {
-        const float kk = partial[0][tid] + partial[1][tid];
-        if (total[Layout::BETA_OFF + tid - S] * (kk * inv * inv) >= 1.f - 0x1p-10f)
-          atomicExch(&repair, 1);
+        const float update = total[Layout::BETA_OFF + tid - S] * (sum * inv * inv);
+        work.coeff.retained[tid - S] = sum > 0.f ? 1.f - update : 0.f;
+        unstable |= update >= 1.f - 0x1p-10f;
       }
       // Nearly parallel pairs can already be ill-conditioned before solving.
       if (tid >= Layout::KK_OFF) {
         const float corr = fabsf(total[tid]) * (is_q ? 1.f / scale : 1.f);
-        if (corr * total[Layout::BETA_OFF + col] >= 1.f - 0x1p-10f)
-          atomicExch(&repair, 1);
+        unstable |= corr * total[Layout::BETA_OFF + col] >= 1.f - 0x1p-10f;
       }
+      if (unstable) atomicExch(&repair, 1);
     }
   }
   __syncthreads();
@@ -533,6 +545,8 @@ DEV int front(const Verify& in, int H, int L, int record, int scratch, int bos,
       }
       const float beta = total[Layout::BETA_OFF + t];
       in.state.key[rec_off+t*K]=k[t]*total[S+t];
+      *reinterpret_cast<float2*>(work.coeff.beta_v(t, 2 * tid)) =
+          make_float2(beta * v[t].x, beta * v[t].y);
       k[t] = uk * beta;
       v[t] = make_float2(uv.x * beta, uv.y * beta);
       const float wq = cum * q[t] * total[t];
@@ -569,7 +583,7 @@ DEV int front(const Verify& in, int H, int L, int record, int scratch, int bos,
     // The same repair tag protects the subsequent accepted-prefix Fold.
     if (collapsed || cum < 0x1p-115f) atomicExch(&repair, 1);
 #pragma unroll
-    for (int t = 2 * S; t < 16; ++t) work.coeff.qw[t][tid] = 0.f;
+    for (int t = 4 * S; t < 16; ++t) work.coeff.qw[t][tid] = 0.f;
     if constexpr (std::is_same_v<StateT, float>) {
       group_sums<2 * S, 32>(coeff_norm, lane, [&](int t, float sum) {
         work.coeff.abs_sum[t][warp] = sum;
@@ -710,6 +724,21 @@ DEV void precise_verify(const Verify& in, int bos, int record, long base, const 
   }
 }
 
+// All lanes of the warp own one output row. A finite FP32 row may
+// overflow when squared. Keep its scale and product wide until normalized.
+DEV float4 normalize_row(float4 o, float eps) {
+  const float sum = bfly_add(o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w, 32);
+  if (!nonfinite(sum)) {
+    const float inv = rsqrtf(sum * (1.f / V) + eps);
+    return make_float4(o.x * inv, o.y * inv, o.z * inv, o.w * inv);
+  }
+  double sq = double(o.x)*o.x + double(o.y)*o.y + double(o.z)*o.z + double(o.w)*o.w;
+#pragma unroll
+  for (int i = 16; i; i >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, i, 32);
+  const double inv = ::rsqrt(sq * (1. / V) + eps);
+  return make_float4(float(o.x * inv), float(o.y * inv), float(o.z * inv), float(o.w * inv));
+}
+
 template<int S>
 DEV void finish(const Verify &in,int H,int h,int bos,Front<S>& f,int norm){
   const int tid=threadIdx.x,lane=tid&31,warp=tid>>5;
@@ -723,16 +752,14 @@ DEV void finish(const Verify &in,int H,int h,int bos,Front<S>& f,int norm){
     OnormArgs onorm{in.norm,in.nw,nullptr,in.ns,in.eps};
     const int i = lane * 4, ch = h * V + i;
 #pragma unroll
-    for (int t = warp; t < S; t += blockDim.x/32) {
+    for (int t = warp; t < S; t += 4) {
       const long tok = bos + t;
-      const float4 o = reinterpret_cast<const float4*>(result[t])[lane];
-      const float rms = rsqrtf(bfly_add(o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w, 32) *
-                               (1.f / V) + onorm.eps);
+      const float4 o = normalize_row(reinterpret_cast<const float4*>(result[t])[lane], onorm.eps);
       BF* dst = out + tok * H * V + ch;
-      store_pair(dst, make_float2(onorm_value(onorm, tok, ch, i, o.x, rms),
-                                  onorm_value(onorm, tok, ch + 1, i + 1, o.y, rms)));
-      store_pair(dst + 2, make_float2(onorm_value(onorm, tok, ch + 2, i + 2, o.z, rms),
-                                      onorm_value(onorm, tok, ch + 3, i + 3, o.w, rms)));
+      store_pair(dst, make_float2(onorm_value(onorm, tok, ch, i, o.x),
+                                  onorm_value(onorm, tok, ch + 1, i + 1, o.y)));
+      store_pair(dst + 2, make_float2(onorm_value(onorm, tok, ch + 2, i + 2, o.z),
+                                      onorm_value(onorm, tok, ch + 3, i + 3, o.w)));
     }
   } else if(tid<64) {
 #pragma unroll
@@ -748,11 +775,25 @@ DEV float cancellation(float result, float bias, float term) {
   return fmaf(-0x1p19f, fabsf(result), fabsf(bias) + fabsf(term));
 }
 
+// beta * H_t k_t = beta * v_t - (1 - beta * ||k_t||^2) * d_t.
+// This direction is observable by future queries even if all current Q vanish.
+template<int S>
+DEV float state_risk(Projection<S>& p, int t, int v, float d) {
+  const float a = *p.beta_v(t, v);
+  // Near cancellation |a| is half the combined magnitude to first order.
+  const float residual = fmaf(-p.retained[t], d, a);
+  // A single coordinate can cancel even when the projection does not.
+  // |d*k_i| <= |d|. Above 128 one FP32 ulp can already exceed 1e-5.
+  // Like cancellation(), the score triggers above 1 in D units.
+  const float large_update = fabsf(d) - (128.f - 1.f);
+  return fmaxf(large_update, 2.f * fmaf(-0x1p18f, fabsf(residual), fabsf(a)));
+}
+
 // Both paths project with FP32 MMA. BF16 checkpoints are widened in
 // registers; no second, rounded projection of the coefficients is needed.
 template<int S, class StateT>
 DEV void project(const StateRows<StateT>& state, const StateT* checkpoint,
-                 const Projection& p, Front<S>& f, Solved<S>& sol, int& repair) {
+                 Projection<S>& p, Front<S>& f, Solved<S>& sol, int& repair) {
   using Tile = StateRows<StateT>;
   using A = awmma::fragment<awmma::matrix_a, 16, 16, 8, float, awmma::row_major>;
   using B = awmma::fragment<awmma::matrix_b, 16, 16, 8, float, awmma::col_major>;
@@ -834,6 +875,7 @@ DEV void project(const StateRows<StateT>& state, const StateT* checkpoint,
           float& dst = side ? sol.U[t][v] : f.bias[t][v];
           const float bias = dst;
           dst = side ? bias - delta : bias + delta;
+          if (side) risk = fmaxf(risk, 0.125f * state_risk(p, t, v, dst));
           const float scale = side ? 0.125f : 1.f;
           if constexpr (Tile::bf16) {
             value = scale * fmaf(-0x1p19f, fabsf(dst), fabsf(bias));
@@ -916,7 +958,8 @@ DEV void project(const StateRows<StateT>& state, const StateT* checkpoint,
       float& dst = side ? sol.U[t][v] : f.bias[t][v];
       const float bias = dst, term = float(sum);
       dst = side ? bias - term : bias + term;
-      if (cancellation(dst, bias, term) > (side ? 1.f : 0.125f))
+      if (cancellation(dst, bias, term) > (side ? 1.f : 0.125f) ||
+          (side && state_risk(p, t, v, dst) > 1.f))
         atomicExch(&repair, 1);
     }
   }
