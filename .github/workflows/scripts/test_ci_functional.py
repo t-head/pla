@@ -95,18 +95,25 @@ class FunctionalCITests(unittest.TestCase):
             exec(registration, scope)
             return [name for name, _ in scope["cases"]]
 
-        precision = ["precision_" + name for name in (
-            "cancellation_Q4", "finite_gate_overflow_Q4", "state_projection_Q4",
-            "cancellation_generic", "finite_gate_overflow_generic", "state_projection_generic",
-            "commit_cancellation", "graph_metadata")]
+        precision = [
+            "precision_cancellation_Q4",
+            "precision_finite_gate_overflow_Q4",
+            "precision_state_projection_Q4",
+            "precision_cancellation_generic",
+            "precision_finite_gate_overflow_generic",
+            "precision_state_projection_generic",
+            "precision_commit_cancellation",
+            "dk64_precision_commit_cancellation",
+            "precision_graph_metadata",
+        ]
         all_cases = names("all")
         gate_checks = {"precision_finite_gate_overflow_Q4", "precision_finite_gate_overflow_generic"}
-        self.assertEqual(len(all_cases), 85)
-        self.assertEqual(len(set(all_cases)), 85)
+        self.assertEqual(len(all_cases), 141)
+        self.assertEqual(len(set(all_cases)), 141)
         self.assertEqual(names("precision"), precision)
         self.assertEqual(names("functional"), [name for name in all_cases
                          if name not in precision or name in gate_checks])
-        self.assertEqual(len(names("functional")), 79)
+        self.assertEqual(len(names("functional")), 134)
         self.assertEqual(names("functional", True), [name for name in names("functional")
                          if not name.startswith("diagnostics_")])
         phase_arg = next(node for node in ast.walk(main) if isinstance(node, ast.Call)
