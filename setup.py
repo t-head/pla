@@ -312,7 +312,11 @@ for kda_namespace in ("pla.decode.kda_replayssm_sglang", "pla.decode.kda_replays
     extension = Extension(
             name=kda_namespace + '._C',
             sources=kda_sources,
-            depends=[os.path.join(here, "src", "pla_sdk_builtins.h")],
+            depends=[
+                os.path.join(here, "src", "pla_sdk_builtins.h"),
+                os.path.join(shared_dir, "kda_step_fold.h"),
+                os.path.join(shared_dir, "kda_mtp_abi.h"),
+            ],
             extra_compile_args={
                 'cxx': ['-O3'] + kda_numerical_flags,
                 'hgcc': [

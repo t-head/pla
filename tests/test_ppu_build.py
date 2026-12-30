@@ -387,8 +387,11 @@ class ReplayNamespaceTests(unittest.TestCase):
         sources = {Path(source).relative_to(ROOT).as_posix() for source in extension.sources}
         self.assertEqual(sources, self.SHARED_SOURCES | binding_sources)
         self.assertTrue(all(Path(source).is_file() for source in extension.sources))
+        shared_dir = ROOT / "src/decode/kda_replayssm"
+        for header in ("kda_step_fold.h", "kda_mtp_abi.h"):
+            self.assertIn(str(shared_dir / header), extension.depends)
         self.assertEqual(extension.ppu15_sources, [
-            str(ROOT / "src/decode/kda_replayssm/kda_step_fold_verify.cu"),
+            str(shared_dir / "kda_step_fold_verify.cu"),
         ])
 
     def test_native_namespace_builds_without_sglang_binding(self):
