@@ -100,6 +100,7 @@ jobs:
       package_type: ${{ inputs.package_type || 'pypi' }}
       build_command: |
         ${{ inputs.build_command || 'unset PIP_INDEX_URL PYTHONPATH PLA_BUILD_NAMESPACE PPU_ACTLIZE_DIR
+        pip config set global.index-url https://mirrors.aliyun.com/pypi/simple/
         # setup.py may shell out to `git submodule update`; inside the container the
         # checkout belongs to another uid, so git would refuse with "dubious ownership".
         git config --global --add safe.directory "*"
