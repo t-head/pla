@@ -222,14 +222,19 @@ void verify(const Tensor& x, const Tensor& g, const Tensor& beta, const Tensor& 
     const auto begin = reinterpret_cast<uintptr_t>(input.data_ptr());
     const uintptr_t row_bytes = input.size(1) * input.element_size();
     const uintptr_t stride_bytes = input.stride(0) * input.element_size();
-    // Find the first input row whose end lies beyond the output's beginning.
-    const auto first_end = begin + row_bytes;
-    const uintptr_t first = out_begin < first_end ? 0
-        : (out_begin - first_end) / stride_bytes + 1;
-    TORCH_CHECK(first >= static_cast<uintptr_t>(input.size(0)) ||
-                begin + first * stride_bytes >= out_end,
-                "KDA step fold: out must not overlap g or beta inputs");
+    auto check_target_overlap = [&](uintptr_t target_begin, uintptr_t target_end,
+                                    const char* name) {
+      const auto first_end = begin + row_bytes;
+      const uintptr_t first = target_begin < first_end ? 0
+          : (target_begin - first_end) / stride_bytes + 1;
+      TORCH_CHECK(first >= static_cast<uintptr_t>(input.size(0)) ||
+                  begin + first * stride_bytes >= target_end,
+                  "KDA step fold: ", name, " must not overlap projection inputs");
+    };
+    check_target_overlap(out_begin, out_end, "out");
+    check_target_overlap(win_begin, win_end, "window");
   };
+  check_projection_overlap(x);
   check_projection_overlap(g);
   check_projection_overlap(beta);
   p.idx = index_arg(slots,x,n);
@@ -246,6 +251,7 @@ void verify(const Tensor& x, const Tensor& g, const Tensor& beta, const Tensor& 
               "norm requires gate, weight and eps together");
   if (gate) {
     p.ns = rows(*gate,heads*128,"onorm_gate");
+    check_projection_overlap(*gate);
     check(*nw,x,at::kFloat,{128},"onorm_weight");
     TORCH_CHECK(std::isfinite(float(*eps)) && float(*eps) > 0, "invalid RMS epsilon");
     p.norm=gate->data_ptr(); p.nw=nw->data_ptr<float>(); p.eps=float(*eps);
