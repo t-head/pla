@@ -175,7 +175,7 @@ __device__ __forceinline__ void cp_async(void *smem_ptr, void const *global_ptr,
     "{\n"
     "  .reg .pred p;\n"
     "  ppu.cmpp.ne.b32 p, %0, 0;\n"
-    "  @p ppu.cp.async.cg.shared.global [%1], [%2], %3;\n"
+    "  @p ppu.cp.async.ca.shared.global [%1], [%2], %3;\n"
     "}\n" ::"r"((int)pred_guard),
     "r"(smem_int_ptr), "l"(global_ptr), "n"(SizeInBytes));
 #else
@@ -183,7 +183,7 @@ __device__ __forceinline__ void cp_async(void *smem_ptr, void const *global_ptr,
     "{\n"
     "  .reg .pred p;\n"
     "  ppu.cmpp.ne.b32 p, %0, 0;\n"
-    "  @p ppu.cp.async.cg.shared.global [%1], [%2], %3;\n"
+    "  @p ppu.cp.async.ca.shared.global [%1], [%2], %3;\n"
     "}\n" ::"r"((int)pred_guard),
     "r"(smem_int_ptr), "l"(global_ptr), "n"(SizeInBytes));
 #endif

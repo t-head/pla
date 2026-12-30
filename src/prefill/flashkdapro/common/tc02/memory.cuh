@@ -111,7 +111,7 @@ template <class Element, int CUBE_H, int CUBE_W, int NUM_CUBES> struct AiuTileLo
 
 #endif // FLASH_KDA_PPU_TC02
 
-using CpAsyncVec16 = cute::PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>;
+using CpAsyncVec16 = cute::PPU_CP_ASYNC_CACHEREADONLY<cute::uint128_t>;
 
 CUTE_DEVICE void cp_async_fence_all() {
     cute::cp_async_fence();

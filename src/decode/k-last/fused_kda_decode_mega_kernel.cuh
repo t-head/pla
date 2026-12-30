@@ -369,7 +369,7 @@ __global__ void fused_kda_decode_ppu_kernel(
         "{\n"
         "  .reg .pred p;\n"
         "  ppu.cmpp.ne.b32 p, %0, 0;\n"
-        "  @p ppu.cp.async.cg.shared.global [%1], [%2], %3;\n"
+        "  @p ppu.cp.async.ca.shared.global [%1], [%2], %3;\n"
         "}\n" ::"r"((int)pred_guard),
         "r"(smem_h_ptr), "l"(h0_ptr), "n"(16));
   };

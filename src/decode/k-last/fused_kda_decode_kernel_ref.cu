@@ -94,11 +94,11 @@ __device__ __forceinline__ float warp_reduce_sum(float value) {
   return value;
 }
 
-__device__ __forceinline__ void cp_async_cg_16b(float* smem_ptr,
+__device__ __forceinline__ void cp_async_ca_16b(float* smem_ptr,
                                                 const float* gmem_ptr) {
   uint32_t smem_addr =
       static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-  asm volatile("ppu.cp.async.cg.shared.global [%0], [%1], 16;\n"
+  asm volatile("ppu.cp.async.ca.shared.global [%0], [%1], 16;\n"
                :
                : "r"(smem_addr), "l"(gmem_ptr));
 }
@@ -131,7 +131,7 @@ __device__ __forceinline__ void cp_async_state_chunk_for(float* s_state,
     float* dst = s_state + (stage * kChunkV + row) * kDimK + k;
     const float* src =
         state + ((slot * HV + i_hv) * kDimV + v_base + row) * kDimK + k;
-    cp_async_cg_16b(dst, src);
+    cp_async_ca_16b(dst, src);
   }
   cp_async_commit();
 }
