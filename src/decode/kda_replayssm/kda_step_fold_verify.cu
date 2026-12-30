@@ -136,9 +136,14 @@ using PA=awmma::fragment<awmma::matrix_a,16,16,16,BF,awmma::row_major>;
 using PB=awmma::fragment<awmma::matrix_b,16,16,16,BF,awmma::col_major>;
 using Acc=awmma::fragment<awmma::accumulator,16,16,16,float>;
 struct __align__(128) Projection { BF hi[16][64],lo[16][64]; };
+// Match each lane's four contiguous FP32 values to two K8 fragments.
+DEV int fp32_column(int k) {
+  return (k / 16) * 16 + (k % 4) * 4 + (k / 4) % 4;
+}
+
 struct __align__(128) ProjectionFP32 {
   float qw[16][K];
-  float abs_sum[16][2];  // L1 norm per half of each coefficient vector.
+  float abs_sum[16][2];  // L1 norm of each half of the Qeff and W vectors.
 };
 
 // Precompute the K suffix products for the accepted prefix only.
@@ -189,12 +194,17 @@ struct StateRows {
   using Fragment = std::conditional_t<bf16, uint2, float4>;
   Fragment x[Rows][Parts];
 
-  DEV void load_and_fold(StateT* state, const FoldFP32& hist, int a) {
+  // The VERIFY front can hide part of the FP32 checkpoint load during
+  // the triangular solve. Materialize loads the entire tile here.
+  static constexpr int PrefetchRows = bf16 ? 0 : 1;
+  using Vec = std::conditional_t<bf16, uint4, float4>;
+  template<int Begin, int End>
+  DEV void load(const StateT* state) {
+    static_assert(0 <= Begin && Begin <= End && End <= Rows);
     const int row = threadIdx.x / Lanes, lane = threadIdx.x % Lanes;
-    using Vec = std::conditional_t<bf16, uint4, float4>;
-    auto* ptr = reinterpret_cast<Vec*>(state) + row * (K / (4 * Pack)) + lane;
+    auto* ptr = reinterpret_cast<const Vec*>(state) + row * (K / (4 * Pack)) + lane;
 #pragma unroll
-    for (int r = 0; r < Rows; ++r) {
+    for (int r = Begin; r < End; ++r) {
 #pragma unroll
       for (int j = 0; j < Parts; j += Pack) {
         const Vec raw = ptr[r * Stride * (K / (4 * Pack)) + j / Pack * Lanes];
@@ -206,6 +216,13 @@ struct StateRows {
         }
       }
     }
+  }
+
+  template<int First = 0>
+  DEV void load_and_fold(StateT* state, const FoldFP32& hist, int a) {
+    const int row = threadIdx.x / Lanes, lane = threadIdx.x % Lanes;
+    auto* ptr = reinterpret_cast<Vec*>(state) + row * (K / (4 * Pack)) + lane;
+    load<First, Rows>(state);
     if (!a) return;
     float4 h[Rows][Parts];
 
@@ -275,8 +292,16 @@ DEV int mma_column(int k) {
   return 16 * part + 8 * ((k / 2) % 2) + 2 * lane + k % 2;
 }
 
+struct PreciseStep {
+  double inv_q[8], inv_k[8], beta[8], decay[8][K];
+};
+static_assert(sizeof(PreciseStep) <= sizeof(FoldFP32));
+
 template<int S, class StateT> struct __align__(128) Packed {
-  FoldFP32 hist;
+  union {
+    FoldFP32 hist;
+    PreciseStep precise;
+  };
   std::conditional_t<std::is_same_v<StateT, BF>, Projection, ProjectionFP32> coeff;
   Solved<S> sol;
 };
@@ -316,8 +341,9 @@ DEV void save_window(const Verify& in, int H, int record, int scratch, int bos) 
 // Warps 0 and 1 prepare the current window. Warps 2 and 3 read
 // previous records before the first barrier allows in-place updates.
 template<int S, class StateT>
-DEV void front(const Verify& in,int H,int L,int record,int scratch,int bos,
-               Front<S>& f,Packed<S, StateT>& work,int a) {
+DEV bool front(const Verify& in,int H,int L,int record,int scratch,int bos,
+               Front<S>& f, Packed<S, StateT>& work, int a,
+               StateRows<StateT>& rows, const StateT* state) {
   using Layout = VerifySteps<S>;
   const long z=H*64L;
   const BF *x_q=static_cast<const BF*>(in.x), *x_k=x_q+z, *x_v=x_q+2*z;
@@ -334,6 +360,10 @@ DEV void front(const Verify& in,int H,int L,int record,int scratch,int bos,
   const int h=blockIdx.x;
   const long base=((long)record*H+h)*L;
   const long rec_off=base*K+tid;
+  __shared__ int repair;
+  if constexpr (std::is_same_v<StateT, float>) {
+    if (!tid) repair = 0;
+  }
   if (tid >= 64) {
     if (a) prep(work.hist, in.state, base, a, tid - 64);
     save_window<S>(in, H, record, scratch, bos);
@@ -417,6 +447,7 @@ DEV void front(const Verify& in,int H,int L,int record,int scratch,int bos,
 #pragma unroll
     for(int t=0;t<S;++t) in.state.log_g[rec_off+t*K]=log_g[t];
   }
+  rows.template load<0, StateRows<StateT>::PrefetchRows>(state);
   // Assign one entry per lane, keeping whole warps active for the shuffles.
   static_assert(Layout::SUMS <= 128);
   if (warp * 32 < Layout::SUMS) {
@@ -429,10 +460,35 @@ DEV void front(const Verify& in,int H,int L,int record,int scratch,int bos,
     const int col = i < 0 ? 0 : i - row * (row + 1) / 2;
     const float kp = __shfl_sync(0xffffffffu, inv, (S + col) & 31, 32);
     const float qt = __shfl_sync(0xffffffffu, inv, is_q ? row : S + row + 1, 32);
-    if (tid < Layout::SUMS)
+    if (tid < Layout::SUMS) {
       total[tid] = tid < 2 * S ? inv : (partial[0][tid] + partial[1][tid]) * kp * qt;
+      if constexpr (std::is_same_v<StateT, float>) {
+        // A nearly parallel Q/K or K/K pair and a saturated update can
+        // cancel the leading term in either triangular solve. Undo Q scaling.
+        if (tid >= Layout::KK_OFF) {
+          // Reserve the slow path for pairs within ~1e-3 of complete
+          // cancellation. A large beta alone does not trigger it.
+          const float corr = fabsf(total[tid]) * (is_q ? 1.f / scale : 1.f);
+          if (corr * total[Layout::BETA_OFF + col] >= 1.f - 0x1p-10f)
+            atomicExch(&repair, 1);
+        }
+      }
+    }
   }
   __syncthreads();
+  if constexpr (std::is_same_v<StateT, float>) {
+    if (repair) {
+      if (tid < K) {
+#pragma unroll
+        for (int t = 0; t < S; ++t) {
+          work.coeff.qw[t][tid] = q[t];
+          work.coeff.qw[S+t][tid] = k[t];
+          reinterpret_cast<float2*>(work.sol.U[t])[tid] = v[t];
+        }
+      }
+      return true;
+    }
+  }
   if(tid<64){
     if constexpr (std::is_same_v<StateT, BF>) {
 #pragma unroll
@@ -442,6 +498,7 @@ DEV void front(const Verify& in,int H,int L,int record,int scratch,int bos,
       }
     }
     // Once the triangles are complete k and v can hold the solved updates.
+    float coeff_norm[2 * S];
     float cum = 1.f;
 #pragma unroll
     for (int t = 0; t < S; ++t) {
@@ -477,19 +534,128 @@ DEV void front(const Verify& in,int H,int L,int record,int scratch,int bos,
         work.coeff.hi[t+8][col]=hiw;
         work.coeff.lo[t+8][col]=BF(k[t]-PLA_BF162FLOAT(hiw));
       } else {
-        work.coeff.qw[t][tid] = pq;
-        work.coeff.qw[S+t][tid] = k[t];
-        const float q_sum = bfly_add(fabsf(pq), 32);
-        const float w_sum = bfly_add(fabsf(k[t]), 32);
-        if (lane == 0) {
-          work.coeff.abs_sum[t][warp] = q_sum;
-          work.coeff.abs_sum[S+t][warp] = w_sum;
-        }
+        // Adjacent MMA outputs belong to Qeff and W of the same token.
+        const int col = fp32_column(tid);
+        work.coeff.qw[2 * t][col] = pq;
+        work.coeff.qw[2 * t + 1][col] = k[t];
+        coeff_norm[t] = fabsf(pq);
+        coeff_norm[S + t] = fabsf(k[t]);
       }
       reinterpret_cast<float2*>(value_bias[t])[tid] = pv;
     }
+    if constexpr (std::is_same_v<StateT, float>) {
+#pragma unroll
+      for (int t = 2 * S; t < 16; ++t) {
+        work.coeff.qw[t][tid] = 0.f;
+      }
+      // Reduce all of the coefficient norms together once per warp.
+      group_sums<2 * S, 32>(coeff_norm, lane, [&](int t, float sum) {
+        work.coeff.abs_sum[t][warp] = sum;
+      });
+    }
+  }
+  return false;
+}
+
+// FP32 can round 1 - beta * ||K_normalized||^2 to zero before projecting H.
+// For an ill-conditioned request/head, keep the small residual by evaluating
+// the equivalent recurrence in FP64 after Fold, using the original Q/K/V.
+template<int S>
+DEV void precise_verify(const Verify& in, int bos, long base, const float* checkpoint,
+                        Front<S>& f, Packed<S, float>& work) {
+  using Tile = StateRows<float>;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const auto& raw = work.coeff.qw;  // Unnormalized post-convolution Q and K.
+  // The Fold scratch is free after rows.load_and_fold() and the CTA barrier.
+  auto& p = work.precise;
+#pragma unroll 1
+  for (int t = warp; t < S; t += 4) {
+    double qq = 0., kk = 0.;
+#pragma unroll
+    for (int c = lane; c < K; c += 32) {
+      const double q = raw[t][c], k = raw[S+t][c];
+      qq += q * q;
+      kk += k * k;
+      p.decay[t][c] = ::exp(double(in.state.log_g[base + t*K + c]));
+    }
+#pragma unroll
+    for (int i = 16; i; i >>= 1) {
+      qq += __shfl_xor_sync(0xffffffffu, qq, i, 32);
+      kk += __shfl_xor_sync(0xffffffffu, kk, i, 32);
+    }
+    const double ik = ::rsqrt(kk + 1.e-6);
+    if (!lane) {
+      const auto* beta = static_cast<const BF*>(in.beta);
+      const double b = PLA_BF162FLOAT(beta[long(bos+t) * in.bs + blockIdx.x]);
+      // The denominator is in [1,2]. Refine a float reciprocal without
+      // pulling a general double-division slow path into the main kernel.
+      const double e = ::exp(-::fabs(b));
+      double inv = 1.f / float(1. + e);
+      inv *= 2. - (1. + e) * inv;
+      inv *= 2. - (1. + e) * inv;
+      p.beta[t] = b < 0. ? e * inv : inv;
+      p.inv_q[t] = 0.125 * ::rsqrt(qq + 1.e-6);
+      p.inv_k[t] = ik;
+    }
+#pragma unroll
+    for (int c = lane; c < K; c += 32)
+      in.state.key[base + t*K + c] = float(raw[S+t][c] * ik);
+  }
+  __syncthreads();
+
+  // Reread just one folded row at a time on this exceptional path. This
+  // keeps the full FP32 tile out of the FP64 recurrence's live registers.
+  // Four lanes own a V row. Keep H and D in double across tokens, rounding
+  // only the final output and replay records to the public buffer dtypes.
+  constexpr int W = Tile::Lanes;
+  const int part = lane % W;
+#pragma unroll 1
+  for (int r = 0; r < Tile::Rows; ++r) {
+    const int v = tid / W + r * Tile::Stride;
+    double h[Tile::Parts][4];
+#pragma unroll
+    for (int j = 0; j < Tile::Parts; ++j) {
+      const float4 x = *reinterpret_cast<const float4*>(checkpoint + v * K + Tile::column(part, j));
+      h[j][0] = x.x; h[j][1] = x.y; h[j][2] = x.z; h[j][3] = x.w;
+    }
+#pragma unroll 1
+    for (int t = 0; t < S; ++t) {
+      double hk = 0.;
+#pragma unroll
+      for (int j = 0; j < Tile::Parts; ++j) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const int c = Tile::column(part, j) + i;
+          h[j][i] *= p.decay[t][c];
+          hk += h[j][i] * raw[S+t][c];
+        }
+      }
+#pragma unroll
+      for (int i = W / 2; i; i >>= 1)
+        hk += __shfl_xor_sync(0xffffffffu, hk, i, 32);
+      const double d = p.beta[t] * (work.sol.U[t][v] - hk * p.inv_k[t]);
+      double hq = 0.;
+#pragma unroll
+      for (int j = 0; j < Tile::Parts; ++j) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const int c = Tile::column(part, j) + i;
+          h[j][i] += (d * p.inv_k[t]) * raw[S+t][c];
+          hq += h[j][i] * raw[t][c];
+        }
+      }
+#pragma unroll
+      for (int i = W / 2; i; i >>= 1)
+        hq += __shfl_xor_sync(0xffffffffu, hq, i, 32);
+      __syncwarp();  // Finish all V reads before reusing its slot for D.
+      if (!part) {
+        work.sol.U[t][v] = float(d);
+        f.bias[t][v] = float(hq * p.inv_q[t]);
+      }
+    }
   }
 }
+
 template<int S>
 DEV void finish(const Verify &in,int H,int h,int bos,Front<S>& f,int norm){
   const int tid=threadIdx.x,lane=tid&31,warp=tid>>5;
@@ -566,98 +732,99 @@ DEV void project(const StateRows<BF>& rows, Projection& p, Front<S>& f, Solved<S
   }
 }
 
-// Recompute only ill-conditioned FP32 projections. All lanes in a warp
-// participate in the shuffles, even when only one row needs repair.
-DEV float precise_dot(const float4 (&h)[StateRows<float>::Parts], const float* coeff) {
+// Project the folded FP32 rows without narrowing either operand.
+template<int S>
+DEV void project(const StateRows<float>& state, const float* checkpoint,
+                 const ProjectionFP32& p, Front<S>& f, Solved<S>& sol) {
   using Tile = StateRows<float>;
-  double sum = 0.;
+  using A = awmma::fragment<awmma::matrix_a, 16, 16, 8, float, awmma::row_major>;
+  using B = awmma::fragment<awmma::matrix_b, 16, 16, 8, float, awmma::col_major>;
+  using C = awmma::fragment<awmma::accumulator, 16, 16, 8, float>;
+  constexpr int W = Tile::Lanes;
+  static_assert(W == 4 && Tile::Rows == 4 && Tile::Parts == 4);
+  unsigned repairs = 0;
+  const int lane = threadIdx.x & 31, row = threadIdx.x / W;
+  float peak[Tile::Rows] = {};
+  C acc[2];
+  awmma::fill_fragment(acc[0], 0.f);
+  awmma::fill_fragment(acc[1], 0.f);
 #pragma unroll
   for (int j = 0; j < Tile::Parts; ++j) {
-    const float4 v = state_load4(coeff + Tile::column(threadIdx.x % Tile::Lanes, j));
-    sum += double(h[j].x) * v.x;
-    sum += double(h[j].y) * v.y;
-    sum += double(h[j].z) * v.z;
-    sum += double(h[j].w) * v.w;
-  }
 #pragma unroll
-  for (int i = Tile::Lanes / 2; i; i >>= 1)
-    sum += __shfl_xor_sync(0xffffffffu, sum, i, 32);
-  return float(sum);
-}
-
-// Keep only two rows of S accumulators live. Qeff and W reuse the
-// same FP32 fragments but feed different updates: O += H Qeff, D -= H W.
-template<int S>
-DEV void project(const StateRows<float>& state, const ProjectionFP32& p, Front<S>& f,
-                 Solved<S>& sol) {
-  using Tile = StateRows<float>;
-  constexpr int W = Tile::Lanes, R = 2;
-  const int lane = threadIdx.x & 31, row = threadIdx.x / W;
-#pragma unroll
-  for (int off = 0; off < Tile::Rows; off += R) {
-    // sum |H_i c_i| <= max |H_i| * sum |c_i|, shared by both projections.
-    float peak[R] = {};
-#pragma unroll
-    for (int r = 0; r < R; ++r) {
-#pragma unroll
-      for (int j = 0; j < Tile::Parts; ++j) {
-        const float4 h = state.x[off + r][j];
-        peak[r] = fmaxf(peak[r], fmaxf(fmaxf(fabsf(h.x), fabsf(h.y)),
-                                       fmaxf(fabsf(h.z), fabsf(h.w))));
-      }
-#pragma unroll
-      for (int i = W / 2; i; i >>= 1)
-        peak[r] = fmaxf(peak[r], __shfl_xor_sync(0xffffffffu, peak[r], i, 32));
+    for (int r = 0; r < Tile::Rows; ++r) {
+      const float4 h = state.x[r][j];
+      peak[r] = fmaxf(peak[r], fmaxf(fmaxf(fabsf(h.x), fabsf(h.y)),
+                                     fmaxf(fabsf(h.z), fabsf(h.w))));
     }
 #pragma unroll
-    for (int side = 0; side < 2; ++side) {
-      float sums[R][S] = {};
+    for (int i = 0; i < 2; ++i) {
+      B coeff;
+      awmma::load_matrix_sync(coeff, &p.qw[0][j * 16 + i * 8], K);
 #pragma unroll
-      for (int j = 0; j < Tile::Parts; ++j) {
-        const int col = Tile::column(lane % W, j);
-#pragma unroll
-        for (int t = 0; t < S; ++t) {
-          const float4 v = state_load4(p.qw[side * S + t] + col);
-#pragma unroll
-          for (int r = 0; r < R; ++r) {
-            const float4 h = state.x[off + r][j];
-            sums[r][t] = fmaf(h.x, v.x, sums[r][t]);
-            sums[r][t] = fmaf(h.y, v.y, sums[r][t]);
-            sums[r][t] = fmaf(h.z, v.z, sums[r][t]);
-            sums[r][t] = fmaf(h.w, v.w, sums[r][t]);
-          }
-        }
+      for (int g = 0; g < 2; ++g) {
+        // One K8 fragment interleaves two V rows, each with two K values.
+        const float4 x = state.x[2 * g][j], y = state.x[2 * g + 1][j];
+        A h;
+        h.x[0] = i == 0 ? x.x : x.z;
+        h.x[1] = i == 0 ? y.x : y.z;
+        h.x[2] = i == 0 ? x.y : x.w;
+        h.x[3] = i == 0 ? y.y : y.w;
+        awmma::mma_sync(acc[g], h, coeff, acc[g]);
       }
+    }
+  }
 #pragma unroll
-      for (int r = 0; r < R; ++r) {
-        const int v = row + (off + r) * Tile::Stride;
-        const auto emit = [&](int t, float value) {
-          if (side == 0) f.bias[t][v] += value;
-          else sol.U[t][v] -= value;
-        };
-        unsigned repair = 0;
-        group_sums<S, W>(sums[r], lane, [&](int t, float value) {
+  for (int r = 0; r < Tile::Rows; ++r) {
+#pragma unroll
+    for (int i = W / 2; i; i >>= 1)
+      peak[r] = fmaxf(peak[r], __shfl_xor_sync(0xffffffffu, peak[r], i, 32));
+  }
+#pragma unroll
+  for (int r = 0; r < Tile::Rows; ++r) {
+#pragma unroll
+    for (int side = 0; side < 2; ++side) {
+      const int v = row + r * Tile::Stride;
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const int t = (lane % W) + W * i;
+        if (t < S) {
+          const float value = acc[r / 2].x[4 * i + 2 * (r % 2) + side];
           const auto& norm = p.abs_sum[side * S + t];
           const float bound = peak[r] * (norm[0] + norm[1]);
-          // 32 FP32 epsilons cover 16 FMAs and the two group reductions.
-          if (bound > 0.f && fabsf(value) <= 0x1p-18f * bound)
-            repair |= 1u << t;
-          else
-            emit(t, value);
-        });
-        if (__ballot_sync(0xffffffffu, repair != 0)) {
-#pragma unroll
-          for (int i = W / 2; i; i >>= 1)
-            repair |= __shfl_xor_sync(0xffffffffu, repair, i, 32);
-#pragma unroll 1
-          for (int t = 0; t < S; ++t) {
-            const bool fix = (repair & (1u << t)) != 0;
-            if (!__ballot_sync(0xffffffffu, fix)) continue;
-            const float value = precise_dot(state.x[off + r], p.qw[side * S + t]);
-            if (fix && lane % W == 0) emit(t, value);
-          }
+          // Sum |H_i c_i| <= max |H_i| * sum |c_i|. Keep the 32-epsilon guard.
+          const bool danger = bound > 0.f && fabsf(value) <= 0x1p-18f * bound;
+          // Each bit identifies one (V row, Qeff/W, token group) on this lane.
+          repairs |= unsigned(danger) << (4 * r + 2 * side + i);
+          const float delta = danger ? 0.f : value;
+          if (side) sol.U[t][v] -= delta;
+          else f.bias[t][v] += delta;
         }
       }
+    }
+  }
+
+  // Normally one vote finishes the projection. Only flagged dots reread
+  // the folded checkpoint, visible since the barrier after load_and_fold.
+  for (;;) {
+    const unsigned active = __ballot_sync(0xffffffffu, repairs != 0);
+    if (!active) break;
+    const int src = __ffs(active) - 1;
+    const int bit = __ffs(__shfl_sync(0xffffffffu, repairs, src, 32)) - 1;
+    if (lane == src) repairs &= repairs - 1;
+    const int v = ((threadIdx.x & ~31u) + src) / W + (bit / 4) * Tile::Stride;
+    const int t = src % W + W * (bit & 1);
+    const int side = (bit >> 1) & 1;
+    const float* coeff = p.qw[2 * t + side];
+    double sum = 0.;
+#pragma unroll
+    for (int c = lane; c < K; c += 32)
+      sum += double(checkpoint[v * K + c]) * coeff[fp32_column(c)];
+#pragma unroll
+    for (int i = 16; i; i >>= 1)
+      sum += __shfl_xor_sync(0xffffffffu, sum, i, 32);
+    if (lane == src) {
+      if (side) sol.U[t][v] -= float(sum);
+      else f.bias[t][v] += float(sum);
     }
   }
 }
@@ -687,13 +854,18 @@ __global__ __launch_bounds__(128) void kda_k64_step_fold_verify(Verify in) {
   auto* state = static_cast<StateT*>(in.state.h) + long(slot)*in.state.h_slot_stride + long(h)*V*K;
   __shared__ Front<S> f;
   __shared__ Packed<S, StateT> work;
-  front(in,H,L,record,scratch,bos,f,work,a);
-  // Delay the state loads until the triangular solve has released its
-  // temporaries. Only projection requires coefficients from other warps.
   StateRows<StateT> rows;
-  rows.load_and_fold(state, work.hist, a);
+  const bool repair = front(in, H, L, record, scratch, bos, f, work, a, rows, state);
+  // Make the folded checkpoint and the reused Fold scratch visible to
+  // the two exceptional FP64 paths before they can read either one.
+  rows.template load_and_fold<StateRows<StateT>::PrefetchRows>(state, work.hist, a);
   __syncthreads();
-  project<S>(rows, work.coeff, f, work.sol);
+  if constexpr (std::is_same_v<StateT, float>) {
+    if (repair) precise_verify<S>(in, bos, base*K, state, f, work);
+    else project<S>(rows, state, work.coeff, f, work.sol);
+  } else {
+    project<S>(rows, work.coeff, f, work.sol);
+  }
   __syncthreads();
 #pragma unroll
   for(int t=warp;t<S;t+=4)

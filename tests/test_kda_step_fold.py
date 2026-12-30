@@ -486,28 +486,97 @@ class TestKdaStepFold(unittest.TestCase):
     def test_fp32_projection_cancellation(self):
         from pla.decode import kda_replayssm_sglang as api
 
-        for t, start in ((2, 0), (2, 64), (8, 0), (8, 64)):
-            with self.subTest(t=t, projection="O" if start == 0 else "D"):
-                _, (x,), _, _ = _case(t, heads=1, batch=1, layers=1, dtype=torch.float32)
-                h = x["recurrent_state"].zero_()
-                # Within one lane, and across three lanes of a four-lane group.
-                for row, cols in enumerate(((0, 1, 2), (0, 8, 12))):
-                    for col, value in zip(cols, (2**26, 1, -(2**26))):
-                        h[1, 0, row, col] = value
+        cases = ((2, False), (8, False), (7, True), (8, True))
+        for t, fold in cases:
+            for start in (0, 64):
+                with self.subTest(t=t, fold=fold, projection="O" if start == 0 else "D"):
+                    self._check_projection_cancellation(api, t, fold, start)
+
+    def _check_projection_cancellation(self, api, t, fold, start):
+        _, (x,), _, _ = _case(t, heads=1, batch=1, layers=1, dtype=torch.float32)
+        h = x["recurrent_state"].zero_()
+        # Within one lane, and across three lanes of a four-lane group.
+        for row, cols in enumerate(((0, 1, 2), (0, 8, 12))):
+            for col, value in zip(cols, (2**26, 1, -(2**26))):
+                h[1, 0, row, col] = value
+        x["conv_state"].zero_()
+        x["conv_weight"].zero_()[:, -1] = 1
+        x["mixed_qkv"].zero_()[:, start:start+64] = 1
+        x["mixed_qkv"][:, 64-start+4] = 1
+        x["g"].fill_(-100)
+        for name in ("beta", "A_log", "dt_bias"):
+            x[name].zero_()
+        rows = [7, 31, 63, 95, 127]
+        if fold:
+            # Cover every V fragment and the last lane of the last warp.
+            # Only the folded H contains the unit between opposite terms.
+            h[1, 0, rows, 48] = 2**26
+            h[1, 0, rows, 63] = -(2**26)
+            x["pending_lens"][0] = 1
+            x["d_cache"][0, :, 0].zero_()[0, rows] = 1
+            x["k_cache"][0, :, 0].zero_()[0, 57] = 1
+            x["g_cache"][0, :, 0].zero_()
+        expected = h[1:2].cpu().double()
+        if fold:
+            expected[0, 0, rows, 57] = 1
+        ref, _, _, d, _, _ = _reference(
+            x, expected, x["conv_state"][:1].cpu().double(), t)
+        out = api.kda_step_fold_verify(**x)
+        self.assertTrue(torch.equal(h[1:2].cpu().double(), expected))
+        if start == 0:
+            _close(out, ref)
+        else:
+            _close(x["d_cache"][:1, :, :t], d)
+
+    def test_fp32_triangular_cancellation_per_token(self):
+        from pla.decode import kda_replayssm_sglang as api
+
+        for t in (2, 4, 8):
+            with self.subTest(steps=t):
+                b = 6
+                _, (x,), _, _ = _case(t, heads=1, batch=b, layers=1, dtype=torch.float32)
+                slots, rec = x["ssm_state_indices"], x["record_indices"]
+                h = x["recurrent_state"].fill_(2**26)
                 x["conv_state"].zero_()
                 x["conv_weight"].zero_()[:, -1] = 1
-                x["mixed_qkv"].zero_()[:, start:start+64] = 1
-                x["mixed_qkv"][:, 64-start+4] = 1
                 x["g"].fill_(-100)
-                for name in ("beta", "A_log", "dt_bias"):
-                    x[name].zero_()
-                ref, _, _, d, _, _ = _reference(
-                    x, h[1:2].cpu().double(), x["conv_state"][:1].cpu().double(), t)
-                out = api.kda_step_fold_verify(**x)
-                if start == 0:
-                    _close(out, ref)
-                else:
-                    _close(x["d_cache"][:1, :, :t], d)
+                x["A_log"].zero_()
+                x["dt_bias"].zero_()
+                beta = x["beta"].fill_(20).view(b, t)
+                q, k, v = x["mixed_qkv"].zero_().view(b, t, 256).split((64, 64, 128), -1)
+                q.fill_(1)
+                k.fill_(1)
+                # Row 0: uniform Q=K. Row 1: near cancellation only at the
+                # last token, hidden by large earlier outputs in a global norm.
+                q[1, -1, 0] = 1.03125
+                k[1, :-1].zero_()
+                # Row 2: K/K cancellation in D, without Q/K alignment.
+                q[2].zero_()[:, 4] = 1
+                # Controls: moderate beta, or saturated beta with orthogonal keys.
+                beta[3].zero_()
+                q[4].zero_()[:, 0] = 1
+                k[4].zero_()[:, 1:t+1].fill_diagonal_(1)
+                # Row 5: an accepted update must be folded exactly once.
+                v[5, :, ::2] = 0.25
+                h[slots[5]] = 2**25
+                x["pending_lens"][rec[5]] = 1
+                x["d_cache"][rec[5], :, 0] = 2**28
+                x["k_cache"][rec[5], :, 0] = 0.125
+                x["g_cache"][rec[5], :, 0] = 0
+                initial = torch.full((b, 1, 128, 64), 2**26, dtype=torch.float64)
+                ref, _, _, d, keys, _ = _reference(
+                    x, initial, x["conv_state"][rec].cpu().double(), t)
+                out = api.kda_step_fold_verify(**x).view_as(ref).cpu().double()
+                updates = x["d_cache"][rec, :, :t].cpu().double()
+                for j in range(t):
+                    with self.subTest(token=j):
+                        torch.testing.assert_close(out[:, j], ref[:, j], rtol=0.005, atol=1.e-12)
+                        torch.testing.assert_close(updates[:, :, j], d[:, :, j],
+                                                   rtol=3.e-5, atol=1.e-10)
+                torch.testing.assert_close(x["k_cache"][rec, :, :t].cpu().double(), keys,
+                                           rtol=1.e-5, atol=1.e-8)
+                self.assertTrue(torch.equal(h[slots].cpu().double(), initial))
+                self.assertFalse(x["pending_lens"].count_nonzero())
 
     def test_fp32_low_bits_and_pitched_slots(self):
         from pla.decode import kda_replayssm_sglang as api
