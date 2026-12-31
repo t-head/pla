@@ -358,7 +358,7 @@ __global__ void __launch_bounds__(128 * Groups, 2)
 gdn_folded_grouped_kernel_gen(
     const FoldE *q, const FoldE *k, const FoldE *a,
     const float *beta, const float *g, FoldE *coefficients,
-    const int *cu, const int *chunks,
+    const int *cu_or_repair, const int *chunks,
     int count, int tokens, float scale, int heads, int qk_heads) {
   constexpr int C = FF_CS, D = FF_DK;
   const int H = StaticH ? StaticH : heads;
@@ -373,6 +373,12 @@ gdn_folded_grouped_kernel_gen(
   const int rem = task - chunk * tasks_per_chunk;
   const int key_head = rem / tiles;
   const int tile_idx = rem - key_head * tiles;
+  // Dense D64 has implicit offsets. Its per-key mask selects the FP32
+  // producer instead of writing coefficients that will never be read.
+  if constexpr (D == 64) {
+    if (cu_or_repair[key_head]) return;
+  }
+  const int* cu = cu_or_repair;
   const int seq = chunks ? chunks[chunk * 2] : 0;
   const int ci = chunks ? chunks[chunk * 2 + 1] : chunk;
   // D64 dispatches here only for a single sequence of complete tiles.
@@ -626,7 +632,7 @@ __device__ __forceinline__ void folded_kkt_body(
   __syncthreads();
   if constexpr (D == 64) {
     // Near-collinear runs can amplify BF16 cancellation in R. The lower
-    // triangle is already resident. Mark the key head once per chunk.
+    // triangle is already resident. The scan cleared the per-key flags.
     if (warp == 0) {
       // Look back up to four rows. Adjacent pairs alone miss alternating
       // directions. Require a run so isolated similar tokens stay cheap.
@@ -637,8 +643,8 @@ __device__ __forceinline__ void folded_kkt_body(
           aligned |= fabsf(gram[lane * C + lane - lag]) > 0.97f;
       }
       const unsigned mask = __ballot_sync(0xffffffffu, aligned);
-      if (lane == 0)
-        parallel[key_head * count + chunk] = (mask & (mask >> 1) & (mask >> 2)) != 0;
+      if (lane == 0 && (mask & (mask >> 1) & (mask >> 2)))
+        atomicExch(parallel + key_head, 1);
     }
   }
   if (warp >= Groups)

@@ -272,6 +272,107 @@ def test_gdn_d64_repeated_keys(monkeypatch):
             assert _metrics(actual[1][:, 28:32], expected[1][:, 28:32])["rel_l2"] < 1e-4
 
 
+def _check_repaired_heads(actual, expected, heads):
+    # Score each V head independently. A single missed group must not be
+    # diluted by the rest of the sequence or by the other key heads.
+    for index, limit in ((0, 0.0023), (1, 1e-4)):
+        def per_head(x):
+            tensor = x[0].transpose(0, 1) if index == 0 else x[0]
+            return tensor.index_select(0, heads).float().flatten(1)
+
+        result, ref = per_head(actual[index]), per_head(expected[index])
+        rel = (result - ref).norm(dim=1) / ref.norm(dim=1)
+        assert (rel < limit).all(), (index, heads, rel)
+
+
+@torch.inference_mode()
+def test_gdn_d64_selective_repair(monkeypatch):
+    _require_tc02()
+    rng = torch.Generator(device="cuda").manual_seed(671)
+    eye = torch.eye(D, device="cuda")
+    for tokens in (96, 109, 1025):
+        q, k, v, g, beta = _inputs(tokens, rng)
+        original = k.clone()
+        h0 = None if tokens == 96 else torch.randn(
+            1, H, D, D, device="cuda", generator=rng, dtype=torch.float32) * 0.1
+        # Four rows create exactly three successive hits. Cover the first,
+        # middle and last complete tiles, then the last four rows of a tail.
+        # Head 3 spans tiles and only matches at lag 4. None of its adjacent
+        # keys are parallel. The other groups include anti-parallel keys.
+        runs = [(0, 13, 4, 1), (3, 22, 41, 4), (13, 43, 4, 1), (21, 92, 4, 1)]
+        if tokens == 109:
+            runs.append((31, 105, 4, 1))
+        if tokens == 1025:
+            # A late hit must select FP32 from the start of this call.
+            # Cross a scratch window with just one valid token remaining.
+            runs.append((31, 1020, 4, 1))
+            g[:, 49] = -100.0
+            beta[:, 49] = 1.0
+        selected = []
+        for kh, start, count, period in runs:
+            i = torch.arange(count, device=k.device)
+            # Distinct BF16 vectors with normalized length up to rounding.
+            # Matching directions have |dot| = (127/128)^2, above 0.97.
+            keys = (127 / 128) * eye[kh + i % period] + 0.125 * eye[32 + i % 32]
+            keys[1::2].neg_()
+            k[0, start:start + count, kh] = keys.bfloat16()
+            selected.extend(range(4 * kh, 4 * kh + 4))
+        hit = torch.tensor(selected, device=k.device)
+        other = torch.tensor([h for h in range(H) if h not in selected], device=k.device)
+        inputs = q, k, v, g, beta
+        expected = _reference(inputs, h0)
+        for folded in (("0", "1") if tokens == 96 else ("0",)):
+            monkeypatch.setenv("PLA_FLASHQLA_TC02_FOLDED", folded)
+            control = _run((q, original, v, g, beta), h0)
+            actual = _run(inputs, h0)
+            _report(actual, expected, case="selective_repair", tokens=tokens, folded=folded)
+            _check_repaired_heads(actual, expected, hit)
+            for x, y, dim in ((actual[0], control[0], 2), (actual[1], control[1], 1)):
+                assert torch.equal(x.index_select(dim, other), y.index_select(dim, other))
+            if tokens == 1025:
+                from pla.prefill.flashqla import chunk_gated_delta_rule_fwd
+
+                # Without a returned state the two passes share private scratch.
+                # Contiguous views need not start at an aligned storage offset.
+                def shift(x):
+                    buf = x.new_empty(x.numel() + 1)
+                    return buf[1:].view_as(x).copy_(x)
+
+                result = chunk_gated_delta_rule_fwd(
+                    *(shift(x) for x in inputs), initial_state=shift(h0), auto_cp=False,
+                    is_inference=False, output_final_state=False)
+                assert result[4] is None and torch.equal(result[2], actual[0])
+
+
+@torch.inference_mode()
+def test_gdn_d64_all_heads_repair_return_modes():
+    _require_tc02()
+    from pla.prefill.flashqla import chunk_gated_delta_rule_fwd
+
+    rng = torch.Generator(device="cuda").manual_seed(672)
+    q, k, v, g, beta = _inputs(64, rng)
+    k = F.normalize(k[:, :1].float() + 0.04 * k.float(), dim=-1).bfloat16()
+    inputs = q, k, v, g, beta
+    h0 = torch.randn(1, H, D, D, device="cuda", generator=rng, dtype=torch.float32) * 0.1
+    saved = h0.clone()
+    expected = _reference(inputs, h0)
+    actual = _run(inputs, h0)
+    _check_repaired_heads(actual, expected, torch.arange(H, device=q.device))
+    for inference, return_state in ((False, False), (True, False), (True, True)):
+        result = chunk_gated_delta_rule_fwd(
+            *inputs, initial_state=h0, auto_cp=False,
+            is_inference=inference, output_final_state=return_state)
+        assert len(result) == 5 and torch.equal(result[2], actual[0])
+        assert torch.equal(h0, saved)
+        if inference:
+            for index in (0, 1, 3, 4):
+                empty = result[index]
+                assert empty.numel() == 0 and empty.device == q.device and empty.dtype == q.dtype
+        else:
+            assert result[0].numel() and result[1].numel()
+            assert result[3] is None and result[4] is None
+
+
 @torch.inference_mode()
 def test_gdn_d64():
     _require_tc02()

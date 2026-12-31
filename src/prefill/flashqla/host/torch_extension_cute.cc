@@ -69,7 +69,8 @@
 void launch_gdn64(const void* q, const void* k, const void* v,
                   const float* g, const float* beta, const float* h0,
                   float* sums, void* a, void* o, float* ht, int tokens,
-                  float scale, int* parallel, void* coeff, hggcStream_t stream);
+                  float scale, int* parallel, void* workspace, bool folded,
+                  int window, hggcStream_t stream);
 
 void launch_get_warmup_chunks_cute(
     const float* g, const signed char* ht_mask, const int* cu_seqlens,
@@ -421,18 +422,26 @@ std::vector<torch::Tensor> gdn64_fwd(
     auto ht = return_state ? torch::empty({1, 128, 64, 64}, g.options())
                            : torch::empty({0}, g.options());
     if (!pla::bypass::enabled()) {
-        auto parallel = torch::empty({32, (T + 31) / 32}, q.options().dtype(torch::kInt32));
+        auto parallel = torch::empty({32}, q.options().dtype(torch::kInt32));
         // The folded chain needs whole tiles. R and M use 64+32 BF16
         // elements per token/head, followed by one FP32 decay.
         const bool folded = allow_folded && T >= 64 && T % 32 == 0;
-        auto coeff = folded ? torch::empty({128, T, 64 + 32 + 2}, q.options())
-                            : torch::Tensor();
+        // Each flagged head uses its own R and M slots for FP32 maps
+        // and decays. Without folding, pack 32+2 floats per row into a
+        // bounded scratch buffer and pass state between windows.
+        const int window = folded ? int(T) : std::min(int(T), 1024);
+        auto workspace = folded
+            ? torch::empty({128, T, 64 + 32 + 2}, q.options())
+            : torch::empty({128, (window + 15) / 16, 16, 34}, g.options());
+        auto scratch = !return_state && T > window
+            ? torch::empty({1, 128, 64, 64}, g.options()) : torch::Tensor();
         launch_gdn64(q.data_ptr(), k.data_ptr(), v.data_ptr(), g.data_ptr<float>(),
                      beta.data_ptr<float>(), h0 ? h0->data_ptr<float>() : nullptr,
                      sums.data_ptr<float>(), a.data_ptr(), o.data_ptr(),
-                     return_state ? ht.data_ptr<float>() : nullptr,
+                     return_state ? ht.data_ptr<float>()
+                                  : (scratch.defined() ? scratch.data_ptr<float>() : nullptr),
                      static_cast<int>(T), static_cast<float>(scale), parallel.data_ptr<int>(),
-                     folded ? coeff.data_ptr() : nullptr, pla::current_stream());
+                     workspace.data_ptr(), folded, window, pla::current_stream());
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
     return {sums, a, o, ht};

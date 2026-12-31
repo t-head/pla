@@ -35,10 +35,20 @@ head. Set `PLA_FLASHQLA_TC02_FOLDED=0` to use the lower-memory fused path.
 It also handles partial tiles. Both paths keep recurrent state in FP32
 and round intermediate tensor-core operands to BF16. Within each tile,
 a run of three rows with absolute key dot product above 0.97 against any
-of the preceding four rows triggers FP32 replay of the affected Q/K head
-and its four V heads for the call. This heuristic addresses repeated keys
-and short periods. It cannot certify accuracy for arbitrary inputs.
-Measure replay-heavy data separately.
+of the preceding four rows selects FP32 for the affected Q/K head and
+its four V heads for the entire call. This heuristic addresses repeated
+keys and short periods. It cannot certify accuracy for arbitrary inputs.
+
+The KKT kernel marks heads on device. Each marked head skips the regular
+forward and uses a 16-row triangular solve and FP32 matrix products. The
+four V heads share the Gram and causal QK tiles. The folded forward runs
+both kinds of heads in one grid and reuses the marked heads' coefficient
+storage. The non-folded path reserves up to 17 MiB of temporary storage
+for 1024 rows, plus 2 MiB for state when T > 1024 and the caller does not
+request it. Those buffers are allocated even when no head is marked.
+The public gate prefix sums and ungated A still use the original 32-row
+tiles. Reordering FP32 operations can change the last bits of the state
+and rounding of the BF16 output.
 
 Run from a checkout matching the installed binary.
 
@@ -47,6 +57,7 @@ python3 -m pytest -q tests/test_gdn_prefill_tc02_d64.py
 python3 tests/test_gdn_prefill_tc02_d64.py --long
 python3 scripts/prefill/flashqla/e2e_acc_full.py
 python3 scripts/prefill/flashqla/bench_gdn64.py --pairs 8 --repeat 32 --fla repo --json paired.json
+python3 scripts/prefill/flashqla/bench_gdn64_repair.py --baseline old.whl --candidate new.whl --mode all --pairs 8 --repeat 6 --json repair.json
 acu --profile-from-start no --cache-control none --metrics ppu__time_duration.sum,dram__bytes.sum,dram__bytes_read.sum,dram__bytes_write.sum -o d64_4096 python3 scripts/prefill/flashqla/bench_gdn64.py --trace-only pla64 --profile-range --lengths 4096 --warmup 3
 ```
 
@@ -55,3 +66,9 @@ sum of Q/K and V channels and compares operator medians with profiling off.
 Physical HBM bandwidth is the sum of the DRAM byte counters divided by the
 sum of kernel durations in ns. Include every kernel in the measured range,
 and check the actual byte totals before pairing different lengths.
+
+The repair benchmark alternates two native extensions on the same
+inputs. It varies the number of marked Q/K heads for repeated keys,
+near-collinear keys and a short run confined to one tile. It checks
+unmarked heads and both public auxiliary tensors for exact equality.
+Use the independent sequential FP32 tests above to check accuracy.
