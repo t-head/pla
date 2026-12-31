@@ -253,7 +253,8 @@ if "pla.decode.gdn.v_last" in NAMESPACES:
         Extension(
             name='pla.decode.gdn.v_last._C',
             sources=v_last_sources,
-            depends=[os.path.join(here, "src", "pla_sdk_builtins.h")],
+            depends=[os.path.join(here, "src", "pla_sdk_builtins.h"),
+                     os.path.join(v_last_dir, "fused_sigmoid_gating_smallbatch_kernel.cuh")],
             extra_compile_args={
                 'cxx': ['-O3'],
                 'hgcc': [

@@ -41,6 +41,7 @@
 // The device translation unit uses the torch-free dtype dispatch from
 // v_last_args.h and must never include host-only common.cuh.
 #include <stdexcept>
+#include <type_traits>
 
 #include <hggc_fp16.h>
 #include <hggc_bf16.h>
@@ -283,7 +284,8 @@ __device__ __forceinline__ void async_cp_h0(float* p_h0, float* shm_h0, const in
 
 
 // __maxnreg__(128)
-template<typename alog_t, typename scalar_t, int K, int V, int H, int HV, int BV, int WARP_NUM>
+template<typename alog_t, typename scalar_t, int K, int V, int H, int HV, int BV, int WARP_NUM,
+         bool SingleToken = false>
 static __global__ void fused_sigmoid_gating_delta_rule_cuda_kernel(
     const alog_t* __restrict__ A_log,
     const scalar_t* __restrict__ a,
@@ -327,9 +329,17 @@ static __global__ void fused_sigmoid_gating_delta_rule_cuda_kernel(
     // Decompose indices
     const int i_h = i_hv / GROUP_SIZE; // divide_by_power_of_two(i_hv, GROUP_SIZE);
 
-    // Sequence boundary calculations
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+    constexpr bool kTc02SingleToken = SingleToken;
+#else
+    constexpr bool kTc02SingleToken = false;
+#endif
+    // Read the state index alongside the two sequence offsets. Inactive
+    // requests must still exit before accessing the state pool.
+    int idx = -1;
+    if constexpr (kTc02SingleToken) idx = __ldg(h0_indices + i_n);
     int bos, seq_len;
-    if (is_varlen) {
+    if (kTc02SingleToken || is_varlen) {
         bos = __ldg(&cu_seqlens[i_n]);
         seq_len = __ldg(&cu_seqlens[i_n + 1]) - bos;
     } else {
@@ -356,17 +366,11 @@ static __global__ void fused_sigmoid_gating_delta_rule_cuda_kernel(
     float b_k_val = float(k[(bos * H + i_h) * K + tid]);
 
     // Initial state handling
-    float* p_h0 = nullptr;
-    int idx = -1;
-    if (use_initial_state && h0_source != nullptr) {
-        idx = h0_indices[i_n];
-        if (idx >= 0) {
-            p_h0 = h0_source + (int64_t)idx * HV * K * V;
-        }
+    if constexpr (!kTc02SingleToken) {
+        if (use_initial_state && h0_source != nullptr) idx = h0_indices[i_n];
     }
-    if (idx < 0) {
-        return;
-    }
+    if (idx < 0) return;
+    float* p_h0 = h0_source + (int64_t)idx * HV * K * V;
 
     const int col_idx = (lane_id % (BV / H0_VEC_LEN)) * H0_VEC_LEN;
     const int row_idx_in_warp = (lane_id / (BV / H0_VEC_LEN));
@@ -375,6 +379,11 @@ static __global__ void fused_sigmoid_gating_delta_rule_cuda_kernel(
     int v_base = i_bv * BV;
     int v_base_idx = (bos * HV + i_hv) * V + v_base;
     const int h0_offset_v_base = i_hv * K * V + v_base;
+    // Issue the V load before the state copies and the Q/K reductions.
+    float2 early_v{};
+    if constexpr (kTc02SingleToken) {
+        early_v = *reinterpret_cast<const float2*>(&v[v_base_idx + col_idx]);
+    }
     #ifdef ASYNC_COPY_H0
     #pragma unroll
     for (int grp_idx = 0; grp_idx < GRP_ITER_NUM; grp_idx++) {
@@ -386,7 +395,8 @@ static __global__ void fused_sigmoid_gating_delta_rule_cuda_kernel(
     #endif
 
     float b_beta, b_g_exp;
-    if (lane_id == 0) {
+    // A uniform gate avoids divergence and two broadcasts on the short grid.
+    if (kTc02SingleToken || lane_id == 0) {
         // Load gating parameters
         scalar_t b_b = b[bos * HV + i_hv];
         #if defined(__HGGC_ARCH__)
@@ -410,18 +420,39 @@ static __global__ void fused_sigmoid_gating_delta_rule_cuda_kernel(
         }
         #endif
     }
-    b_beta = __shfl_sync(0xFFFFFFFF, b_beta, 0);
-    b_g_exp = __shfl_sync(0xFFFFFFFF, b_g_exp, 0);
+    if constexpr (!kTc02SingleToken) {
+        b_beta = __shfl_sync(0xFFFFFFFF, b_beta, 0);
+        b_g_exp = __shfl_sync(0xFFFFFFFF, b_g_exp, 0);
+    }
 
     // L2 normalization
-    if (use_qk_l2norm_in_kernel) {
+    if (kTc02SingleToken || use_qk_l2norm_in_kernel) {
         // Compute squared sums
         float q_sq = b_q_val * b_q_val;
         float k_sq = b_k_val * b_k_val;
 
         // Reduce across block
-        float sum_q_sq = block_reduce_sum<WARP_NUM>(q_sq, shared_reduction_q);
-        float sum_k_sq = block_reduce_sum<WARP_NUM>(k_sq, shared_reduction_k);
+        float sum_q_sq, sum_k_sq;
+        if constexpr (kTc02SingleToken) {
+            static_assert(WARP_NUM == 4);
+            // The two norms share one barrier. Each warp can independently
+            // finish both sums from the four read-only partials.
+            const float sq = warp_reduce_sum(q_sq);
+            const float sk = warp_reduce_sum(k_sq);
+            if (lane_id == 0) {
+                shared_reduction_q[warp_id] = sq;
+                shared_reduction_k[warp_id] = sk;
+            }
+            __syncthreads();
+            // Preserve the warp-0 shuffle tree (offsets 2 then 1).
+            sum_q_sq = (shared_reduction_q[0] + shared_reduction_q[2]) +
+                       (shared_reduction_q[1] + shared_reduction_q[3]);
+            sum_k_sq = (shared_reduction_k[0] + shared_reduction_k[2]) +
+                       (shared_reduction_k[1] + shared_reduction_k[3]);
+        } else {
+            sum_q_sq = block_reduce_sum<WARP_NUM>(q_sq, shared_reduction_q);
+            sum_k_sq = block_reduce_sum<WARP_NUM>(k_sq, shared_reduction_k);
+        }
 
         // Normalize
         float q_norm = sqrt(sum_q_sq + float(1e-6));
@@ -554,11 +585,13 @@ static __global__ void fused_sigmoid_gating_delta_rule_cuda_kernel(
                 *reinterpret_cast<float4*>(&shared_h_k_gemv[warp_id * BV + lane_id * H0_VEC_LEN]) = h_mul_k_per_warp;
             }
             __syncthreads();
-            if (tid < (BV / H0_VEC_LEN)) {
-                float4 sum_lane8 = *reinterpret_cast<float4*>(&shared_h_k_gemv[lane_id * H0_VEC_LEN]);
+            // On the single-token path each reader computes its own update.
+            // The generic path still broadcasts from the first eight lanes.
+            if (kTc02SingleToken || tid < (BV / H0_VEC_LEN)) {
+                float4 sum_lane8 = *reinterpret_cast<float4*>(&shared_h_k_gemv[col_idx]);
                 #pragma unroll
                 for (int wid = 1; wid <WARP_NUM; wid++) {
-                    float4 sum_per_warp = *reinterpret_cast<float4*>(&shared_h_k_gemv[wid * BV + lane_id * H0_VEC_LEN]);
+                    float4 sum_per_warp = *reinterpret_cast<float4*>(&shared_h_k_gemv[wid * BV + col_idx]);
                     sum_lane8.x += sum_per_warp.x;
                     sum_lane8.y += sum_per_warp.y;
                     sum_lane8.z += sum_per_warp.z;
@@ -566,7 +599,8 @@ static __global__ void fused_sigmoid_gating_delta_rule_cuda_kernel(
                 }
 
                 scalar_t v4[H0_VEC_LEN];
-                *reinterpret_cast<float2*>(v4) = *reinterpret_cast<const float2*>(&v[v_base_idx + col_idx]);
+                *reinterpret_cast<float2*>(v4) = kTc02SingleToken ? early_v :
+                    *reinterpret_cast<const float2*>(&v[v_base_idx + col_idx]);
                 float2 xy = convert_to_2floats(v4);
                 float2 wz = convert_to_2floats(v4 + H0_VEC_LEN / 2);
                 sum_lane8.x = (xy.x - sum_lane8.x) * b_beta;
@@ -574,9 +608,16 @@ static __global__ void fused_sigmoid_gating_delta_rule_cuda_kernel(
                 sum_lane8.z = (wz.x - sum_lane8.z) * b_beta;
                 sum_lane8.w = (wz.y - sum_lane8.w) * b_beta;
 
-                *reinterpret_cast<float4*>(&shared_h_k_gemv[lane_id * H0_VEC_LEN]) = sum_lane8;
+                if constexpr (kTc02SingleToken) {
+                    h_mul_k_per_warp = sum_lane8;
+                } else {
+                    *reinterpret_cast<float4*>(&shared_h_k_gemv[col_idx]) = sum_lane8;
+                }
             }
-            __syncthreads();
+            if constexpr (!kTc02SingleToken) {
+                __syncthreads();
+                h_mul_k_per_warp = *reinterpret_cast<float4*>(&shared_h_k_gemv[col_idx]);
+            }
 
             #ifdef GINO_DEBUG
             if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && tid < (BV / H0_VEC_LEN) && gid == 0 && v_base == 0) {
@@ -591,8 +632,6 @@ static __global__ void fused_sigmoid_gating_delta_rule_cuda_kernel(
                 //                                                         float(h_mul_k_per_warp.w));
             }
             #endif
-
-            h_mul_k_per_warp = *reinterpret_cast<float4*>(&shared_h_k_gemv[(tid % (BV / H0_VEC_LEN)) * H0_VEC_LEN]);
 
             #ifdef GINO_DEBUG
             if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && tid < (BV / H0_VEC_LEN) && gid == 0 && v_base == 0) {
@@ -718,17 +757,26 @@ static void dispatch_V_Head_Num(
     const int shared_mem_size = (K * BV + WARP_NUM * BV * 2 + K * 2 + WARP_NUM*2) * sizeof(float);
 
 #if defined (__HGGCCC__)
-#define DISPATCH_HV_WITH_ATTR(HV_VAL) \
+#define PLA_V_LAST_DISPATCH_SMALL(HV_VAL, SINGLE) \
     if (HV == HV_VAL) { \
-        hggcFuncSetAttribute(fused_sigmoid_gating_delta_rule_cuda_kernel<alog_t, scalar_t, K, V, H, HV_VAL, BV, WARP_NUM>, \
+        hggcFuncSetAttribute(fused_sigmoid_gating_delta_rule_cuda_kernel<alog_t, scalar_t, K, V, H, HV_VAL, BV, WARP_NUM, SINGLE>, \
                              PLA_FUNC_ATTR_BLOCK_AGE_EN, 1); \
-        fused_sigmoid_gating_delta_rule_cuda_kernel<alog_t, scalar_t, K, V, H, HV_VAL, BV, WARP_NUM><<<grid, block, shared_mem_size, stream>>>( \
+        fused_sigmoid_gating_delta_rule_cuda_kernel<alog_t, scalar_t, K, V, H, HV_VAL, BV, WARP_NUM, SINGLE><<<grid, block, shared_mem_size, stream>>>( \
             A_log, a, dt_bias, softplus_beta, softplus_threshold, q, k, v, b, o, \
             h0_source, h0_indices, cu_seqlens, scale, T, B, \
             use_initial_state, use_qk_l2norm_in_kernel, is_varlen \
         ); \
         return; \
     }
+    // Keep the generic launch for other batch sizes and input contracts.
+    if constexpr (H == 8 && std::is_same_v<alog_t, float> &&
+                  std::is_same_v<scalar_t, __ppu_bfloat16>) {
+        if (B == 1 && T == 1 && is_varlen && use_qk_l2norm_in_kernel &&
+            use_initial_state && h0_source && h0_indices && cu_seqlens) {
+            PLA_V_LAST_DISPATCH_SMALL(32, true);
+        }
+    }
+#define DISPATCH_HV_WITH_ATTR(HV_VAL) PLA_V_LAST_DISPATCH_SMALL(HV_VAL, false)
 #else
 #define DISPATCH_HV_WITH_ATTR(HV_VAL) \
     if (HV == HV_VAL) { \
@@ -759,6 +807,7 @@ static void dispatch_V_Head_Num(
 
 // Local helper of dispatch_V_Head_Num above; do not leak it further.
 #undef DISPATCH_HV_WITH_ATTR
+#undef PLA_V_LAST_DISPATCH_SMALL
 
 // Entry point instantiated once per H by the per-H translation units.
 template<int H>
