@@ -126,8 +126,13 @@ namespace fq = flashqla;
 #define FF_REG_CHAIN 1
 #endif
 
+#ifdef FLASHQLA_GDN64
+constexpr int FF_DK    = 64;
+constexpr int FF_DV    = 64;
+#else
 constexpr int FF_DK    = 128;
 constexpr int FF_DV    = 128;
+#endif
 constexpr int FF_DVH   = 64;
 constexpr int FF_CS    = 32;
 constexpr int FF_WG    = 128;   // 4-warp MMA group = one DV-half group
@@ -1213,7 +1218,9 @@ constexpr int FF_TOTAL_TC01_D32 = ff_total_bytes_for_arch(true, 32);
 constexpr int FF_TOTAL_TC02 = FfSmemLayout<FF_NGRP_TC02>::TOTAL;
 constexpr int FF_TOTAL_TC02_PRUNED =
     FfSmemLayout<FF_NGRP_TC02, FF_DVH, true>::TOTAL;
-#if defined(FLASHQLA_ARCH_100)
+#if defined(FLASHQLA_GDN64)
+static_assert(FfSmemLayout<1, 64, true>::TOTAL == 33664);
+#elif defined(FLASHQLA_ARCH_100)
 static_assert(FfSmemLayout<FF_NGRP_TC01>::TOTAL == FF_TOTAL_TC01);
 static_assert(FfSmemLayout<FF_NGRP_TC01, 32>::TOTAL == FF_TOTAL_TC01_D32);
 #elif defined(FLASHQLA_ARCH_150)

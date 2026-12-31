@@ -59,9 +59,9 @@
 #else
   constexpr bool FF_TC02_GVA_SPEC = false;
 #endif
-  // H=24 is the validated tc02 specialization: its register chain makes the
+  // H=24 and native D64 use the pruned tc02 layout. The register chain makes the
   // h/W/Vd/gVd backing tiles redundant, while Ag/Pg/g-expansion are shared.
-  using Smem = FfSmemLayout<NGRP, FF_DVH, H_TPL == 24>;
+  using Smem = FfSmemLayout<NGRP, FF_DVH, H_TPL == 24 || FF_DK == 64>;
 #if FF_REG_CHAIN
   using MmaO = FfMmaM4T<Element>;
   using MmaH = FfMmaM4T<Element>;
