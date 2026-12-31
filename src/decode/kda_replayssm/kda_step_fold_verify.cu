@@ -457,7 +457,14 @@ DEV int front(const Verify& in, int H, int L, int record, int scratch, int bos,
       const float ka = PLA_BF162FLOAT(x_k[t * stripe + kc]);
       const float2 va = load_pair(x_v + t * stripe + vc);
       const float g = PLA_BF162FLOAT(g_in[t * in.gs + kc]);
-      const float gate = lower_bound * ppu_sigmoid(gate_product(alpha, g + bias));
+      float product = gate_product(alpha, g + bias);
+      if constexpr (kNativeNumericalProtection) {
+        if (nonfinite(alpha)) {
+          const double sum = double(g) + double(bias);
+          product = sum == 0. ? 0.f : float(::exp(double(a_log[h])) * sum);
+        }
+      }
+      const float gate = lower_bound * ppu_sigmoid(product);
       d[t] = __expf(gate);
       q[t] = conv(qa, cq[0], cq[1], cq[2], wq);
       k[t] = conv(ka, ck[0], ck[1], ck[2], wk);
