@@ -85,9 +85,16 @@ The standard `pla.prefill.flashqla` build includes folded prefill kernels for
 39-CU M890P devices with BF16 inputs, head dimension 128, and an indexed FP32
 state pool. Pre-activated inputs use the tc02 length thresholds and measured
 layout overrides. Packed raw inputs use folded prefill for measured, unpadded
-layouts with auto-CP enabled. `FOLDED_TC02_PACKED_RAW` keys admission by value
-heads, Q/K heads, and the complete sequence offsets. It includes measured
-single-sequence and mixed-batch layouts from the GDN prefill case lists.
+layouts with auto-CP enabled. Dispatch uses the value heads, Q/K heads,
+and complete sequence offsets.
+
+For packed raw inference with indexed FP32 state, the 8:1 grouped-value
+path covers 8 value heads and 1 Q/K head with 1–5 requests, or 16 value
+heads and 2 Q/K heads with 1–3 requests. It requires 128–32768 tokens in
+total and at least 96 per request. CP uses FP32 transition matrices to
+preserve small decays between segments while retaining the standard folded
+coefficient kernel. Set `PLA_FLASHQLA_TC02_FOLDED=0` to disable folded
+prefill on this device.
 
 Packed raw keeps the established FP32 sigmoid for the FP64 repair guard.
 Other packed layouts use the established dispatch, including the calibrated

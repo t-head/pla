@@ -526,6 +526,7 @@ def chunk_gated_delta_rule_fwd(
     direct_precision = os.environ.get("PLA_FLASHQLA_DIRECT_PRECISION") == "1"
     force_precision = os.environ.get("PLA_FLASHQLA_FORCE_PRECISION_REPAIR") == "1"
     folded_max_local_chunks = None
+    compact_gva = False
     complete_layout = valid_num_tokens == num_tokens
     if (os.environ.get("PLA_FLASHQLA_TC02_FOLDED", "1") != "0"
             and not direct_precision and not force_precision
@@ -537,6 +538,17 @@ def chunk_gated_delta_rule_fwd(
         folded_max_local_chunks = folded_schedule(
             H, Hg, raw_cu, use_raw_gating, auto_cp,
             auto_cp and complete_layout)
+        # Raw-gate GVA 8:1, small pure prefill batches. Keep the native
+        # folded planner's automatic CP decision and all precision guards.
+        compact_gva = (
+            folded_max_local_chunks is None and use_raw_gating and normalize_qk
+            and is_inference and indexed_state
+            and ((H == 8 and Hg == 1 and 1 <= batch <= 5)
+                 or (H == 16 and Hg == 2 and 1 <= batch <= 3))
+            and 128 <= num_tokens <= 32768
+            and all(b - a >= 96 for a, b in zip(raw_cu, raw_cu[1:])))
+        if compact_gva:
+            folded_max_local_chunks = 0
     use_folded = folded_max_local_chunks is not None
     packed_short = (
         indexed_state and H == 8 and Hg in (2, 4) and batch in (11, 22)
@@ -549,6 +561,9 @@ def chunk_gated_delta_rule_fwd(
             b - a > 65536 for a, b in zip(raw_cu, raw_cu[1:])))
     precise_folded = use_folded and (
         precise_transitions or os.environ.get("PLA_FLASHQLA_FOLDED_PRECISE") == "1")
+    # A weak decay can round to one on each of 32 CP segments. Store
+    # transitions in FP32 while retaining the native coefficient kernel.
+    precise_transitions = precise_transitions or compact_gva
     # Framework adapters may pass raw q/k and fold both L2 normalizations into
     # the cumsum launch. The default preserves the existing normalized-q/k API.
     fused_precision_flags = None
