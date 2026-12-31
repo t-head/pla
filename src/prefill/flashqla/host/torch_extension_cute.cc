@@ -66,6 +66,12 @@
 #include "prefill/flashqla/common/graph_payload_owner.h"
 
 // ---- forward decls from kernels/*.cu ----
+void launch_gdn64(const void* q, const void* k, const void* v,
+                  const float* g, const float* beta, const float* h0,
+                  float* sums, void* a, void* o, float* ht, int tokens,
+                  float scale, int* parallel, void* workspace, bool folded,
+                  int window, hggcStream_t stream);
+
 void launch_get_warmup_chunks_cute(
     const float* g, const signed char* ht_mask, const int* cu_seqlens,
     int* num_warmup_chunks, signed char* fallback_mask,
@@ -384,6 +390,62 @@ bool is_supported_head_config(int64_t H, int64_t Hg) {
 }
 
 namespace sp = pla::sanity::prefill;
+
+// Keep this dispatch separate from the 128-wide primitives. The dense D64
+// contract has one complete sequence and no device-side offset indirection.
+std::vector<torch::Tensor> gdn64_fwd(
+    torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g,
+    torch::Tensor beta, c10::optional<torch::Tensor> h0, double scale,
+    bool return_state, bool allow_folded) {
+    TORCH_CHECK(q.is_cuda() && q.dim() == 4, "GDN64 requires CUDA [1,T,32,64] q");
+    const int64_t T = q.size(1);
+    TORCH_CHECK(T > 0 && T <= std::numeric_limits<int>::max() - 31,
+                "invalid GDN64 token count");
+    auto check = [&](const torch::Tensor& x, const char* name,
+                     at::IntArrayRef shape, at::ScalarType dtype) {
+        check_same_cuda_device(q, x, name);
+        TORCH_CHECK(x.sizes() == shape && x.is_contiguous() && x.scalar_type() == dtype,
+                    name, " must be contiguous ", dtype, " ", shape);
+    };
+    check(q, "q", {1, T, 32, 64}, torch::kBFloat16);
+    check(k, "k", {1, T, 32, 64}, torch::kBFloat16);
+    check(v, "v", {1, T, 128, 64}, torch::kBFloat16);
+    check(g, "g", {1, T, 128}, torch::kFloat32);
+    check(beta, "beta", {1, T, 128}, torch::kFloat32);
+    if (h0) check(*h0, "initial_state", {1, 128, 64, 64}, torch::kFloat32);
+    at::cuda::CUDAGuard guard(q.device());
+    TORCH_CHECK(logical_device_info(q).compute_capability == 89,
+                "native GDN64 requires TC02");
+    auto sums = torch::empty_like(g);
+    auto a = torch::empty({1, T, 128, 32}, q.options());
+    auto o = torch::empty_like(v);
+    auto ht = return_state ? torch::empty({1, 128, 64, 64}, g.options())
+                           : torch::empty({0}, g.options());
+    if (!pla::bypass::enabled()) {
+        auto parallel = torch::empty({32}, q.options().dtype(torch::kInt32));
+        // The folded chain needs whole tiles. R and M use 64+32 BF16
+        // elements per token/head, followed by one FP32 decay.
+        const bool folded = allow_folded && T >= 64 && T % 32 == 0;
+        // Each flagged head uses its own R and M slots for FP32 maps
+        // and decays. Without folding, pack 32+2 floats per row into a
+        // bounded scratch buffer and pass state between windows.
+        const int window = folded ? int(T) : std::min(int(T), 1024);
+        auto workspace = folded
+            ? torch::empty({128, T, 64 + 32 + 2}, q.options())
+            : torch::empty({128, (window + 15) / 16, 16, 34}, g.options());
+        auto scratch = !return_state && T > window
+            ? torch::empty({1, 128, 64, 64}, g.options()) : torch::Tensor();
+        launch_gdn64(q.data_ptr(), k.data_ptr(), v.data_ptr(), g.data_ptr<float>(),
+                     beta.data_ptr<float>(), h0 ? h0->data_ptr<float>() : nullptr,
+                     sums.data_ptr<float>(), a.data_ptr(), o.data_ptr(),
+                     return_state ? ht.data_ptr<float>()
+                                  : (scratch.defined() ? scratch.data_ptr<float>() : nullptr),
+                     static_cast<int>(T), static_cast<float>(scale), parallel.data_ptr<int>(),
+                     workspace.data_ptr(), folded, window, pla::current_stream());
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return {sums, a, o, ht};
+}
 
 // chunk_local_cumsum: forward chunk-local cumsum of the gate. Returns g_cum
 // [1, T, H] fp32. Replaces the host-side Python per-chunk loop.
@@ -2320,6 +2382,7 @@ void precision_repair(torch::Tensor q, torch::Tensor k, torch::Tensor v,
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("_gdn64_fwd", &gdn64_fwd);
     pybind11::class_<ChunkMetadataEntry, std::shared_ptr<ChunkMetadataEntry>>(m, "_ChunkMetadataEntry")
         .def("activate", &activate_chunk_metadata_entry)
         .def("prepare_for_capture", &prepare_chunk_metadata_for_capture,

@@ -44,6 +44,7 @@ own raw batch.
 import atexit
 import math
 import os
+import weakref
 from typing import Optional, Sequence, Set, Tuple, Union
 
 import torch
@@ -85,6 +86,7 @@ def _shutdown_metadata_graph_owner(
 atexit.register(_shutdown_metadata_graph_owner)
 
 _input_validation_signature = None
+HAS_TC02_GDN64 = hasattr(flashqla_cute, "_gdn64_fwd")
 _packed_coefficients_available = bool(getattr(
     flashqla_cute, "_packed_coefficients_tc01_enabled", False))
 SUPPORTED_HEAD_CONFIGS = frozenset({
@@ -139,6 +141,23 @@ def _resolve_raw_cu(
     _sanity.require_host_read(cu_seqlens, "chunk planning")
     resolved = tuple(cu_seqlens.tolist())
     return resolved, tensor_version
+
+
+_last_dense_offsets = None
+
+
+def _dense_offsets(cu: torch.Tensor) -> Tuple[int, ...]:
+    """Reuse versioned host bounds without creating an unused device chunk map."""
+    global _last_dense_offsets
+    cached = _last_dense_offsets
+    if cached is not None and cached[0]() is cu and cached[1] == cu._version:
+        return cached[2]
+    values, version = _resolve_raw_cu(cu, CHUNK_SIZE)
+    # Inference tensors have no version counter. A host mirror supplied by
+    # the caller is the only way to avoid a new read in that case.
+    if version is not None:
+        _last_dense_offsets = (weakref.ref(cu), version, values)
+    return values
 
 
 def _current_stream_key(tensor: torch.Tensor) -> Tuple[Optional[int], int]:
@@ -307,6 +326,11 @@ def chunk_gated_delta_rule_fwd(
     the last slot as before. Dense-state continuation requires this mode.
     The gate cumsum and WY factor are still computed as internal operands.
 
+    TC02 also accepts one complete BF16 sequence with 32 normalized Q/K
+    heads, 128 V heads and DK=DV=64. Pass activated FP32 gates and dense
+    FP32 state, auto_cp=False and normalize_qk=False. Use scale=1 for a
+    prescaled Q, or the default 1/8 otherwise.
+
     The pool is updated in place even when output_final_state is false.
     ``cu_seqlens`` covers the real-token prefix and may end before the physical
     token length; in that case ``O`` keeps the physical shape and its padded
@@ -339,6 +363,7 @@ def chunk_gated_delta_rule_fwd(
     num_tokens = q.size(1)
     H = v.size(2)
     Hg = k.size(2)
+    native64 = q.size(-1) == 64
     if scale is None:
         scale = q.size(-1) ** -0.5
     validation_tensors = (
@@ -445,10 +470,19 @@ def chunk_gated_delta_rule_fwd(
                     "g and beta must be [1,T,H] with the same token length as q")
             if g.size(2) != H or beta.size(2) != H:
                 raise ValueError(f"g and beta must have H={H} value heads")
-        if (H, Hg) not in SUPPORTED_HEAD_CONFIGS:
+        if native64:
+            if (H, Hg, k.size(-1), v.size(-1)) != (128, 32, 64, 64):
+                raise ValueError("GDN64 requires H=128, Hg=32 and DK=DV=64")
+            if (q.dtype != torch.bfloat16 or use_raw_gating or normalize_qk or
+                    auto_cp or overlap_warmup_threshold is not None or
+                    initial_state_indices is not None):
+                raise ValueError(
+                    "GDN64 requires BF16 normalized Q/K and V, activated gates, "
+                    "dense state, normalize_qk=False and auto_cp=False")
+        elif (H, Hg) not in SUPPORTED_HEAD_CONFIGS:
             raise ValueError(
                 f"FlashQLA does not support head configuration (H={H}, Hg={Hg})")
-        if q.size(-1) != DK or k.size(-1) != DK or v.size(-1) != DV:
+        elif q.size(-1) != DK or k.size(-1) != DK or v.size(-1) != DV:
             raise ValueError(
                 "FlashQLA requires q/k head_dim=128 and v head_dim=128, got "
                 f"q={q.size(-1)}, k={k.size(-1)}, v={v.size(-1)}")
@@ -466,6 +500,32 @@ def chunk_gated_delta_rule_fwd(
         raw_cu_seqlens = tuple(raw_cu_seqlens)
     raw_cu = _sanity.offsets(
         cu_seqlens, num_tokens, raw_cu_seqlens, reference=q)
+    if native64:
+        if not HAS_TC02_GDN64 or _cuda_device_properties(q.device.index)[:2] != (8, 9):
+            raise ValueError("GDN64 requires TC02 and a FlashQLA build with GDN64 support")
+        if cu_seqlens is not None:
+            if (cu_seqlens.shape != (2,) or cu_seqlens.dtype not in (torch.int32, torch.int64)
+                    or cu_seqlens.device not in (torch.device("cpu"), q.device)):
+                raise ValueError("GDN64 expects one int32/int64 sequence [0,T]")
+            if raw_cu is None:
+                raw_cu = _dense_offsets(cu_seqlens)
+        if raw_cu is not None and tuple(raw_cu) != (0, num_tokens):
+            raise ValueError("GDN64 requires one complete unpadded sequence [0,T]")
+        if final_state_dtype not in (None, torch.float32):
+            raise ValueError("GDN64 requires FP32 final state")
+        if initial_state is not None:
+            if (initial_state.shape != (1, 128, 64, 64) or
+                    initial_state.dtype != torch.float32 or not initial_state.is_contiguous()):
+                raise ValueError("GDN64 requires contiguous FP32 initial_state [1,128,64,64]")
+            initial_state.record_stream(torch.cuda.current_stream(q.device))
+        sums, a, o, ht = flashqla_cute._gdn64_fwd(
+            q, k, v, g, beta, initial_state, float(scale), output_final_state,
+            os.environ.get("PLA_FLASHQLA_TC02_FOLDED", "1") != "0")
+        if is_inference:
+            empty = o.new_empty(0)
+            return empty, empty, o, empty, empty
+        return sums, a, o, None, ht if output_final_state else None
+
     if cu_seqlens is None:
         raw_cu = (0, num_tokens)
         cu_seqlens = torch.tensor([0, num_tokens], dtype=torch.int32, device=q.device)

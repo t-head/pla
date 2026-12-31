@@ -48,10 +48,11 @@ The individual kernels it composes (``fused_fwd``, ``chunk_local_cumsum``,
 building blocks and live in :mod:`pla.prefill.flashqla.private`.
 """
 
-from .ops import chunk_gated_delta_rule_fwd, gdn_prefill_packed_qkv_fwd
+from .ops import HAS_TC02_GDN64, chunk_gated_delta_rule_fwd, gdn_prefill_packed_qkv_fwd
 from .private.metadata import prefill_graph_metadata
 
 __all__ = [
+    'HAS_TC02_GDN64',
     'chunk_gated_delta_rule_fwd',
     'gdn_prefill_packed_qkv_fwd',
     'prefill_graph_metadata',
