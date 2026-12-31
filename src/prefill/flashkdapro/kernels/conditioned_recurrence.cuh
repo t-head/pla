@@ -108,13 +108,13 @@ __global__ __launch_bounds__(128) void snapshot_kernel(
     }
     __syncthreads();
     if constexpr (LocalFP32 && !CountOnly) {
-        // Sparse heads retain the original half-warp preparation. Dense heads
-        // prepare their FP32 block operands in the parallel kernel instead.
+        // Prepare flagged tiles for local repair. The parallel kernel
+        // prepares all tiles of heads selected for block MMA.
         const int lane = tid & 31, warp = tid >> 5;
         const int bos = a.cu ? a.cu[seq] : 0;
         const int eos = a.cu ? a.cu[seq + 1] : a.tokens;
         if (eos - bos > KDA_DIRECT_MAX_TOKENS
-                && (!ParallelRepair || !dense_mma_repair(int64_t(eos) - bos, flagged))) {
+                && (!ParallelRepair || !use_mma_repair(a, int64_t(eos) - bos, flagged))) {
             for (int first = warp * 32; first < tile_count; first += 128) {
                 const int i = first + lane;
                 const int64_t index = int64_t(head) * total_tiles + tile_begin + i;
@@ -424,7 +424,8 @@ __global__ __launch_bounds__(128) void repair_kernel(
         const int eos = a.cu ? a.cu[seq + 1] : a.tokens;
         const int checkpoint = Track ? track_token(track, seq, eos - bos) : -1;
         if constexpr (Stripes == 0)
-            if (a.defer_repair && flags && dense_mma_repair(int64_t(eos) - bos, flags[sh])) continue;
+            if (a.deferred_repair != DeferredRepair::Disabled && flags &&
+                use_mma_repair(a, int64_t(eos) - bos, flags[sh])) continue;
         if (bos == eos) {
             copy_empty_values(a, seq, head, dv_group * 4, 4, threadIdx.x, 128, snapshot);
             if (a.value_flags && threadIdx.x == 0)
@@ -582,7 +583,7 @@ void launch_conditioned_repair(ConditionedArguments a, const int32_t* flags,
     if (a.heads == 4 && a.sequences >= 10 && a.sequences <= 16
         && a.tokens >= 1024 && a.tokens <= 2048 && a.cu && a.nonempty
         && a.state_fp32 && a.indices && flags && snapshot
-        && !a.value_guard && !a.defer_repair && !cache_short_tokens
+        && !a.value_guard && a.deferred_repair == DeferredRepair::Disabled && !cache_short_tokens
         && host_runtime::current_architecture() == host_runtime::PpuArchitecture::kTc02) {
         constexpr int Stripes = 4;
         conditioned::repair_kernel<false, false, false, false, false, Stripes>

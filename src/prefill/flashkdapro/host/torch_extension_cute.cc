@@ -1911,8 +1911,8 @@ void flashkda_fwd_impl(
             false, nullptr, true, nullptr, conditioned, has_state_in && state_is_fp32,
             /*repair_finite_inverse=*/true, /*repair_fp32_prefix=*/true);
         repair_flags = torch::empty({int64_t(N) * H}, q.options().dtype(torch::kInt32));
-        // Export chunk zero and scan flags once per request/head. FP32 repairs
-        // prepare only the flagged tiles, preserving the ordinary MMA workspace.
+        // Export chunk zero and scan flags once per request/head. Local repair
+        // prepares flagged tiles only. Block MMA prepares the entire head.
         flashkda::launch_conditioned_workspace_snapshot(
             *conditioned, ws.data_ptr(), total_tiles, repair_flags.data_ptr<int32_t>(), nullptr, stream, *track, true);
         int rows = 32;
@@ -2092,8 +2092,7 @@ void flashkda_fwd_impl(
         }
         repair_in_serial &= separate_outputs(/*allow_inplace_state=*/true);
     }
-    // Qualified long grids already amortize the extra launches. Dense risk
-    // must use the existing block repair instead of serializing whole heads.
+    // Only enable the block kernels when the grid amortizes their launches.
     const bool block_repair = conditioned && !conditioned->value_guard &&
         flashkda::conditioned_mma_enabled(*conditioned, repair_in_serial && long_serial_grid ? 0 : 2);
     // Serial value slices load their own initial rows before publishing them.
@@ -2111,7 +2110,10 @@ void flashkda_fwd_impl(
     if (repair_in_serial) kr_layout = flashkda::KrWorkspaceLayout::kRowMajorRaw;
     auto repair_args = conditioned ? *conditioned : flashkda::ConditionedArguments{};
     repair_args.nonempty = nonempty;
-    repair_args.defer_repair = block_repair;
+    if (block_repair) {
+        repair_args.deferred_repair = repair_in_serial ? flashkda::DeferredRepair::Local
+                                                       : flashkda::DeferredRepair::WholeHead;
+    }
     torch::Tensor prepared_keys, prepared_conditions;
     const int32_t* prepared_tile_prefix = nullptr;
     if (padded_raw) {
