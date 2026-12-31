@@ -14,7 +14,8 @@ import torch
 from . import _C
 
 __all__ = ["KDAReplayRecords", "KDAReplayCommitPlan", "KDAReplayCommitContext",
-           "kda_replay_verify"]
+           "kda_replay_verify", "kda_step_fold_verify", "kda_step_fold_commit",
+           "kda_step_fold_materialize"]
 
 
 @dataclass(frozen=True)
@@ -258,3 +259,140 @@ class KDAReplayCommitContext:
                   self._heads, self._slots, self._q, self._null, token_capacity,
                   self._key_dim, self._value_dim)
         return self.plan
+
+
+# --- K64 BF16/FP32 step-fold path (shared device kernel, TC02 only) ---------------
+# A parallel API to kda_replay_verify for DK64-DV128 dense speculative verify.
+# It uses D/K/log-gate records and a deferred commit (pending_lens) instead of
+# the raw rings / paged fp32 checkpoint above. Not a drop-in for kda_replay_verify.
+
+
+def kda_step_fold_verify(
+    *,
+    mixed_qkv: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    conv_weight: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    conv_state: torch.Tensor,
+    recurrent_state: torch.Tensor,
+    d_cache: torch.Tensor,
+    k_cache: torch.Tensor,
+    g_cache: torch.Tensor,
+    pending_lens: torch.Tensor,
+    intermediate_conv_window: torch.Tensor,
+    ssm_state_indices: torch.Tensor,
+    record_indices: torch.Tensor,
+    intermediate_state_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    lower_bound: float = -5.0,
+    onorm_gate: Optional[torch.Tensor] = None,
+    onorm_weight: Optional[torch.Tensor] = None,
+    onorm_eps: Optional[float] = None,
+    out: Optional[torch.Tensor] = None,
+    commit_indices: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Consume the previous accepted prefix and verify a dense window on TC02.
+
+    One layer, K=64, V=128, T=2..8. mixed_qkv is [B*T, H*256] in Q|K|V
+    order. Conv state is [slots, 3, H*256], window [scratch, T, 3, H*256].
+    Dense and overlapping sliding windows are supported. recurrent_state
+    selects BF16 or FP32 H [state_slots,H,128,64]. Both use FP32 projections
+    and BF16 activations and output. D, normalized K and log-gate are separate
+    contiguous FP32 [slots,H,L,128/64/64] buffers with 2*T <= L <= 32.
+    Reserve L >= 2*max(T) when changing window sizes. Preserve both halves
+    as one opaque window until Fold.
+
+    The default FP32 path does not repair severe cancellation or overflow.
+    Build with ``PLA_KDA_NATIVE_FP64_REPAIR=1`` for conditioning checks and
+    selective FP64 recomputation. Repaired records use the second half for
+    D/K low words and a tag. Consume pending records with the same build.
+
+    pending_lens is
+    int32 [slots,H], initially zero. Each live slot, record and scratch row is
+    unique within the batch. ssm_state_indices select H and record_indices
+    select the records, pending lengths and conv state. Negative slots denote
+    padding. cu_seqlens must describe equal-length windows.
+
+    To commit after sampling, supply a separate contiguous int32 [B] tensor
+    as commit_indices. VERIFY writes the record index for each live row and
+    -1 for each skipped row. Layers with identical mappings and pool sizes
+    can share this buffer. Pass it unchanged to kda_step_fold_commit and,
+    if materializing this batch, to kda_step_fold_materialize.
+
+    This updates H only for the previous prefix and overwrites the records.
+    Never feed the resulting records to the raw K/V replay API.
+    """
+    if mixed_qkv.ndim != 2 or recurrent_state.ndim != 4 or not mixed_qkv.shape[0]:
+        raise ValueError("expected a non-empty dense window and rank-4 state")
+    # The V projection is read in BF16 pairs.
+    if mixed_qkv.storage_offset() % 2 or mixed_qkv.stride(0) % 2:
+        raise ValueError("mixed_qkv needs a pair-aligned base and row stride")
+    rows = mixed_qkv.shape[0]
+    heads = recurrent_state.shape[1]
+    if out is None:
+        out = mixed_qkv.new_empty((1, rows, heads, 128))
+    if onorm_gate is not None:
+        onorm_gate = onorm_gate.view(rows, heads * 128)
+    _C.kda_step_fold_verify(
+        mixed_qkv, g.view(rows, heads * 64), beta.view(rows, heads),
+        conv_weight, A_log.view(-1), dt_bias.view(-1), conv_state, recurrent_state,
+        d_cache, k_cache, g_cache, pending_lens, intermediate_conv_window,
+        ssm_state_indices, record_indices, intermediate_state_indices, cu_seqlens, out,
+        float(lower_bound), onorm_gate, onorm_weight, onorm_eps, commit_indices,
+    )
+    return out
+
+
+def kda_step_fold_commit(
+    *,
+    pending_lens: torch.Tensor,
+    commit_indices: torch.Tensor,
+    accept_lens: torch.Tensor,
+    spec_len: int,
+) -> None:
+    """Publish accepted lengths once after sampling (deferred H fold).
+
+    Use the commit_indices output of VERIFY, never the raw record_indices.
+    pending_lens may cover one layer or all layers [layers,slots,heads].
+    accept_lens counts accepted positions including the bonus, in [0,spec_len].
+    H stays deferred until the next VERIFY or materialize. Before the next VERIFY,
+    callers must copy intermediate_conv_window[scratch, accept_len - 1] into
+    conv_state[record] for each live request with accept_len > 0, using VERIFY's
+    scratch/record mappings; zero acceptance leaves conv_state unchanged.
+    KDAReplayCommitContext is incompatible with these K64 states and records.
+    """
+    if not 2 <= spec_len <= 8:
+        raise ValueError("spec_len must be in [2, 8]")
+    _C.kda_step_fold_commit(pending_lens, commit_indices, accept_lens, spec_len)
+
+
+def kda_step_fold_materialize(
+    *,
+    recurrent_state: torch.Tensor,
+    d_cache: torch.Tensor,
+    k_cache: torch.Tensor,
+    g_cache: torch.Tensor,
+    pending_lens: torch.Tensor,
+    state_batch_indices: torch.Tensor,
+    commit_indices: Optional[torch.Tensor] = None,
+    export_record_indices: Optional[torch.Tensor] = None,
+) -> None:
+    """Consume pending lengths once before reading H outside VERIFY.
+
+    For the current batch, pair VERIFY's ssm_state_indices with its filtered
+    commit_indices. A skipped row can still have a valid raw record index.
+    For an independent export or copy, pass export_record_indices with the
+    caller's selected H slots. Each pair must belong to the same request.
+    A record can update multiple distinct checkpoint slots in one call.
+    Each destination must refer to just one record. Repeated pairs fold
+    only once. Pending counts are cleared after all selected slots update.
+    Both modes accept per-layer or all-layer buffers.
+    """
+    if (commit_indices is None) == (export_record_indices is None):
+        raise ValueError("pass exactly one of commit_indices or export_record_indices")
+    _C.kda_step_fold_materialize(
+        recurrent_state, d_cache, k_cache, g_cache, pending_lens, state_batch_indices,
+        commit_indices if commit_indices is not None else export_record_indices,
+    )

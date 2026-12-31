@@ -89,7 +89,8 @@ class ReplaySSMWrapperContractTests(unittest.TestCase):
         self.calls = []
         extension = SimpleNamespace(**{
             name: lambda *args, name=name: self.calls.append((name, args))
-            for name in ("verify_dspark", "fold_all_layers", "conv_window_scatter")})
+            for name in ("verify_dspark", "fold_all_layers", "conv_window_scatter",
+                         "kda_step_fold_commit", "kda_step_fold_materialize")})
         path = ROOT / "pla/decode/kda_replayssm_sglang/__init__.py"
         tree = ast.parse(path.read_text())
         functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
@@ -117,6 +118,34 @@ class ReplaySSMWrapperContractTests(unittest.TestCase):
                     self.assertIs(args[1].base, src)
                     self.assertEqual(args[0].shape[-2:],
                                      (256, 3) if 256 in shape else (3, 3))
+
+    def test_step_fold_rollback_requires_verify_scratch(self):
+        commit = self.namespace["kda_step_fold_commit"]
+        args = dict(pending_lens=object(), commit_indices=object(),
+                    accept_lens=object(), spec_len=4)
+        with self.assertRaisesRegex(ValueError, "intermediate_state_indices"):
+            commit(**args, conv_state=object(), intermediate_conv_window=object(),
+                   last_correct_step_indices=object())
+        self.assertEqual(self.calls, [])
+        commit(**args)
+        self.assertEqual([name for name, _ in self.calls], ["kda_step_fold_commit"])
+
+    def test_step_fold_materialize_requires_one_mapping(self):
+        materialize = self.namespace["kda_step_fold_materialize"]
+        args = dict(recurrent_state=object(), d_cache=object(), k_cache=object(),
+                    g_cache=object(), pending_lens=object(), state_batch_indices=object())
+        filtered, exported = [0, -1], [0, 3]
+        with self.assertRaises(TypeError):
+            materialize(**args, record_indices=exported)
+        with self.assertRaises(ValueError):
+            materialize(**args)
+        with self.assertRaises(ValueError):
+            materialize(**args, commit_indices=filtered, export_record_indices=exported)
+        self.assertEqual(self.calls, [])
+        materialize(**args, commit_indices=filtered)
+        materialize(**args, export_record_indices=exported)
+        self.assertIs(self.calls[0][1][-1], filtered)
+        self.assertIs(self.calls[1][1][-1], exported)
 
     def test_signature_and_prelaunch_errors(self):
         path = ROOT / "pla/decode/kda_replayssm_sglang/__init__.py"

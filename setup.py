@@ -298,7 +298,8 @@ for kda_namespace in ("pla.decode.kda_replayssm_sglang", "pla.decode.kda_replays
     kda_numerical_flags = ["-DPLA_KDA_NATIVE_FP64_REPAIR=" + kda_fp64_repair]
     shared_dir = os.path.join(here, "src", "decode", "kda_replayssm")
     kda_sources = [os.path.join(shared_dir, name) for name in
-                   ("kda_mtp_verify.cu", "kda_mtp_fold.cu")]
+                   ("kda_mtp_verify.cu", "kda_mtp_fold.cu",
+                    "kda_step_fold_host.cpp", "kda_step_fold_verify.cu")]
     if kda_namespace == "pla.decode.kda_replayssm_sglang":
         sglang_dir = os.path.join(here, "src", "decode", "kda_replayssm_sglang")
         kda_sources += [os.path.join(sglang_dir, name) for name in
@@ -312,7 +313,11 @@ for kda_namespace in ("pla.decode.kda_replayssm_sglang", "pla.decode.kda_replays
     extension = Extension(
             name=kda_namespace + '._C',
             sources=kda_sources,
-            depends=[os.path.join(here, "src", "pla_sdk_builtins.h")],
+            depends=[
+                os.path.join(here, "src", "pla_sdk_builtins.h"),
+                os.path.join(shared_dir, "kda_step_fold.h"),
+                os.path.join(shared_dir, "kda_mtp_abi.h"),
+            ],
             extra_compile_args={
                 'cxx': ['-O3'] + kda_numerical_flags,
                 'hgcc': [
@@ -345,6 +350,7 @@ for kda_namespace in ("pla.decode.kda_replayssm_sglang", "pla.decode.kda_replays
             extra_link_args=[],
         )
     extension.ppu_cuda_compat_headers = True
+    extension.ppu15_sources = [os.path.join(shared_dir, "kda_step_fold_verify.cu")]
     ext_modules.append(extension)
 
 

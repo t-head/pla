@@ -5289,18 +5289,20 @@ void launch_verify_native_typed(
         static_cast<BF16*>(rawv), static_cast<BF16*>(rawk), gate, beta,
         slots, slots, cu, H, Q, scale, lower_bound, strides, h0, native);
     };
-    if constexpr (kNativeNumericalProtection) {
-      issue(std::integral_constant<int, 4>{});
-    } else {
+    // A non-template if constexpr still instantiates T=1,2, whose shared
+    // reduction tables cannot hold the conditioning scratch.
+#if PLA_KDA_NATIVE_FP64_REPAIR
+    issue(std::integral_constant<int, 4>{});
+#else
 #define PLA_NATIVE_VERIFY_STEPS(S) case S: issue(std::integral_constant<int, S>{}); break
-      switch (Q) {
-        PLA_NATIVE_VERIFY_STEPS(1); PLA_NATIVE_VERIFY_STEPS(2);
-        PLA_NATIVE_VERIFY_STEPS(3); PLA_NATIVE_VERIFY_STEPS(4);
-        PLA_NATIVE_VERIFY_STEPS(5); PLA_NATIVE_VERIFY_STEPS(6);
-        PLA_NATIVE_VERIFY_STEPS(7); PLA_NATIVE_VERIFY_STEPS(8);
-      }
-#undef PLA_NATIVE_VERIFY_STEPS
+    switch (Q) {
+      PLA_NATIVE_VERIFY_STEPS(1); PLA_NATIVE_VERIFY_STEPS(2);
+      PLA_NATIVE_VERIFY_STEPS(3); PLA_NATIVE_VERIFY_STEPS(4);
+      PLA_NATIVE_VERIFY_STEPS(5); PLA_NATIVE_VERIFY_STEPS(6);
+      PLA_NATIVE_VERIFY_STEPS(7); PLA_NATIVE_VERIFY_STEPS(8);
     }
+#undef PLA_NATIVE_VERIFY_STEPS
+#endif
   } else {
     verify_kernel<1, Out::kPlain, true, float, DK><<<dim3(H, N, 1), THREADS, sizeof(Smem), stream>>>(
       static_cast<const BF16*>(x_q), static_cast<const BF16*>(x_k),

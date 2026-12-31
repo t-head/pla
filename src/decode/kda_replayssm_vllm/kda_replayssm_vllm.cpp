@@ -360,10 +360,15 @@ void commit(Tensor table, Tensor candidate, Tensor plan, Tensor sampled, Tensor 
 }
 }  // namespace
 
+// Shared K64 step-fold ops (src/decode/kda_replayssm/kda_step_fold_host.cpp),
+// also registered by the SGLang binding. Framework-agnostic verify/commit/flush.
+void register_kda_step_fold(pybind11::module_& m);
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   (void)pla::bypass::enabled();
   (void)pla::instrument::show_params();
   (void)perf_instrument();
+  register_kda_step_fold(m);
   m.def("verify", &verify);
   m.def("layer_descriptor", &layer_descriptor);
   m.def("commit", &commit);

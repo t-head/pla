@@ -36,9 +36,18 @@ from ..kda_replayssm_sglang import (
     _C,
     commit_kda_replayssm_after_verify,
     fused_kda_decode_mtp_dspark,
+    kda_step_fold_commit,
+    kda_step_fold_materialize,
+    kda_step_fold_verify,
 )
 
-__all__ = ["fused_kda_decode_mtp_dspark", "commit_kda_replayssm_after_verify"]
+__all__ = [
+    "fused_kda_decode_mtp_dspark",
+    "commit_kda_replayssm_after_verify",
+    "kda_step_fold_verify",
+    "kda_step_fold_commit",
+    "kda_step_fold_materialize",
+]
 
 # Legacy callers also import the extension directly by its old dotted name.
 sys.modules[f"{__name__}._C"] = _C
