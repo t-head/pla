@@ -337,15 +337,19 @@ __device__ __forceinline__ void repair_head(const B16* q, const B16* k, const B1
     }
     CUTE_UNROLL
     for (int d = 0; d < 4; ++d) {
-      CUTE_UNROLL
-      for (int i = 0; i < 8; ++i) h[d].x[i] *= gates.prefix[15];
+      // Keep the long-lived state out of the MMA accumulator. With
+      // repeated keys and unit decay, rounding H on both K steps of
+      // every tile introduces a systematic drift. Merge the tile once.
+      RepairFragment update{};
       CUTE_UNROLL
       for (int j = 0; j < 16; j += 8) {
         const auto* b = sk + (pair + j) * STR + d * 16 + row;
-        repair_mma(h[d], w.x + j / 2, fq::element_to_float<B16>(b[0]),
+        repair_mma(update, w.x + j / 2, fq::element_to_float<B16>(b[0]),
                    fq::element_to_float<B16>(b[STR]), fq::element_to_float<B16>(b[8]),
                    fq::element_to_float<B16>(b[STR + 8]));
       }
+      CUTE_UNROLL
+      for (int i = 0; i < 8; ++i) h[d].x[i] = fmaf(h[d].x[i], gates.prefix[15], update.x[i]);
     }
   }
   __syncthreads();

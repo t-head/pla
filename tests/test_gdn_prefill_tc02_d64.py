@@ -345,6 +345,28 @@ def test_gdn_d64_selective_repair(monkeypatch):
 
 
 @torch.inference_mode()
+def test_gdn_d64_repair_unit_decay():
+    _require_tc02()
+    rng = torch.Generator(device="cuda").manual_seed(115)
+    # Repeated unit-strength updates have no decay to hide cumulative
+    # rounding in components of the incoming state orthogonal to K.
+    state = ref_state = torch.randn(
+        1, H, D, D, device="cuda", generator=rng, dtype=torch.float32) * 0.1
+    base = _inputs(1, rng)[1]
+    for _ in range(2):
+        inputs = _inputs(4096, rng)
+        q, k, _, g, beta = inputs
+        k.copy_(base.expand_as(k))
+        q[:, :, :16].copy_(k[:, :, :16])
+        g.zero_()
+        beta.fill_(1.0)
+        out, state = _run(inputs, state)
+        ref_out, ref_state = _reference(inputs, ref_state)
+        assert _metrics(out, ref_out)["rel_l2"] < 0.0023
+        assert _metrics(state, ref_state)["rel_l2"] < 1e-5
+
+
+@torch.inference_mode()
 def test_gdn_d64_all_heads_repair_return_modes():
     _require_tc02()
     from pla.prefill.flashqla import chunk_gated_delta_rule_fwd
