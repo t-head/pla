@@ -712,4 +712,11 @@ __device__ __forceinline__ void folded_kkt_body(
          PLA_FLOATS2BF162_RN(hi.x, hi.y), PLA_FLOATS2BF162_RN(hi.z, hi.w)};
   }
 }
+#else
+// Register the same kernel in both images. Only TC02 dispatches it.
+template <int Groups, int StaticH = 0, int StaticHg = 0>
+__global__ void gdn_folded_grouped_kernel_gen(
+    const __ppu_bfloat16*, const __ppu_bfloat16*, const __ppu_bfloat16*,
+    const float*, const float*, __ppu_bfloat16*, const int*, const int*,
+    int, int, float, int, int) {}
 #endif  // FLASHQLA_ARCH_150

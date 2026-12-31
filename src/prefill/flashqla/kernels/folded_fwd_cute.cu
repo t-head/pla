@@ -3010,10 +3010,6 @@ template <int Groups>
 __global__ void gdn_folded_kkt_bf16_kernel_gen(
     FoldE *, const FoldE *, const float *, const int *, const int *,
     int, int, int, int) {}
-template <int Groups, int StaticH = 0, int StaticHg = 0>
-__global__ void gdn_folded_grouped_kernel_gen(
-    const FoldE *, const FoldE *, const FoldE *, const float *, const float *,
-    FoldE *, const int *, const int *, int, int, float, int, int) {}
 __global__ void gdn_folded_bf16_coefficients_g2_kernel(
     const FoldE *, const FoldE *, const float *, const float *, FoldE *,
     const int *, const int *, int, int, float, int, int) {}

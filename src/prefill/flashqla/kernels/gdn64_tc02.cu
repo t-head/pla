@@ -101,14 +101,6 @@ __global__ __launch_bounds__(128, 6) void gdn64_kkt(
 #endif
 }
 
-#if !defined(FLASHQLA_ARCH_150)
-// Preserve registration in the TC01 image. The host admits TC02 only.
-template <int Groups, int StaticH, int StaticHg>
-__global__ void gdn_folded_grouped_kernel_gen(
-    const B16*, const B16*, const B16*, const float*, const float*, B16*,
-    const int*, const int*, int, int, float, int, int) {}
-#endif
-
 __global__ __launch_bounds__(128, 4) void gdn64_folded_fwd(
     B16* o, const B16* q, const B16* k, const B16* v, const B16* a,
     const float* beta, const float* g, const float* h0, float* ht_out,
