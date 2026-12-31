@@ -353,6 +353,24 @@ __device__ __forceinline__ int64_t folded_g_offset(int begin, int head,
   return (int64_t)tokens * heads * (FF_DK + FF_CS) + ((int64_t)head * tokens + begin) * 2;
 }
 
+// Each lane owns one D64 key. A stable partition puts repaired keys first
+// without a separate compaction kernel or a host read. Invert the rank
+// with a second ballot so every warp in this CTA chooses the same key.
+__device__ __forceinline__ int d64_key_for_slot(int slot, const int *flags, bool &repair,
+                                                bool forward = false) {
+  const int lane = threadIdx.x % 32;
+  const bool hit = flags[lane] != 0;
+  const unsigned bits = __ballot_sync(0xffffffffu, hit);
+  const int count = __popc(bits);
+  const int before = __popc(bits & ((1u << lane) - 1));
+  const int rank = hit ? before : count + lane - before;
+  // On TC02 a lone group of four long-lived FP32 CTAs finishes sooner
+  // in the middle of the forward grid. The coefficient grids stay dense.
+  if (forward && count == 1) slot ^= 16;
+  repair = slot < count;
+  return __ffs(__ballot_sync(0xffffffffu, rank == slot)) - 1;
+}
+
 template <int Groups, int StaticH = 0, int StaticHg = 0>
 __global__ void __launch_bounds__(128 * Groups, 2)
 gdn_folded_grouped_kernel_gen(
@@ -366,17 +384,22 @@ gdn_folded_grouped_kernel_gen(
   const int ratio = H / Hg;
   const int tiles = ratio / Groups;
   const int tasks_per_chunk = Hg * tiles;
+  // For D64 keep CTAs for the same key together. Visit keys in reverse
+  // order here and forward order in the subsequent FP32 producer.
   const int task = blockIdx.x;
-  const int chunk = task / tasks_per_chunk;
+  const int chunk = task / (D == 64 ? tiles : tasks_per_chunk);
   if (chunk >= count)
     return;
-  const int rem = task - chunk * tasks_per_chunk;
-  const int key_head = rem / tiles;
-  const int tile_idx = rem - key_head * tiles;
-  // Dense D64 has implicit offsets. Its per-key mask selects the FP32
-  // producer instead of writing coefficients that will never be read.
+  const int rem = D == 64 ? task % tiles : task - chunk * tasks_per_chunk;
+  int key_head, tile_idx;
   if constexpr (D == 64) {
-    if (cu_or_repair[key_head]) return;
+    bool repair;
+    key_head = d64_key_for_slot(Hg - 1 - int(blockIdx.y), cu_or_repair, repair);
+    if (repair) return;
+    tile_idx = rem;
+  } else {
+    key_head = rem / tiles;
+    tile_idx = rem - key_head * tiles;
   }
   const int* cu = cu_or_repair;
   const int seq = chunks ? chunks[chunk * 2] : 0;
@@ -583,7 +606,35 @@ __device__ __forceinline__ void kkt_block16_gemm(const float *a, const float *b,
   __syncwarp();
 }
 
-template <int Groups>
+// Compute A1 * (diag(beta1) * Gram10) directly. The two K=8 steps
+// use the same reduction order as kkt_block16_gemm. Each lane supplies
+// two rows from each half of the B fragment, with beta in lanes 16..31.
+__device__ __forceinline__ void kkt_scaled_cross_d64(
+    const float *a1, const float *gram, float beta, float *out, int lane) {
+  constexpr int C = 32, LD = 20;
+  const int m = lane / 4, n = lane % 4;
+  float acc[8] = {};
+  CUTE_UNROLL
+  for (int offset = 0; offset < 16; offset += 8) {
+    const int k = offset + n;
+    const float lo = __shfl_sync(0xffffffffu, beta, 16 + k);
+    const float hi = __shfl_sync(0xffffffffu, beta, 20 + k);
+    cute::PPU0015_16x16x8_F32F32F32F32_TN::fma(
+        acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7],
+        __float_as_uint(a1[m * LD + k]), __float_as_uint(a1[(m + 8) * LD + k]),
+        __float_as_uint(a1[m * LD + k + 4]), __float_as_uint(a1[(m + 8) * LD + k + 4]),
+        __float_as_uint(gram[(k + 16) * C + m] * lo), __float_as_uint(gram[(k + 20) * C + m] * hi),
+        __float_as_uint(gram[(k + 16) * C + m + 8] * lo),
+        __float_as_uint(gram[(k + 20) * C + m + 8] * hi),
+        acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7]);
+  }
+  CUTE_UNROLL
+  for (int i = 0; i < 8; ++i)
+    out[(m + 8 * ((i / 2) % 2)) * LD + 2 * n + i % 2 + 8 * (i / 4)] = acc[i];
+  __syncwarp();
+}
+
+template <int Groups, bool FullTiles = false>
 __device__ __forceinline__ void folded_kkt_body(
     __ppu_bfloat16 *output, const __ppu_bfloat16 *k,
     const float *beta, const int *cu, const int *chunks,
@@ -604,7 +655,7 @@ __device__ __forceinline__ void folded_kkt_body(
   const int seq = chunks ? chunks[2 * chunk] : 0;
   const int ci = chunks ? chunks[2 * chunk + 1] : chunk;
   const int begin = D == 64 ? ci * C : cu[seq] + ci * C;
-  const int actual = min(C, (D == 64 ? tokens : cu[seq + 1]) - begin);
+  const int actual = FullTiles ? C : min(C, (D == 64 ? tokens : cu[seq + 1]) - begin);
   if (actual <= 0)
     return;
   const int tx = threadIdx.x, warp = tx / 32, lane = tx % 32;
@@ -660,9 +711,6 @@ __device__ __forceinline__ void folded_kkt_body(
   float *cross = a1 + 16 * LD;
   const int half = lane / 16, col = lane % 16;
   float *diagonal = half ? a1 : a0;
-  diagonal[col * LD + 16] =
-      D == 64 ? early_beta : (lane < actual ? beta[(int64_t)(begin + lane) * heads + head] : 0.f);
-  __syncwarp();
   if constexpr (D == 64) {
     // Keep one partial sum per remaining row in registers. Resolving the
     // column at compile time avoids dynamic indexing into a 16-float array.
@@ -680,6 +728,9 @@ __device__ __forceinline__ void folded_kkt_body(
         sums[j] = fmaf(gram[(half * 16 + j) * C + half * 16 + row], x, sums[j]);
     });
   } else {
+    diagonal[col * LD + 16] =
+        lane < actual ? beta[(int64_t)(begin + lane) * heads + head] : 0.f;
+    __syncwarp();
     float column[16];
     CUTE_UNROLL
     for (int i = 0; i < 16; ++i)
@@ -697,17 +748,48 @@ __device__ __forceinline__ void folded_kkt_body(
   }
   __syncwarp();
   if (actual > 16) {
-    for (int i = lane; i < 256; i += 32) {
-      const int row = i / 16, c = i % 16;
-      cross[row * LD + c] = gram[(row + 16) * C + c] * a1[row * LD + 16];
+    if constexpr (D == 64) {
+      kkt_scaled_cross_d64(a1, gram, early_beta, cross, lane);
+    } else {
+      for (int i = lane; i < 256; i += 32) {
+        const int row = i / 16, c = i % 16;
+        cross[row * LD + c] = gram[(row + 16) * C + c] * a1[row * LD + 16];
+      }
+      __syncwarp();
+      kkt_block16_gemm(a1, cross, cross, lane);
     }
-    __syncwarp();
-    kkt_block16_gemm(a1, cross, cross, lane);
     kkt_block16_gemm(cross, a0, cross, lane);
   }
   struct alignas(16) Bf16x8 {
     __ppu_bfloat162 a, b, c, d;
   };
+  // For complete D64 tiles each warp writes one quadrant at a time.
+  // Source selection, sign and zero fill are constant for the warp.
+  if constexpr (FullTiles) {
+    static_assert(!FullTiles || D == 64);
+    CUTE_UNROLL
+    for (int i = 0; i < 4; ++i) {
+      const int row = (i / 2) * 16 + lane / 2;
+      const int c8 = (i % 2) * 16 + (lane % 2) * 8;
+      float4 lo{}, hi{};
+      if (i != 1) {
+        const float *src = (i == 0 ? a0 : (i == 2 ? cross : a1))
+                         + (lane / 2) * LD + (lane % 2) * 8;
+        const auto *v = reinterpret_cast<const float4 *>(src);
+        lo = v[0];
+        hi = v[1];
+        if (i == 2) {
+          lo = {-lo.x, -lo.y, -lo.z, -lo.w};
+          hi = {-hi.x, -hi.y, -hi.z, -hi.w};
+        }
+      }
+      const int64_t offset = ((int64_t)(begin + row) * heads + head) * C + c8;
+      *reinterpret_cast<Bf16x8 *>(output + offset) =
+          {PLA_FLOATS2BF162_RN(lo.x, lo.y), PLA_FLOATS2BF162_RN(lo.z, lo.w),
+           PLA_FLOATS2BF162_RN(hi.x, hi.y), PLA_FLOATS2BF162_RN(hi.z, hi.w)};
+    }
+    return;
+  }
   for (int vec = lane; vec < actual * (C / 8); vec += 32) {
     const int row = vec / (C / 8), c8 = 8 * (vec % (C / 8));
     if (begin + row >= tokens)

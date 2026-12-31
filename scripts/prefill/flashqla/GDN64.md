@@ -50,10 +50,20 @@ The public gate prefix sums and ungated A still use the original 32-row
 tiles. The D64 solves accumulate each dot product in ascending column
 order. Two warps share a Gram tile and a QK tile. Each half-warp forms
 both gated matrices for one V head using the same decay product.
-The forward reads K in both orientations from one swizzled shared tile.
-It accumulates four independent FP32 state increments before merging each
-with the carried state in a single FMA. Keep this final FMA separate from
+The two coefficient kernels and the folded forward map grid slots to
+keys with a warp ballot and a prefix population count. This keeps the
+work grouped even for scattered marks. It does not change the order of
+the returned heads. Each warp reads all 32 flags after KKT completes.
+
+The folded forward prefetches two consecutive 16-row tiles at once.
+The FP32 coefficients share a 128-byte row with even and odd columns
+packed separately within each group of eight. The swizzled 16-bit loads
+move both halves of each FP32 bit pattern without rounding. K is read in
+both orientations from one shared tile. The recurrence still advances
+in 16-row steps, with four independent FP32 increments merged into the
+carried state by a final FMA per element. Keep this FMA separate from
 the matrix products to limit drift on long sequences without decay.
+The non-folded path stages one tile at a time to respect window bounds.
 
 Run from a checkout matching the installed binary.
 

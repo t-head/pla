@@ -26,6 +26,7 @@ using B16 = __ppu_bfloat16;
 
 // A CTA scans 32 consecutive tokens across all heads, so each load/store
 // instruction covers consecutive heads. The last tile never reads padding.
+template <bool FullTiles>
 __global__ void gdn64_gate_scan(const float* g, float* sums, int tokens, int* parallel) {
   if (blockIdx.x == 0 && threadIdx.x < kKeyHeads) parallel[threadIdx.x] = 0;
   const int start = blockIdx.x * FF_CS;
@@ -34,12 +35,12 @@ __global__ void gdn64_gate_scan(const float* g, float* sums, int tokens, int* pa
 #pragma unroll
   for (int i = 0; i < FF_CS; ++i) {
     const int64_t idx = int64_t(start + i) * kHeads + threadIdx.x;
-    rows[i] = start + i < tokens ? g[idx] : 0.0f;
+    rows[i] = FullTiles || start + i < tokens ? g[idx] : 0.0f;
   }
   float acc = 0.0f;
 #pragma unroll
   for (int i = 0; i < FF_CS; ++i) {
-    if (start + i < tokens) {
+    if (FullTiles || start + i < tokens) {
       const int64_t idx = int64_t(start + i) * kHeads + threadIdx.x;
       acc += rows[i];
       sums[idx] = acc;
@@ -95,10 +96,12 @@ __global__ void __launch_bounds__(FF_WG, 4)
 #endif
 }
 
+template <bool FullTiles>
 __global__ __launch_bounds__(128, 6) void gdn64_kkt(B16* a, const B16* k, const float* beta,
                                                     int chunks, int tokens, int* parallel) {
 #if defined(FLASHQLA_ARCH_150)
-  folded_kkt_body<4>(a, k, beta, nullptr, nullptr, chunks, tokens, kHeads, kKeyHeads, parallel);
+  folded_kkt_body<4, FullTiles>(a, k, beta, nullptr, nullptr, chunks, tokens, kHeads, kKeyHeads,
+                                parallel);
 #endif
 }
 
@@ -120,7 +123,9 @@ __device__ __forceinline__ void repair_load(B16* dst, const B16* src, int rows,
 // D64 repair. Use FP32 TC02 throughout, including both triangular factors.
 // Each warp keeps 16 rows of H^T (16 V columns x 64 K channels) resident.
 struct alignas(16) RepairTile {
-  float ag[16][16], pg[16][16];
+  // Place Ag and Pg side by side in each 128-byte row for one AIU copy.
+  // The B16 swizzled loads below treat a pair of halfwords as one FP32.
+  float agpg[16][32];
 };
 struct alignas(16) DecayTile {
   float prefix[16], suffix[16];
@@ -167,8 +172,11 @@ __global__ __launch_bounds__(64, 12) void gdn64_repair_prepare(
     const B16* q, const B16* k, const float* g, const float* beta, const int* flags, int tokens,
     int tiles, RepairTile* work, DecayTile* decays, int decay_stride) {
 #if defined(FLASHQLA_ARCH_150)
-  const int kh = blockIdx.x % kKeyHeads;
-  if (!flags[kh]) return;
+  // Schedule consecutive tiles of the same key together so active CTAs
+  // are not interspersed with CTAs that immediately exit.
+  bool repair;
+  const int kh = d64_key_for_slot(blockIdx.y, flags, repair);
+  if (!repair) return;
   const int tx = threadIdx.x, warp = tx / 32, lane = tx % 32;
   const int vh = tx / 16;
   const int head = kh * 4 + vh;
@@ -177,7 +185,7 @@ __global__ __launch_bounds__(64, 12) void gdn64_repair_prepare(
   __shared__ __align__(16) B16 raw[2][16 * 72];
   work += int64_t(head) * tiles;
   decays += int64_t(head) * tiles * decay_stride;
-  for (int tile = blockIdx.x / kKeyHeads; tile < tiles; tile += gridDim.x / kKeyHeads) {
+  for (int tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
     const int t = tile * 16;
     auto* dst = work + tile;
     auto* gates_out = decays + tile;
@@ -211,6 +219,10 @@ __global__ __launch_bounds__(64, 12) void gdn64_repair_prepare(
     }
     __syncthreads();
     const int c = lane % 16;
+    // Each 8-column group stores even columns followed by odd columns.
+    // A single matrix load then gives the lane its adjacent FP32 pair
+    // for both rows without changing the MMA reduction order.
+    const int packed_col = (c & 8) + (c & 7) / 2 + 4 * (c % 2);
     // Solve (I + diag(beta) tril(K K^T, -1)) X = diag(beta).
     // A causal row i, column c is gated by prod(exp(g[c+1:i+1])).
     // Form products directly, without ratios that can divide by zero.
@@ -222,11 +234,11 @@ __global__ __launch_bounds__(64, 12) void gdn64_repair_prepare(
       constexpr int i = decltype(I)::value;
       if (i > c) decay *= gates[vh][i];
       if (i <= c) pre *= gates[vh][i];
-      dst->pg[i][c] = i < c ? 0.f : qk[i][c] * decay;
+      dst->agpg[i][16 + packed_col] = i < c ? 0.f : qk[i][c] * decay;
       const float value = i == c ? bets[vh][i] : (i < c ? 0.f : -bets[vh][i] * sums[i]);
       CUTE_UNROLL
       for (int j = i + 1; j < 16; ++j) sums[j] = fmaf(gram[j][i], value, sums[j]);
-      dst->ag[i][c] = value * decay;
+      dst->agpg[i][packed_col] = value * decay;
     });
     gates_out->suffix[c] = decay;
     gates_out->prefix[c] = pre;
@@ -236,11 +248,12 @@ __global__ __launch_bounds__(64, 12) void gdn64_repair_prepare(
 }
 
 #if defined(FLASHQLA_ARCH_150)
-// Stage one swizzled 16x64 BF16 tile. The same K tile feeds both the
-// incoming-state projection and the transposed state update.
+// Two adjacent tiles can share an AIU issue and one barrier. The
+// recurrence still advances by 16 rows and uses K in both orientations.
+template <int Batch>
 __device__ __forceinline__ void repair_stage(B16* dst, const B16* src, int stride, int rows) {
-  using Copy = flashqla::PpuAiuLoad<16 * 64 * 16, typename fq::ElementTraits<B16>::CuteType, false,
-                                    16, 64, true>;
+  using Copy = flashqla::PpuAiuLoad<Batch * 16 * 64 * 16, typename fq::ElementTraits<B16>::CuteType,
+                                    false, Batch * 16, 64, true>;
   cute::AiuDesc desc;
   desc.init(reinterpret_cast<const uint8_t*>(src), rows, 64, stride);
   auto addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
@@ -253,26 +266,29 @@ template <bool Transpose, bool Swap = true>
 __device__ __forceinline__ void repair_read(uint32_t (&out)[4], const B16* p, int d) {
   using Load = cute::PPU0015_TSM_LD_SWZL<typename fq::ElementTraits<B16>::CuteType, 16, 64, Swap,
                                          Transpose, 1>;
-  auto* addr = reinterpret_cast<void*>(fq::ff_swzl_read_base<B16>(p));
-  if constexpr (Transpose)
-    Load::copy(reinterpret_cast<int*>(out), addr, 0, d * 16);
-  else
-    Load::copy(reinterpret_cast<int*>(out), addr, d * 16, 0);
+  // The TC02 atom takes a shared address in 16-byte units. Each
+  // horizontal fragment advances by 16 BF16 values, i.e. two units.
+  const unsigned base = static_cast<unsigned>(__cvta_generic_to_shared(p)) / 16;
+  cute::PPU0015_TSM_LD_SWZL_IMPL<typename fq::ElementTraits<B16>::CuteType, Transpose>{}(
+      reinterpret_cast<int*>(out), base + 2 * d, Load::lbo, Load::sbo, Load::swzl_mode);
 }
 #endif
 
+template <int Batch>
 struct alignas(16) RepairSmem {
-  B16 sq2[2][16 * 64], sk2[2][16 * 64], sv2[2][16 * 64], so[2][16 * 72];
-  RepairTile sf[2];
-  DecayTile sg[2];
+  static constexpr int Slots = 2 * Batch;
+  B16 sq2[Slots][16 * 64], sk2[Slots][16 * 64], sv2[Slots][16 * 64], so[Slots][16 * 72];
+  RepairTile sf[Slots];
+  DecayTile sg[Slots];
 };
 
+template <int Batch>
 __device__ __forceinline__ void repair_head(const B16* q, const B16* k, const B16* v,
                                             const float* h0, B16* o, float* ht, int tokens,
                                             int tiles, float scale, const RepairTile* work,
-                                            const DecayTile* decays, int decay_stride) {
+                                            const DecayTile* decays, int decay_stride, int head) {
 #if defined(FLASHQLA_ARCH_150)
-  const int head = blockIdx.x, kh = head / 4;
+  const int kh = head / 4;
   const int lane = threadIdx.x % 32;
   const int row = lane / 4, pair = 2 * (lane % 4);
   const int dv = 16 * (threadIdx.x / 32);
@@ -285,127 +301,139 @@ __device__ __forceinline__ void repair_head(const B16* q, const B16* k, const B1
       h[d].x[i] = h0 ? h0[(head * 64 + kv) * 64 + vv] : 0.f;
     }
   }
+  static_assert(Batch == 1 || Batch == 2);
+  constexpr int Slots = RepairSmem<Batch>::Slots;
   constexpr int STR = 72;
   const int tid = threadIdx.x;
   extern __shared__ char smem[];
-  auto& [sq2, sk2, sv2, so, sf, sg] = *reinterpret_cast<RepairSmem*>(smem);
+  auto& [sq2, sk2, sv2, so, sf, sg] = *reinterpret_cast<RepairSmem<Batch>*>(smem);
   auto issue = [&](int tile) {
-    const int slot = tile & 1;
+    const int slot = tile % Slots;
     const int64_t idx = (int64_t(tile) * 16 * kKeyHeads + kh) * 64;
     const int64_t vi = (int64_t(tile) * 16 * kHeads + head) * 64;
-    const int rows = min(16, tokens - 16 * tile);
-    if (tid == 0) repair_stage(sq2[slot], q + idx, kKeyHeads * 64, rows);
-    if (tid == 32) repair_stage(sk2[slot], k + idx, kKeyHeads * 64, rows);
-    if (tid == 64) repair_stage(sv2[slot], v + vi, kHeads * 64, rows);
+    const int rows = Batch == 2 ? 32 : min(16, tokens - 16 * tile);
+    if (tid == 0) repair_stage<Batch>(sq2[slot], q + idx, kKeyHeads * 64, rows);
+    if (tid == 32) repair_stage<Batch>(sk2[slot], k + idx, kKeyHeads * 64, rows);
+    if (tid == 64) repair_stage<Batch>(sv2[slot], v + vi, kHeads * 64, rows);
     // AIU copies the FP32 payloads as 128-byte rows.
     if (tid == 96) {
-      ff_aiu_load_2d_b16(&sf[slot], work + int64_t(head) * tiles + tile, 64, 16, 128);
-      ff_aiu_load_2d_b16(&sg[slot], decays + int64_t(head) * tiles * decay_stride + tile, 64, 1,
+      repair_stage<Batch>(reinterpret_cast<B16*>(&sf[slot]),
+                          reinterpret_cast<const B16*>(work + int64_t(head) * tiles + tile), 64,
+                          16 * Batch);
+      ff_aiu_load_2d_b16(&sg[slot], decays + int64_t(head) * tiles * decay_stride + tile, 64, Batch,
                          128);
     }
     ff_aiu_commit();
   };
   issue(0);
   const int vr = tid / 8, vc = tid % 8 * 8;
-  for (int tile = 0; tile < tiles; ++tile) {
-    const int t = 16 * tile;
-    const auto& f = sf[tile & 1];
-    const auto& gates = sg[tile & 1];
-    auto* sq = sq2[tile & 1];
-    auto* sk = sk2[tile & 1];
-    auto* sv = sv2[tile & 1];
-    const int64_t vi = (int64_t(t + vr) * kHeads + head) * 64 + vc;
+  auto drain = [&](int first) {
+    CUTE_UNROLL
+    for (int i = 0; i < Batch; ++i) {
+      const int tile = first + i;
+      const int token = tile * 16 + vr;
+      if (Batch == 2 || token < tokens) {
+        const int64_t vi = (int64_t(token) * kHeads + head) * 64 + vc;
+        *reinterpret_cast<uint4*>(o + vi) =
+            *reinterpret_cast<const uint4*>(so[tile % Slots] + vr * STR + vc);
+      }
+    }
+  };
+  // The folded dispatch has complete 32-row batches. A partial last
+  // tile can occur only in the single-tile, bounded-window path.
+  for (int first = 0; first < tiles; first += Batch) {
     ff_aiu_wait_group<0>();
     __syncthreads();
-    if (tile + 1 < tiles) issue(tile + 1);
-    // The input barrier also makes the preceding output tile visible.
-    // Drain it now, before this slot is reused in the next iteration.
-    if (tile != 0) {
-      *reinterpret_cast<uint4*>(o + (vi - 16 * kHeads * 64)) =
-          *reinterpret_cast<const uint4*>(so[(tile - 1) & 1] + vr * STR + vc);
-    }
-    // Project the incoming FP32 state onto the keys and queries.
-    uint32_t vrg[4];
-    repair_read<true, false>(vrg, sv, dv / 16);
-    const float2 p0 = *reinterpret_cast<const float2*>(gates.prefix + pair);
-    const float2 p1 = *reinterpret_cast<const float2*>(gates.prefix + pair + 8);
-    RepairFragment u{}, y{};
+    if (first + Batch < tiles) issue(first + Batch);
+    // The input barrier also publishes the preceding batch of outputs.
+    if (first) drain(first - Batch);
     CUTE_UNROLL
-    for (int d = 0; d < 4; ++d) {
-      uint32_t ka[4], qa[4];
-      repair_read<false>(ka, sk, d);
-      repair_read<false>(qa, sq, d);
-      CUTE_UNROLL
-      for (int j = 0; j < 2; ++j) {
-        auto kl = repair_unpack(ka[j]), ku = repair_unpack(ka[j + 2]);
-        auto ql = repair_unpack(qa[j]), qu = repair_unpack(qa[j + 2]);
-        repair_mma(u, h[d].x + 4 * j, kl.x, kl.y, ku.x, ku.y);
-        repair_mma(y, h[d].x + 4 * j, ql.x, ql.y, qu.x, qu.y);
-      }
-    }
-    CUTE_UNROLL
-    for (int i = 0; i < 8; ++i) {
-      const float2 p = i < 4 ? p0 : p1;
-      const float prefix = i % 2 ? p.y : p.x;
-      const float2 values = repair_unpack(vrg[i / 2]);
-      u.x[i] = (i % 2 ? values.y : values.x) - u.x[i] * prefix;
-      y.x[i] *= prefix;
-    }
-    // W^T = (V^T - H^T K^T diag(prefix)) Ag^T. Reuse W for both
-    // the causal output and the K^T diag(suffix) W state update.
-    RepairFragment w{};
-    CUTE_UNROLL
-    for (int j = 0; j < 16; j += 8) {
-      const int b = pair + j;
-      const auto l = *reinterpret_cast<const float2*>(&f.ag[row][b]);
-      const auto hi = *reinterpret_cast<const float2*>(&f.ag[row + 8][b]);
-      repair_mma(w, u.x + j / 2, l.x, l.y, hi.x, hi.y);
-    }
-    CUTE_UNROLL
-    for (int j = 0; j < 16; j += 8) {
-      const int b = pair + j;
-      const auto l = *reinterpret_cast<const float2*>(&f.pg[row][b]);
-      const auto hi = *reinterpret_cast<const float2*>(&f.pg[row + 8][b]);
-      repair_mma(y, w.x + j / 2, l.x, l.y, hi.x, hi.y);
-    }
-    const float2 lo = *reinterpret_cast<const float2*>(gates.suffix + pair);
-    const float2 hi = *reinterpret_cast<const float2*>(gates.suffix + pair + 8);
-    CUTE_UNROLL
-    for (int i = 0; i < 8; ++i) {
-      const float2 s = i < 4 ? lo : hi;
-      w.x[i] *= i % 2 ? s.y : s.x;
-    }
-    // Interleave the four independent updates. Complete both K=8 steps
-    // before folding in the incoming state with a single FP32 FMA.
-    RepairFragment updates[4]{};
-    uint32_t ktr[4][4];
-    CUTE_UNROLL
-    for (int d = 0; d < 4; ++d) repair_read<true>(ktr[d], sk, d);
-    CUTE_UNROLL
-    for (int j = 0; j < 2; ++j) {
+    for (int i = 0; i < Batch; ++i) {
+      const int slot = (first + i) % Slots;
+      const B16* f = reinterpret_cast<const B16*>(&sf[slot]);
+      const auto& gates = sg[slot];
+      auto* sq = sq2[slot];
+      auto* sk = sk2[slot];
+      auto* sv = sv2[slot];
+      // Project the incoming FP32 state onto the keys and queries.
+      uint32_t vrg[4];
+      repair_read<true, false>(vrg, sv, dv / 16);
+      const float2 p0 = *reinterpret_cast<const float2*>(gates.prefix + pair);
+      const float2 p1 = *reinterpret_cast<const float2*>(gates.prefix + pair + 8);
+      RepairFragment u{}, y{};
       CUTE_UNROLL
       for (int d = 0; d < 4; ++d) {
-        const auto lower = repair_unpack(ktr[d][j]), upper = repair_unpack(ktr[d][j + 2]);
-        repair_mma(updates[d], w.x + j * 4, lower.x, lower.y, upper.x, upper.y);
+        uint32_t ka[4], qa[4];
+        repair_read<false>(ka, sk, d);
+        repair_read<false>(qa, sq, d);
+        CUTE_UNROLL
+        for (int j = 0; j < 2; ++j) {
+          auto kl = repair_unpack(ka[j]), ku = repair_unpack(ka[j + 2]);
+          auto ql = repair_unpack(qa[j]), qu = repair_unpack(qa[j + 2]);
+          repair_mma(u, h[d].x + 4 * j, kl.x, kl.y, ku.x, ku.y);
+          repair_mma(y, h[d].x + 4 * j, ql.x, ql.y, qu.x, qu.y);
+        }
       }
-    }
-    CUTE_UNROLL
-    for (int d = 0; d < 4; d++) {
       CUTE_UNROLL
-      for (int i = 0; i < 8; ++i) h[d].x[i] = fmaf(h[d].x[i], gates.prefix[15], updates[d].x[i]);
-    }
-    CUTE_UNROLL
-    for (int i = 0; i < 8; ++i) {
-      const int tok = pair + i % 2 + 8 * (i / 4), vv = dv + row + 8 * ((i / 2) % 2);
-      so[tile & 1][tok * STR + vv] = fq::float_to_element<B16>(y.x[i] * scale);
+      for (int i = 0; i < 8; ++i) {
+        const float2 p = i < 4 ? p0 : p1;
+        const float prefix = i % 2 ? p.y : p.x;
+        const float2 values = repair_unpack(vrg[i / 2]);
+        u.x[i] = (i % 2 ? values.y : values.x) - u.x[i] * prefix;
+        y.x[i] *= prefix;
+      }
+      // W^T = (V^T - H^T K^T diag(prefix)) Ag^T. Reuse W for both
+      // the causal output and the K^T diag(suffix) W state update.
+      RepairFragment w{};
+      CUTE_UNROLL
+      for (int j = 0; j < 2; ++j) {
+        uint32_t a[4];
+        repair_read<false>(a, f, j);
+        repair_mma(w, u.x + 4 * j, __uint_as_float(a[0]), __uint_as_float(a[1]),
+                   __uint_as_float(a[2]), __uint_as_float(a[3]));
+      }
+      CUTE_UNROLL
+      for (int j = 0; j < 2; ++j) {
+        uint32_t p[4];
+        repair_read<false>(p, f, 2 + j);
+        repair_mma(y, w.x + 4 * j, __uint_as_float(p[0]), __uint_as_float(p[1]),
+                   __uint_as_float(p[2]), __uint_as_float(p[3]));
+      }
+      const float2 lo = *reinterpret_cast<const float2*>(gates.suffix + pair);
+      const float2 hi = *reinterpret_cast<const float2*>(gates.suffix + pair + 8);
+      CUTE_UNROLL
+      for (int i = 0; i < 8; ++i) {
+        const float2 s = i < 4 ? lo : hi;
+        w.x[i] *= i % 2 ? s.y : s.x;
+      }
+      // Interleave the four independent updates. Complete both K=8 steps
+      // before folding in the incoming state with a single FP32 FMA.
+      RepairFragment updates[4]{};
+      uint32_t ktr[4][4];
+      CUTE_UNROLL
+      for (int d = 0; d < 4; ++d) repair_read<true>(ktr[d], sk, d);
+      CUTE_UNROLL
+      for (int j = 0; j < 2; ++j) {
+        CUTE_UNROLL
+        for (int d = 0; d < 4; ++d) {
+          const auto lower = repair_unpack(ktr[d][j]), upper = repair_unpack(ktr[d][j + 2]);
+          repair_mma(updates[d], w.x + j * 4, lower.x, lower.y, upper.x, upper.y);
+        }
+      }
+      CUTE_UNROLL
+      for (int d = 0; d < 4; d++) {
+        CUTE_UNROLL
+        for (int i = 0; i < 8; ++i) h[d].x[i] = fmaf(h[d].x[i], gates.prefix[15], updates[d].x[i]);
+      }
+      CUTE_UNROLL
+      for (int i = 0; i < 8; ++i) {
+        const int tok = pair + i % 2 + 8 * (i / 4), vv = dv + row + 8 * ((i / 2) % 2);
+        so[slot][tok * STR + vv] = fq::float_to_element<B16>(y.x[i] * scale);
+      }
     }
   }
   __syncthreads();
-  if ((tiles - 1) * 16 + vr < tokens) {
-    const int64_t vi = (int64_t((tiles - 1) * 16 + vr) * kHeads + head) * 64 + vc;
-    *reinterpret_cast<uint4*>(o + vi) =
-        *reinterpret_cast<const uint4*>(so[(tiles - 1) & 1] + vr * STR + vc);
-  }
+  drain(tiles - Batch);
   if (ht) {
     CUTE_UNROLL
     for (int d = 0; d < 4; ++d) {
@@ -427,8 +455,8 @@ __global__ __launch_bounds__(128, 2) void gdn64_repair_fp32(const B16* q, const 
 #if defined(FLASHQLA_ARCH_150)
   const int kh = blockIdx.x / 4;
   if (!flags[kh]) return;
-  repair_head(q, k, v, h0, o, ht, tokens, tiles, scale, work,
-              reinterpret_cast<const DecayTile*>(work + int64_t(kHeads) * tiles), 1);
+  repair_head<1>(q, k, v, h0, o, ht, tokens, tiles, scale, work,
+                 reinterpret_cast<const DecayTile*>(work + int64_t(kHeads) * tiles), 1, blockIdx.x);
 #endif
 }
 
@@ -439,12 +467,14 @@ __global__ __launch_bounds__(128, 4) void gdn64_folded_fwd(B16* o, const B16* q,
                                                            int num_tokens, float scale,
                                                            const int* parallel) {
 #if defined(FLASHQLA_ARCH_150)
-  // Select one path per CTA so FP32 and regular heads can run together.
-  if (parallel[blockIdx.x / 4]) {
-    static_assert(sizeof(RepairSmem) <= FoldedForwardSmemLayout<1>::TOTAL);
-    repair_head(q, k, v, h0, o, ht_out, num_tokens, num_tokens / 16, scale,
-                reinterpret_cast<const RepairTile*>(a), reinterpret_cast<const DecayTile*>(beta),
-                kDecayStride);
+  // Preserve the four V heads of each key when reordering the grid.
+  bool repair;
+  const int kh = d64_key_for_slot(blockIdx.x / 4, parallel, repair, true);
+  const int folded_head = 4 * kh + blockIdx.x % 4;
+  if (repair) {
+    repair_head<2>(q, k, v, h0, o, ht_out, num_tokens, num_tokens / 16, scale,
+                   reinterpret_cast<const RepairTile*>(a), reinterpret_cast<const DecayTile*>(beta),
+                   kDecayStride, folded_head);
     return;
   }
   using Element = B16;
@@ -452,7 +482,6 @@ __global__ __launch_bounds__(128, 4) void gdn64_folded_fwd(B16* o, const B16* q,
   constexpr bool AUX_P_TPL = false, STATE_BF16 = false;
   constexpr bool FF_PREPARE_MODE = false, compute_mt = false;
   constexpr int prepare_task = 0, folded_sequence = 0, batch_size = 1, raw_batch_size = 1;
-  const int folded_head = blockIdx.x;
   const int cu_seqlens[] = {0, num_tokens};
   const int* raw_cu_seqlens = cu_seqlens;
   constexpr const int *cp_seq_map = nullptr, *num_warmup_chunks = nullptr;
@@ -480,9 +509,16 @@ void launch_gdn64(const void* q_ptr, const void* k_ptr, const void* v_ptr, const
   auto* a = static_cast<B16*>(a_ptr);
   auto* o = static_cast<B16*>(o_ptr);
   const int chunks = (tokens + FF_CS - 1) / FF_CS;
-  gdn64_gate_scan<<<chunks, kHeads, 0, stream>>>(g, sums, tokens, parallel);
-  constexpr int kkt_bytes = FF_CS * FF_DK * 2 + FF_CS * FF_CS * 4 + 3 * (3 * 16 * 20 * 4);
-  gdn64_kkt<<<chunks * kKeyHeads, 128, kkt_bytes, stream>>>(a, k, beta, chunks, tokens, parallel);
+  auto prepare = [&]<bool FullTiles>() {
+    gdn64_gate_scan<FullTiles><<<chunks, kHeads, 0, stream>>>(g, sums, tokens, parallel);
+    constexpr int kkt_bytes = FF_CS * FF_DK * 2 + FF_CS * FF_CS * 4 + 3 * (3 * 16 * 20 * 4);
+    gdn64_kkt<FullTiles>
+        <<<chunks * kKeyHeads, 128, kkt_bytes, stream>>>(a, k, beta, chunks, tokens, parallel);
+  };
+  if (tokens % FF_CS == 0)
+    prepare.template operator()<true>();
+  else
+    prepare.template operator()<false>();
   auto* work = static_cast<RepairTile*>(workspace);
   if (folded) {
     auto* r = static_cast<B16*>(workspace);
@@ -490,12 +526,14 @@ void launch_gdn64(const void* q_ptr, const void* k_ptr, const void* v_ptr, const
     auto* decay = m + int64_t(tokens) * kHeads * FF_CS;
     constexpr int groups = 2;
     gdn_folded_grouped_kernel_gen<groups, kHeads, kKeyHeads>
-        <<<chunks*(kHeads / groups), 128 * groups, 0, stream>>>(
+        <<<dim3(chunks * (kHeads / kKeyHeads / groups), kKeyHeads), 128 * groups, 0, stream>>>(
             q, k, a, beta, sums, r, parallel, nullptr, chunks, tokens, scale, kHeads, kKeyHeads);
-    gdn64_repair_prepare<<<kKeyHeads * std::min(tokens / 16, 128), 64, 0, stream>>>(
+    gdn64_repair_prepare<<<dim3(std::min(tokens / 16, 128), kKeyHeads), 64, 0, stream>>>(
         q, k, g, beta, parallel, tokens, tokens / 16, work, reinterpret_cast<DecayTile*>(m),
         kDecayStride);
-    gdn64_folded_fwd<<<kHeads, FF_WG, FoldedForwardSmemLayout<1>::TOTAL, stream>>>(
+    constexpr int shared_bytes =
+        std::max<int>(sizeof(RepairSmem<2>), FoldedForwardSmemLayout<1>::TOTAL);
+    gdn64_folded_fwd<<<kHeads, FF_WG, shared_bytes, stream>>>(
         o, q, k, v, r, reinterpret_cast<const float*>(m), reinterpret_cast<const float*>(decay), h0,
         ht, tokens, scale, parallel);
     return;
@@ -521,10 +559,10 @@ void launch_gdn64(const void* q_ptr, const void* k_ptr, const void* v_ptr, const
     const int64_t gate_offset = start * kHeads;
     const int64_t v_offset = gate_offset * FF_DV;
     const int groups = std::min(tiles, 64);
-    gdn64_repair_prepare<<<kKeyHeads * groups, 64, 0, stream>>>(
+    gdn64_repair_prepare<<<dim3(groups, kKeyHeads), 64, 0, stream>>>(
         q + qk_offset, k + qk_offset, g + gate_offset, beta + gate_offset, parallel, count, tiles,
         work, reinterpret_cast<DecayTile*>(work + int64_t(kHeads) * tiles), 1);
-    gdn64_repair_fp32<<<kHeads, 128, sizeof(RepairSmem), stream>>>(
+    gdn64_repair_fp32<<<kHeads, 128, sizeof(RepairSmem<1>), stream>>>(
         q + qk_offset, k + qk_offset, v + v_offset, start == 0 ? h0 : ht, o + v_offset, ht,
         parallel, count, tiles, scale, work);
   }

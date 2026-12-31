@@ -345,6 +345,29 @@ def test_gdn_d64_selective_repair(monkeypatch):
 
 
 @torch.inference_mode()
+def test_gdn_d64_mixed_tile_batches(monkeypatch):
+    _require_tc02()
+    monkeypatch.delenv("PLA_FLASHQLA_TC02_FOLDED", raising=False)
+    rng = torch.Generator(device="cuda").manual_seed(674)
+    inputs = _inputs(4128, rng)
+    h0 = torch.randn(1, H, D, D, device="cuda", generator=rng, dtype=torch.float32) * 0.1
+    control = _run(inputs, h0)
+
+    # Only the last four rows of tile 129 mark odd key heads. The second
+    # pass at stride 128 must select FP32 for the entire affected history.
+    k = inputs[1]
+    k[:, -3:, 1::2].copy_(k[:, -4:-3, 1::2].clone())
+    heads = torch.arange(H, device=k.device).view(HG, H // HG)
+    actual = _run(inputs, h0)
+    _check_repaired_heads(actual, _reference(inputs, h0), heads[1::2].flatten())
+    untouched = heads[::2].flatten()
+    for index, dim, dtype in ((0, 2, torch.int16), (1, 1, torch.int32)):
+        x = actual[index].index_select(dim, untouched)
+        y = control[index].index_select(dim, untouched)
+        assert torch.equal(x.view(dtype), y.view(dtype))
+
+
+@torch.inference_mode()
 def test_gdn_d64_repair_unit_decay():
     _require_tc02()
     rng = torch.Generator(device="cuda").manual_seed(115)
