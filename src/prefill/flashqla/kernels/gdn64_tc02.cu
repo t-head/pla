@@ -312,11 +312,13 @@ __device__ __forceinline__ void repair_head(const B16* q, const B16* k, const B1
     const int64_t idx = (int64_t(tile) * 16 * kKeyHeads + kh) * 64;
     const int64_t vi = (int64_t(tile) * 16 * kHeads + head) * 64;
     const int rows = Batch == 2 ? 32 : min(16, tokens - 16 * tile);
-    if (tid == 0) repair_stage<Batch>(sq2[slot], q + idx, kKeyHeads * 64, rows);
-    if (tid == 32) repair_stage<Batch>(sk2[slot], k + idx, kKeyHeads * 64, rows);
-    if (tid == 64) repair_stage<Batch>(sv2[slot], v + vi, kHeads * 64, rows);
-    // AIU copies the FP32 payloads as 128-byte rows.
-    if (tid == 96) {
+    // Keep descriptor setup and issue on one warp. The other three
+    // can advance to the current batch while these copies are in flight.
+    if (tid == 0) {
+      repair_stage<Batch>(sq2[slot], q + idx, kKeyHeads * 64, rows);
+      repair_stage<Batch>(sk2[slot], k + idx, kKeyHeads * 64, rows);
+      repair_stage<Batch>(sv2[slot], v + vi, kHeads * 64, rows);
+      // AIU copies the FP32 payloads as 128-byte rows.
       repair_stage<Batch>(reinterpret_cast<B16*>(&sf[slot]),
                           reinterpret_cast<const B16*>(work + int64_t(head) * tiles + tile), 64,
                           16 * Batch);
