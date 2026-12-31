@@ -244,6 +244,12 @@ def commit_kda_replayssm_after_verify(
         null_block_id,
         ring_indices,
     )
+    scatter3 = getattr(_C, "try_conv_window_scatter_3", None)
+    if scatter3 is not None and len(conv_pairs) == 3 and mamba_track_indices is None:
+        (d0, s0), (d1, s1), (d2, s2) = conv_pairs
+        if scatter3(d0, s0, d1, s1, d2, s2, state_batch_indices,
+                    last_correct_step_indices, src_indices_raw):
+            return
     for conv_states, interm_conv in conv_pairs:
         _C.conv_window_scatter(
             conv_states, interm_conv, state_batch_indices,

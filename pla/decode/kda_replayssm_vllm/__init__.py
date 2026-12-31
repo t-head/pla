@@ -27,15 +27,20 @@ class KDAReplayRecords:
     conv: torch.Tensor
 
     @classmethod
-    def allocate(cls, max_num_reqs, num_heads, spec_query_len, device):
+    def allocate(cls, max_num_reqs, num_heads, spec_query_len, device,
+                 key_dim=128, value_dim=128):
         if max_num_reqs < 0 or num_heads < 1 or not 1 <= spec_query_len <= 32:
             raise ValueError("records require R >= 0, H > 0 and Q in [1, 32]")
-        shape = (max_num_reqs, num_heads, spec_query_len, 128)
-        return cls(torch.empty(shape, dtype=torch.bfloat16, device=device),
-                   torch.empty(shape, dtype=torch.bfloat16, device=device),
-                   torch.empty(shape, dtype=torch.float32, device=device),
-                   torch.empty(shape[:-1], dtype=torch.float32, device=device),
-                   torch.empty((max_num_reqs, spec_query_len, 3 * num_heads * 128, 3),
+        if key_dim not in (64, 128) or value_dim != 128:
+            raise ValueError("replay records support key_dim in (64, 128), value_dim == 128")
+        conv_channels = num_heads * (2 * key_dim + value_dim)
+        shape_v = (max_num_reqs, num_heads, spec_query_len, value_dim)
+        shape_k = (max_num_reqs, num_heads, spec_query_len, key_dim)
+        return cls(torch.empty(shape_v, dtype=torch.bfloat16, device=device),
+                   torch.empty(shape_k, dtype=torch.bfloat16, device=device),
+                   torch.empty(shape_k, dtype=torch.float32, device=device),
+                   torch.empty(shape_k[:-1], dtype=torch.float32, device=device),
+                   torch.empty((max_num_reqs, spec_query_len, conv_channels, 3),
                                dtype=torch.bfloat16, device=device))
 
 
@@ -62,10 +67,12 @@ def kda_replay_verify(*, mixed_qkv, raw_g, raw_beta, conv_weight, conv_state,
         raise TypeError("scale and lower_bound must be host numeric scalars")
     if not isinstance(null_block_id, Integral):
         raise TypeError("null_block_id must be a host integer")
+    if scale is None:
+        scale = records.rawk.size(-1) ** -0.5
     return _C.verify(mixed_qkv, raw_g, raw_beta, conv_weight, conv_state, checkpoint_state,
                      A_log, dt_bias, out, records.rawv, records.rawk, records.g,
                      records.beta, records.conv, query_start_loc, state_indices,
-                     conv_state_layout, 128 ** -0.5 if scale is None else float(scale),
+                     conv_state_layout, float(scale),
                      float(lower_bound), null_block_id)
 
 
@@ -179,6 +186,8 @@ class KDAReplayCommitContext:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("create commit context before graph capture")
         slots, heads = layers[0].kv_cache[1].shape[:2]
+        key_dim = layers[0].replay_records.rawk.shape[-1]
+        value_dim = layers[0].replay_records.rawv.shape[-1]
         descriptors = []
         keepalive = []
         layer_writes = []
@@ -186,6 +195,8 @@ class KDAReplayCommitContext:
         for index, layer in enumerate(layers):
             conv, state = layer.kv_cache
             records = layer.replay_records
+            if records.rawk.shape[-1] != key_dim or records.rawv.shape[-1] != value_dim:
+                raise ValueError("context layers must share key_dim and value_dim")
             tensors = (conv, state, records.rawv, records.rawk, records.g,
                        records.beta, records.conv)
             descriptors.append(_C.layer_descriptor(*tensors, conv_state_layout,
@@ -215,6 +226,7 @@ class KDAReplayCommitContext:
         result._buffer = torch.empty_like(result._candidate)
         result.plan = KDAReplayCommitPlan(*result._buffer.unbind(0))
         result._heads, result._slots = heads, slots
+        result._key_dim, result._value_dim = key_dim, value_dim
         result._q, result._capacity = spec_query_len, max_num_reqs
         result._null = null_block_id
         return result
@@ -244,7 +256,8 @@ class KDAReplayCommitContext:
         _C.commit(self._table, self._candidate, self._buffer, num_sampled,
                   state_indices, query_start_loc, request_indices, block_table,
                   num_computed_tokens, 0 if not all(align) else mamba_block_size,
-                  self._heads, self._slots, self._q, self._null, token_capacity)
+                  self._heads, self._slots, self._q, self._null, token_capacity,
+                  self._key_dim, self._value_dim)
         return self.plan
 
 

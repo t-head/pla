@@ -119,4 +119,10 @@ struct KdaChain64Args {
 };
 void launch_kda_chain64(const KdaChain64Args& args, hggcStream_t stream);
 
+// Linear DK64/DV128 verify with vLLM slots or SGLang scratch.
+// Returns false without launching when disabled or when the layout is not supported.
+bool launch_kda_chain64_vllm_fast(const KdaChain64Args& args, hggcStream_t stream);
+// Device launch only, after the host has checked fast-path eligibility.
+void launch_kda_chain64_verify(const KdaChain64Args& args, hggcStream_t stream, bool warp);
+
 }  // namespace pla

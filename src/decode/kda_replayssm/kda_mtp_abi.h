@@ -119,6 +119,13 @@ struct PackedRollback {
   int dst_rows, src_rows, steps;
 };
 
+// A packed 16-byte-vector BF16 conv-window pair for multi-group commit scatter.
+struct PackedConvPair {
+  void* dst;
+  const void* src;
+  int64_t dst_layer, dst_req, src_layer, src_req, src_step, vectors;
+};
+
 struct ReplayIO {
   StateDType dtype = StateDType::kFloat32;
   StateStrides state;
@@ -153,14 +160,114 @@ __device__ __forceinline__ int64_t ring_offset(
   return layer * s.layer + row * s.row + head * s.head + step * s.step + channel * s.channel;
 }
 
+__device__ __forceinline__ uint2 state_load4_bf16_raw(const __ppu_bfloat16* p) {
+#ifdef __HGGC_ARCH__
+  typedef unsigned int U2 __attribute__((ext_vector_type(2)));
+  const U2 raw = *(const __attribute__((address_space(1))) U2*)p;
+  return make_uint2(raw[0], raw[1]);
+#else
+  return *reinterpret_cast<const uint2*>(p);
+#endif
+}
+
+__device__ __forceinline__ void state_store4_bf16_raw(__ppu_bfloat16* p, uint2 packed) {
+#ifdef __HGGC_ARCH__
+  typedef unsigned int U2 __attribute__((ext_vector_type(2)));
+  *(__attribute__((address_space(1))) U2*)p = *reinterpret_cast<const U2*>(&packed);
+#else
+  *reinterpret_cast<uint2*>(p) = packed;
+#endif
+}
+
+__device__ __forceinline__ uint4 state_load8_bf16_raw(const __ppu_bfloat16* p) {
+#ifdef __HGGC_ARCH__
+  typedef unsigned int U4 __attribute__((ext_vector_type(4)));
+  const U4 raw = *(const __attribute__((address_space(1))) U4*)p;
+  return make_uint4(raw[0], raw[1], raw[2], raw[3]);
+#else
+  return *reinterpret_cast<const uint4*>(p);
+#endif
+}
+
+__device__ __forceinline__ void state_store8_bf16_raw(__ppu_bfloat16* p, uint4 packed) {
+#ifdef __HGGC_ARCH__
+  typedef unsigned int U4 __attribute__((ext_vector_type(4)));
+  *(__attribute__((address_space(1))) U4*)p = *reinterpret_cast<const U4*>(&packed);
+#else
+  *reinterpret_cast<uint4*>(p) = packed;
+#endif
+}
+
+__device__ __forceinline__ float4 bf16_unpack4(uint32_t w0, uint32_t w1) {
+  const float2 lo = PLA_BF1622FLOAT2(*reinterpret_cast<const __ppu_bfloat162*>(&w0));
+  const float2 hi = PLA_BF1622FLOAT2(*reinterpret_cast<const __ppu_bfloat162*>(&w1));
+  return make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+
+__device__ __forceinline__ uint2 bf16_pack4(float4 v) {
+  const __ppu_bfloat162 lo = PLA_FLOATS2BF162_RN(v.x, v.y);
+  const __ppu_bfloat162 hi = PLA_FLOATS2BF162_RN(v.z, v.w);
+  return make_uint2(*reinterpret_cast<const uint32_t*>(&lo),
+                    *reinterpret_cast<const uint32_t*>(&hi));
+}
+
+// Coalesced 128-bit BF16 row offset for an even-sized GROUPS-lane team where
+// lane kg logically owns float4 indices kg + GROUPS * (2*pair + {0, 1}).
+// Even/odd lane pairs load contiguous 8-element BF16 segments and exchange
+// their cross-strided 64-bit halves with a single xor-1 warp shuffle, giving
+// 128-bit VMEM transactions, zero TSM bank conflicts, and exact FP32 reduction order.
+template <int GROUPS>
+__device__ __forceinline__ int bf16_perm_u4_offset(int kg, int pair) {
+  static_assert(GROUPS >= 2 && (GROUPS % 2) == 0);
+  return 8 * (pair * GROUPS + (kg >> 1) + (kg & 1) * (GROUPS / 2));
+}
+
+__device__ __forceinline__ uint4 bf16_perm_raw8(uint4 raw, int odd) {
+  const uint32_t send0 = odd ? raw.x : raw.z;
+  const uint32_t send1 = odd ? raw.y : raw.w;
+  const uint32_t recv0 = __shfl_xor_sync(0xffffffffu, send0, 1, 32);
+  const uint32_t recv1 = __shfl_xor_sync(0xffffffffu, send1, 1, 32);
+  return make_uint4(
+      odd ? recv0 : raw.x,
+      odd ? recv1 : raw.y,
+      odd ? raw.z : recv0,
+      odd ? raw.w : recv1);
+}
+
+__device__ __forceinline__ void bf16_perm_unpack8(
+    uint4 raw, int odd, float4& f4_i0, float4& f4_i1) {
+  const uint4 perm = bf16_perm_raw8(raw, odd);
+  f4_i0 = bf16_unpack4(perm.x, perm.y);
+  f4_i1 = bf16_unpack4(perm.z, perm.w);
+}
+
+__device__ __forceinline__ uint4 bf16_pack_perm8(
+    float4 f4_i0, float4 f4_i1, int odd) {
+  const uint2 p0 = bf16_pack4(f4_i0);
+  const uint2 p1 = bf16_pack4(f4_i1);
+  const uint32_t send0 = odd ? p0.x : p1.x;
+  const uint32_t send1 = odd ? p0.y : p1.y;
+  const uint32_t recv0 = __shfl_xor_sync(0xffffffffu, send0, 1, 32);
+  const uint32_t recv1 = __shfl_xor_sync(0xffffffffu, send1, 1, 32);
+  return make_uint4(
+      odd ? recv0 : p0.x,
+      odd ? recv1 : p0.y,
+      odd ? p1.x : recv0,
+      odd ? p1.y : recv1);
+}
+
 template <typename T>
 __device__ __forceinline__ float4 state_load4(const T* p, bool aligned = true) {
   if constexpr (sizeof(T) == sizeof(float)) {
     if (aligned) return *reinterpret_cast<const float4*>(p);
     return make_float4(p[0], p[1], p[2], p[3]);
   } else {
+    if (aligned) {
+      const uint2 raw = state_load4_bf16_raw(p);
+      return bf16_unpack4(raw.x, raw.y);
+    }
     return make_float4(PLA_BF162FLOAT(p[0]), PLA_BF162FLOAT(p[1]),
-                      PLA_BF162FLOAT(p[2]), PLA_BF162FLOAT(p[3]));
+                       PLA_BF162FLOAT(p[2]), PLA_BF162FLOAT(p[3]));
   }
 }
 
@@ -170,8 +277,12 @@ __device__ __forceinline__ void state_store4(T* p, float4 v, bool aligned = true
     if (aligned) *reinterpret_cast<float4*>(p) = v;
     else { p[0] = v.x; p[1] = v.y; p[2] = v.z; p[3] = v.w; }
   } else {
-    p[0] = PLA_FLOAT2BF16(v.x); p[1] = PLA_FLOAT2BF16(v.y);
-    p[2] = PLA_FLOAT2BF16(v.z); p[3] = PLA_FLOAT2BF16(v.w);
+    if (aligned) {
+      state_store4_bf16_raw(p, bf16_pack4(v));
+    } else {
+      p[0] = PLA_FLOAT2BF16(v.x); p[1] = PLA_FLOAT2BF16(v.y);
+      p[2] = PLA_FLOAT2BF16(v.z); p[3] = PLA_FLOAT2BF16(v.w);
+    }
   }
 }
 #endif
@@ -208,18 +319,18 @@ void launch_verify_native(
     float scale, float lower_bound, VerifyStrides strides,
     NativeVerify native, hggcStream_t stream);
 
-void launch_fold_native(const int64_t* layers, IndexArg source,
+bool launch_fold_native(const int64_t* layers, IndexArg source,
                         IndexArg lengths, IndexArg final_indices,
                         IndexArg boundary, IndexArg boundary_lengths,
                         int nlayers, int batch, int heads, int Q, int slots,
                         int null_block_id, bool has_align, int* precision_flags,
-                        hggcStream_t stream);
+                        int key_dim, int value_dim, hggcStream_t stream);
 
 void launch_conv_native(const int64_t* layers, IndexArg lengths,
                         IndexArg final_indices, IndexArg boundary,
                         IndexArg boundary_lengths, int nlayers, int batch,
                         int heads, int Q, int slots, int null_block_id,
-                        hggcStream_t stream);
+                        int key_dim, int value_dim, hggcStream_t stream);
 
 void launch_fold(
     void* h0, const void* rawv, const void* rawk,
@@ -257,6 +368,12 @@ void launch_conv_scatter(
     int64_t src_s3, int64_t src_s4,
     int64_t dst_s0, int64_t dst_s1, int64_t dst_s2, int64_t dst_s3,
     int src_reqs, int src_steps, int dst_reqs,
+    hggcStream_t stream);
+
+bool try_launch_conv_scatter3(
+    const PackedConvPair (&pairs)[3],
+    IndexArg dst_idx, IndexArg step_idx, IndexArg src_idx,
+    int layers, int reqs, int src_reqs, int src_steps, int dst_reqs,
     hggcStream_t stream);
 
 inline bool current_device_is_ppu15(int* device_out = nullptr) {

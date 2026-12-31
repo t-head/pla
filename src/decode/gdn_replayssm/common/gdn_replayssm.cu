@@ -824,6 +824,10 @@ void launch_fast_commit_after_verify(const Commit& p, int max_steps, bool fold_e
   launch_sglang_tensor_commit(p, stream, is_890p(), true, max_steps, fold_every_commit);
 }
 
+bool uses_fused_verify(const Verify& p) {
+  return is_890p() && can_use_fused_verify_890p(p);
+}
+
 void launch_verify(const Verify& p, hggcStream_t stream) {
   if (p.batch == 0 || launch_project_verify(p, stream, is_890p())) return;
   if (p.mode >= 0 && p.mode <= 2 && p.key_dim == 128 && p.max_steps <= 8 &&

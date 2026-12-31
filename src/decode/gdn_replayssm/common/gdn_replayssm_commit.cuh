@@ -399,8 +399,8 @@ __device__ __forceinline__ float4 commit_key4(const float* src) {
 }
 
 template <class S, int K, int V, int TILE_V, bool I32, bool I8_FLAG, bool Residual, bool Tracking,
-          bool StageBoth = false>
-__global__ __launch_bounds__(128) void sglang_fma_commit_kernel(CommitTrackLite q) {
+          bool StageBoth = false, bool RowOuter = false>
+__global__ __launch_bounds__(128) void sglang_fma_commit_kernel(CommitTrackLite q, int batch = 0) {
 #if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ < 150 || 1
   if constexpr (
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
@@ -434,7 +434,9 @@ __global__ __launch_bounds__(128) void sglang_fma_commit_kernel(CommitTrackLite 
   __shared__ __align__(32) float residuals[Residual ? D_SIZE : 1];
 
   const int tid = threadIdx.x, lane = tid & 31;
-  const int row = blockIdx.y, head = blockIdx.z, vbase = blockIdx.x * TILE_V;
+  const int row = RowOuter ? (int(blockIdx.z) % batch) : int(blockIdx.y);
+  const int head = RowOuter ? ((int(blockIdx.z) / batch) * p.value_heads + int(blockIdx.y)) : int(blockIdx.z);
+  const int vbase = blockIdx.x * TILE_V;
   const int64_t slot = meta_index<I32>(p.slots, row);
   if (slot <= p.null_slot) return;
   const int64_t replay = meta_index<I32>(p.replay, row);
@@ -1697,6 +1699,195 @@ __global__ __launch_bounds__(128, 4) void sglang_ws_commit_kernel(CommitTrackLit
 #endif
 }
 
+template <int GQA_HEADS>
+__global__ __launch_bounds__(128) void sglang_tensor_commit_gqa_kernel(CommitTrackLite q) {
+#if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ >= 150
+  static_assert(GQA_HEADS == 4 || GQA_HEADS == 8);
+  CommitLite& p = q.base;
+  constexpr int K = 128, TILE_V = 32, CAP = 16, KP = K + 8, VP = TILE_V + 8;
+  constexpr int K8 = K / 8, DE = TILE_V / 8, K_TILES = K / 64;
+  constexpr int E = 4, STATE_PITCH = K + 8;
+  constexpr int STATE_VECTORS = TILE_V * K / (128 * E);
+  struct SharedGqa {
+    __align__(32) uint4 buf[(sizeof(float) * TILE_V * STATE_PITCH + 15) / 16];
+    __align__(32) BF keys[2 * CAP * KP];
+    __align__(32) BF hi[2 * CAP * VP];
+    __align__(32) BF lo[2 * CAP * VP];
+  };
+  __shared__ SharedGqa smem;
+  static_assert(sizeof(smem) <= 48 * 1024);
+  BF* const keys = smem.keys;
+  BF* const key_residual = keys + CAP * KP;
+  BF* const hi = smem.hi;
+  BF* const lo = smem.lo;
+  float* const state_tile = reinterpret_cast<float*>(smem.buf);
+
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int vbase = blockIdx.x * TILE_V;
+  const int64_t row = blockIdx.y;
+  const int hv_groups = p.value_heads / GQA_HEADS;
+  const int layer = int(blockIdx.z) / hv_groups;
+  const int hv0 = (int(blockIdx.z) % hv_groups) * GQA_HEADS;
+  const int h = hv0 / (p.value_heads / p.heads);
+
+  const int64_t slot = meta_index<true>(p.slots, row);
+  if (slot <= p.null_slot) return;
+  const int64_t replay = meta_index<true>(p.replay, row);
+  assert(slot >= 0 && slot < p.state_slots && replay >= 0 && replay < p.replay_slots);
+  const int accepted_c = static_cast<int>(meta_index<true>(q.accepted, row));
+  const int pos_c = static_cast<int>(meta_index<true>(p.wp, replay));
+  const int b0 = physical_base(meta_index<true>(p.base, replay), p.capacity, p.extended_base);
+  const bool fl0 = fold_enabled<true>(p.flush, replay);
+  assert(accepted_c >= 0 && accepted_c <= q.max_steps && pos_c >= 0 && pos_c <= p.capacity &&
+         b0 >= 0 && b0 < p.capacity);
+  const int n = fl0 ? accepted_c : pos_c + accepted_c;
+  assert(n <= p.capacity);
+  if (n <= q.flush_threshold || n == 0) return;
+  const int base = (fl0 && accepted_c > 0) ? ((b0 + pos_c) & (p.capacity - 1)) : b0;
+
+  // Load keys and key_residual once and keep fragments live across GQA_HEADS.
+  {
+    const uint4 zero = make_uint4(0, 0, 0, 0);
+    #pragma unroll
+    for (int i = 0; i < CAP * K / (8 * 128); ++i) {
+      const int x = tid + i * 128, t = x / K8, k = (x % K8) * 8;
+      uint4 key = zero, extra = zero;
+      if (t < n) {
+        const int phys = (base + t) & (p.capacity - 1);
+        key = __ldg(reinterpret_cast<const uint4*>(static_cast<const BF*>(p.keys.data) +
+            ring_offset(p.keys, layer, replay, h, phys, K, k, p.capacity)));
+        extra = __ldg(reinterpret_cast<const uint4*>(static_cast<const BF*>(p.kr.data) +
+            ring_offset(p.kr, layer, replay, h, phys, K, k, p.capacity)));
+      }
+      *reinterpret_cast<uint4*>(keys + t * KP + k) = key;
+      *reinterpret_cast<uint4*>(key_residual + t * KP + k) = extra;
+    }
+  }
+  __syncthreads();
+  using KeyTile = awmma::fragment<awmma::matrix_b, 16, 16, 16, BF, awmma::row_major>;
+  using A = awmma::fragment<awmma::matrix_a, 16, 16, 16, BF, awmma::col_major>;
+  using Acc = awmma::fragment<awmma::accumulator, 16, 16, 16, float>;
+  KeyTile cached_keys[K_TILES], cached_kr[K_TILES];
+  #pragma unroll
+  for (int kt_i = 0; kt_i < K_TILES; ++kt_i) {
+    const int kt = (warp + kt_i * 4) * 16;
+    sglang_load_fold_tile<false>(cached_keys[kt_i], keys + kt, KP, lane);
+    sglang_load_fold_tile<false>(cached_kr[kt_i], key_residual + kt, KP, lane);
+  }
+
+  const int dt = tid >> 3, dv = (tid & 7) * DE;
+  const int t_gate = n - 1 - lane;
+  #pragma unroll 1
+  for (int gh = 0; gh < GQA_HEADS; ++gh) {
+    const int hv = hv0 + gh;
+    const int64_t state_head_off = layer * p.state.stride[0] + int64_t(hv) * p.value_dim * K;
+    const float* const state_src_base = static_cast<const float*>(p.state.data) + state_head_off + slot * p.state.stride[1];
+    float* const state_dst_base = static_cast<float*>(p.state.data) + state_head_off + slot * p.state.stride[1];
+    #pragma unroll
+    for (int j = 0; j < STATE_VECTORS; ++j) {
+      const int x = (j * 128 + tid) * E;
+      const int sm = (x / K) * STATE_PITCH + x % K;
+      const auto dst = static_cast<uint32_t>(__cvta_generic_to_shared(state_tile + sm));
+      const float* src = state_src_base + vbase * K + x;
+      asm volatile("ppu.cp.async.cg.shared.global [%0], [%1], 16;"
+                   :: "r"(dst), "l"(src) : "memory");
+      if ((j & 7) == 7 || j + 1 == STATE_VECTORS)
+        asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+    }
+
+    const float gate = t_gate >= 0 ? read<float>(p.g, layer * p.g.stride[0] +
+        replay * p.g.stride[1] + int64_t(hv) * p.capacity +
+        ((base + t_gate) & (p.capacity - 1))) : 0.f;
+    const float prefix = warp_inclusive_sum(gate, lane);
+    const float previous = __shfl_up_sync(0xffffffffu, prefix, 1);
+    const float total = __shfl_sync(0xffffffffu, prefix, 31);
+    const float weight = t_gate >= 0 ? expf(lane == 0 ? 0.f : previous) : 0.f;
+    const float decay = expf(total);
+    const float w = __shfl_sync(0xffffffffu, weight, (n - 1 - dt) & 31);
+
+    alignas(16) BF hi_pack[DE] = {}, lo_pack[DE] = {};
+    alignas(16) BF dr_hi[DE] = {}, dr_lo[DE] = {};
+    if (dt < n) {
+      float u[DE], r[DE];
+      const int phys = (base + dt) & (p.capacity - 1);
+      load_bf16x4(static_cast<const BF*>(p.d.data) +
+          ring_offset(p.d, layer, replay, hv, phys, p.value_dim, vbase + dv, p.capacity), u);
+      load_bf16x4(static_cast<const BF*>(p.dr.data) +
+          ring_offset(p.dr, layer, replay, hv, phys, p.value_dim, vbase + dv, p.capacity), r);
+      #pragma unroll
+      for (int e = 0; e < DE; ++e) {
+        const float scaled = u[e] * w;
+        hi_pack[e] = BF(scaled);
+        lo_pack[e] = BF(scaled - float(hi_pack[e]));
+        const float rscaled = r[e] * w;
+        dr_hi[e] = BF(rscaled);
+        dr_lo[e] = BF(rscaled - float(dr_hi[e]));
+      }
+    }
+    *reinterpret_cast<uint2*>(hi + dt * VP + dv) = *reinterpret_cast<const uint2*>(hi_pack);
+    *reinterpret_cast<uint2*>(lo + dt * VP + dv) = *reinterpret_cast<const uint2*>(lo_pack);
+    const int off = (CAP + dt) * VP + dv;
+    *reinterpret_cast<uint2*>(hi + off) = *reinterpret_cast<const uint2*>(dr_hi);
+    *reinterpret_cast<uint2*>(lo + off) = *reinterpret_cast<const uint2*>(dr_lo);
+    asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+
+    #pragma unroll
+    for (int vt = 0; vt < TILE_V; vt += 16) {
+      A a_hi, a_lo, r_hi, r_lo;
+      sglang_load_fold_tile<true>(a_hi, hi + vt, VP, lane);
+      sglang_load_fold_tile<true>(a_lo, lo + vt, VP, lane);
+      sglang_load_fold_tile<true>(r_hi, hi + CAP * VP + vt, VP, lane);
+      sglang_load_fold_tile<true>(r_lo, lo + CAP * VP + vt, VP, lane);
+      #pragma unroll
+      for (int ks = 0; ks < K_TILES; ++ks) {
+        const int kt = 16 * warp + 64 * ks;
+        Acc delta, key_low, value_low, cross;
+        awmma::fill_fragment(delta, 0.f);
+        awmma::fill_fragment(key_low, 0.f);
+        awmma::fill_fragment(value_low, 0.f);
+        awmma::fill_fragment(cross, 0.f);
+        awmma::mma_sync(delta, a_hi, cached_keys[ks], delta);
+        awmma::mma_sync(delta, a_lo, cached_keys[ks], delta);
+        awmma::mma_sync(key_low, a_hi, cached_kr[ks], key_low);
+        awmma::mma_sync(key_low, a_lo, cached_kr[ks], key_low);
+        awmma::mma_sync(value_low, r_hi, cached_keys[ks], value_low);
+        awmma::mma_sync(value_low, r_lo, cached_keys[ks], value_low);
+        awmma::mma_sync(cross, r_hi, cached_kr[ks], cross);
+        awmma::mma_sync(cross, r_lo, cached_kr[ks], cross);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const int v = vt + (lane >> 2) + (i & 1) * 8;
+          const int k = kt + (lane & 3) * 2 + (i >> 1) * 8;
+          uint2* const ptr = reinterpret_cast<uint2*>(state_tile + v * STATE_PITCH + k);
+          const uint2 old_pair = *ptr;
+          float old[2], out[2];
+          __builtin_memcpy(old, &old_pair, sizeof(uint2));
+          #pragma unroll
+          for (int j = 0; j < 2; ++j) {
+            const int e = 2 * i + j;
+            const float correction = (key_low.x[e] + value_low.x[e]) + cross.x[e];
+            out[j] = fmaf(old[j], decay, delta.x[e]) + correction;
+          }
+          uint2 packed;
+          __builtin_memcpy(&packed, out, sizeof(uint2));
+          *ptr = packed;
+        }
+      }
+    }
+    __syncthreads();
+    #pragma unroll 4
+    for (int j = 0; j < STATE_VECTORS; ++j) {
+      const int x = (j * 128 + tid) * E;
+      const int sm = (x / K) * STATE_PITCH + x % K;
+      const uint4 out = *reinterpret_cast<const uint4*>(state_tile + sm);
+      __stcs(reinterpret_cast<uint4*>(state_dst_base + vbase * K + x), out);
+    }
+    if (gh + 1 < GQA_HEADS) __syncthreads();
+  }
+#endif
+}
+
 template <class S, bool Residual, int ROWS_PER_CTA>
 inline void launch_sglang_ws_commit_dispatch(CommitTrackLite q, dim3 grid, int batch, hggcStream_t stream) {
   sglang_ws_commit_kernel<S, 64, 64, 64, true, true, Residual, false, ROWS_PER_CTA><<<grid, 128, 0, stream>>>(q, batch);
@@ -1770,13 +1961,27 @@ inline void launch_sglang_tensor_commit(const Commit& c, hggcStream_t stream, bo
     // use 32-wide tiles, including the single-head batch of 256 rows.
     const bool small_fp32 = c.residual && c.state.dtype == F32 &&
         total_heads <= 1536 && (c.key_dim == 128 || !c.tracking);
-    const bool narrow_tile = small_fp32 || (c.key_dim == 64 ? total_heads <= 256 :
+    const bool group_cursor = cursor_step && c.residual && !c.tracking && i32 && i8_flag &&
+        c.batch >= 16 && total_heads > 1536 && !fold_every_commit;
+    const bool wide_fp32_t32 = c.key_dim == 128 && c.state.dtype == F32 &&
+        c.residual && !c.tracking && i32 && i8_flag && c.batch < 256 &&
+        total_heads > 1536 && !group_cursor;
+    const int gqa = c.heads > 0 ? (c.value_heads / c.heads) : 0;
+    if (wide_fp32_t32 && cursor_step && c.batch <= 4 && c.batch <= 65535 &&
+        c.heads > 0 && (c.value_heads % c.heads) == 0 && (gqa % 4 == 0)) {
+      const int g = (gqa % 8 == 0) ? 8 : 4;
+      if (int64_t(c.layers) * (c.value_heads / g) <= 65535) {
+        const dim3 ggrid(4, c.batch, c.layers * (c.value_heads / g));
+        if (g == 8) sglang_tensor_commit_gqa_kernel<8><<<ggrid, 128, 0, stream>>>(q);
+        else sglang_tensor_commit_gqa_kernel<4><<<ggrid, 128, 0, stream>>>(q);
+        return;
+      }
+    }
+    const bool narrow_tile = small_fp32 || wide_fp32_t32 || (c.key_dim == 64 ? total_heads <= 256 :
         (total_heads <= 128 || (c.tracking && c.state.dtype == F32 && total_heads <= 256)));
     // Keep tracking rows independent when enough heads are available.
     const bool independent = c.residual && c.tracking && total_heads > 1536 &&
         (c.key_dim == 64 || c.state.dtype == BF16);
-    const bool group_cursor = cursor_step && c.residual && !c.tracking && i32 && i8_flag &&
-        c.batch >= 16 && total_heads > 1536 && !fold_every_commit;
     int rows_per_cta = 1;
     if (group_cursor) {
       // Scan several cursor rows per CTA to skip rows with no pending fold.
@@ -1784,8 +1989,11 @@ inline void launch_sglang_tensor_commit(const Commit& c, hggcStream_t stream, bo
     } else if (i32 && i8_flag && c.state.dtype != F16 && !independent) {
       if (c.batch >= 256 && !narrow_tile) {
         rows_per_cta = 32;
-      } else if (int64_t(c.layers) * c.value_heads >= 64 && c.batch >= 4) {
-        if (c.batch >= 64) {
+      } else if (int64_t(c.layers) * c.value_heads >= 64 &&
+                 (c.batch >= 4 || (wide_fp32_t32 && c.batch >= 2))) {
+        if (wide_fp32_t32) {
+          rows_per_cta = c.batch >= 4 ? 8 : 4;
+        } else if (c.batch >= 64) {
           rows_per_cta = 8;
         } else if (c.batch >= 16) {
           rows_per_cta = (c.value_heads <= 8 || (c.key_dim == 128 && c.value_heads >= 32)) ? 8 : 4;
@@ -1860,6 +2068,22 @@ inline void launch_sglang_tensor_commit(const Commit& c, hggcStream_t stream, bo
         launch_sglang_fma_commit_index<BF, 64, 64, 64>(q, grid, i32, c.flush.dtype == I8, c.residual, c.tracking, stream);
     }
   } else {
+    if (!is_890p && !c.tracking && i32 && i8_flag && c.value_heads <= 65535 &&
+        int64_t(c.layers) * c.batch <= 65535) {
+      const dim3 ro_grid(c.value_dim / 64, c.value_heads, c.layers * c.batch);
+      if (c.state.dtype == F32) {
+        if (c.residual)
+          sglang_fma_commit_kernel<float, 128, 128, 64, true, true, true, false, false, true><<<ro_grid, 128, 0, stream>>>(q, c.batch);
+        else
+          sglang_fma_commit_kernel<float, 128, 128, 64, true, true, false, false, false, true><<<ro_grid, 128, 0, stream>>>(q, c.batch);
+      } else {
+        if (c.residual)
+          sglang_fma_commit_kernel<BF, 128, 128, 64, true, true, true, false, false, true><<<ro_grid, 128, 0, stream>>>(q, c.batch);
+        else
+          sglang_fma_commit_kernel<BF, 128, 128, 64, true, true, false, false, false, true><<<ro_grid, 128, 0, stream>>>(q, c.batch);
+      }
+      return;
+    }
     const dim3 grid(c.value_dim / 64, c.batch, c.layers * c.value_heads);
     if (c.state.dtype == F32)
       launch_sglang_fma_commit_index<float, 128, 128, 64>(q, grid, i32, c.flush.dtype == I8, c.residual, c.tracking, stream);

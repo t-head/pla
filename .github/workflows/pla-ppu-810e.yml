@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  SAIL_IMAGE: download.t-head.cn/docker_release/pytorch:sdk2.2.1-2.10.0-ubuntu24.04-hggcrt3-py312-20261123
+  SAIL_IMAGE: download.t-head.cn/docker_release/pytorch:2.14.1-ubuntu24.04-hggcrt3-py312-sdk2.2.2
 
 jobs:
   wait-review:
@@ -121,6 +121,7 @@ jobs:
             exec > >(tee "$PLA_REPORT_ROOT/worker.log") 2>&1
             cd /workspace/source
             unset PIP_INDEX_URL PYTHONPATH PLA_BUILD_NAMESPACE PPU_ACTLIZE_DIR
+            pip config set global.index-url https://mirrors.aliyun.com/pypi/simple/
             export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
             source /usr/local/PPU_SDK/envsetup.sh
             set -u

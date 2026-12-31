@@ -179,7 +179,7 @@ bool kda_try_fold_rollback(torch::Tensor h0, torch::Tensor rawv, torch::Tensor r
   if (pla::bypass::enabled() || pla::sanity::enabled() ||
       !h0.is_cuda() || h0.dim() != 5 || h0.size(0) != 1 ||
       (h0.size(4) != 64 && h0.size(4) != 128) || h0.size(3) != 128 ||
-      h0.scalar_type() != torch::kFloat32 || slots.dim() != 1 || slots.numel() == 0 ||
+      (h0.scalar_type() != torch::kFloat32 && h0.scalar_type() != torch::kBFloat16) || slots.dim() != 1 || slots.numel() == 0 ||
       src.dim() != 5 || dst.dim() != 4 || src.size(0) != 1 || dst.size(0) != 1 ||
       src.device() != h0.device() || dst.device() != h0.device() ||
       src.scalar_type() != torch::kBFloat16 || dst.scalar_type() != torch::kBFloat16 ||
@@ -304,4 +304,87 @@ void kda_conv_window_scatter(torch::Tensor dst, torch::Tensor src,
       (int)src.size(1), (int)src.size(2), (int)dst.size(1),
       pla::current_stream());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+bool kda_try_conv_window_scatter_3(
+    torch::Tensor dst0, torch::Tensor src0,
+    torch::Tensor dst1, torch::Tensor src1,
+    torch::Tensor dst2, torch::Tensor src2,
+    torch::Tensor dst_idx, torch::Tensor step_idx,
+    std::optional<torch::Tensor> src_idx) {
+  if (pla::bypass::enabled() || pla::sanity::enabled() ||
+      pla::kda_mtp::conv_packed_gate() != 0)
+    return false;
+  if (!dst0.is_cuda() || dst_idx.dim() != 1 || step_idx.dim() != 1 ||
+      dst_idx.numel() != step_idx.numel() || dst_idx.device() != dst0.device() ||
+      step_idx.device() != dst0.device() ||
+      (dst_idx.scalar_type() != torch::kInt32 && dst_idx.scalar_type() != torch::kInt64) ||
+      (step_idx.scalar_type() != torch::kInt32 && step_idx.scalar_type() != torch::kInt64))
+    return false;
+  if (dst_idx.stride(0) <= 0 || step_idx.stride(0) <= 0) return false;
+  if (src_idx && (src_idx->device() != dst0.device() || src_idx->dim() != 1 ||
+                  src_idx->numel() != dst_idx.numel() || src_idx->stride(0) <= 0 ||
+                  (src_idx->scalar_type() != torch::kInt32 &&
+                   src_idx->scalar_type() != torch::kInt64)))
+    return false;
+  const int64_t reqs = step_idx.numel();
+  if (reqs == 0) return true;
+  if (dst0.dim() != 4 || src0.dim() != 5) return false;
+  const int64_t layers = dst0.size(0), dst_reqs = dst0.size(1);
+  const int64_t src_reqs = src0.size(1), src_steps = src0.size(2);
+  if (layers <= 0 || layers > 65535 || reqs > INT32_MAX ||
+      dst_reqs <= 0 || dst_reqs > INT32_MAX ||
+      src_reqs <= 0 || src_reqs > INT32_MAX ||
+      src_steps <= 0 || src_steps > INT32_MAX)
+    return false;
+
+  const torch::Tensor dsts[3] = {dst0, dst1, dst2};
+  const torch::Tensor srcs[3] = {src0, src1, src2};
+  pla::kda_mtp::PackedConvPair pairs[3]{};
+  constexpr int64_t kElems = sizeof(uint4) / sizeof(at::BFloat16);  // 8
+  for (int i = 0; i < 3; ++i) {
+    const auto& d = dsts[i];
+    const auto& s = srcs[i];
+    if (d.device() != dst0.device() || s.device() != dst0.device() ||
+        d.scalar_type() != torch::kBFloat16 || s.scalar_type() != torch::kBFloat16 ||
+        d.dim() != 4 || s.dim() != 5 ||
+        d.size(0) != layers || s.size(0) != layers ||
+        d.size(1) != dst_reqs || s.size(1) != src_reqs || s.size(2) != src_steps ||
+        d.size(3) != 3 || s.size(4) != 3 || d.size(2) != s.size(3) || d.size(2) <= 0)
+      return false;
+    const int64_t dim = d.size(2);
+    const bool inner_packed =
+        (s.stride(3) == 3 && s.stride(4) == 1 && d.stride(2) == 3 && d.stride(3) == 1) ||
+        (s.stride(3) == 1 && s.stride(4) == dim && d.stride(2) == 1 && d.stride(3) == dim);
+    if (!inner_packed || (dim * 3) % kElems != 0 ||
+        s.stride(0) % kElems != 0 || s.stride(1) % kElems != 0 || s.stride(2) % kElems != 0 ||
+        d.stride(0) % kElems != 0 || d.stride(1) % kElems != 0 ||
+        (reinterpret_cast<uintptr_t>(d.data_ptr()) |
+         reinterpret_cast<uintptr_t>(s.data_ptr())) % 16 != 0)
+      return false;
+    for (int ax = 0; ax < d.dim(); ++ax) if (d.stride(ax) <= 0) return false;
+    for (int ax = 0; ax < s.dim(); ++ax) if (s.stride(ax) <= 0) return false;
+    if (overlaps(d, dst_idx) || overlaps(d, step_idx) ||
+        (src_idx && overlaps(d, *src_idx)))
+      return false;
+    for (int j = 0; j < 3; ++j) {
+      if (overlaps(d, srcs[j])) return false;
+      if (j < i && overlaps(d, dsts[j])) return false;
+    }
+    kda_positive_layout(d, "conv destination");
+    kda_positive_layout(s, "conv source", false);
+    pairs[i] = {d.data_ptr(), s.data_ptr(),
+                d.stride(0) / kElems, d.stride(1) / kElems,
+                s.stride(0) / kElems, s.stride(1) / kElems, s.stride(2) / kElems,
+                (dim * 3) / kElems};
+  }
+  const c10::cuda::CUDAGuard device_guard(dst0.device());
+  const bool launched = pla::kda_mtp::try_launch_conv_scatter3(
+      pairs, kda_index(dst_idx), kda_index(step_idx),
+      src_idx ? kda_index(*src_idx) : pla::kda_mtp::IndexArg{nullptr, false, 1},
+      static_cast<int>(layers), static_cast<int>(reqs),
+      static_cast<int>(src_reqs), static_cast<int>(src_steps), static_cast<int>(dst_reqs),
+      pla::current_stream());
+  if (launched) C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return launched;
 }

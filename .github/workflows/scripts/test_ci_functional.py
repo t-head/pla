@@ -102,18 +102,25 @@ class FunctionalCITests(unittest.TestCase):
             exec(registration, scope)
             return [name for name, _ in scope["cases"]]
 
-        precision = ["precision_" + name for name in (
-            "cancellation_Q4", "finite_gate_overflow_Q4", "state_projection_Q4",
-            "cancellation_generic", "finite_gate_overflow_generic", "state_projection_generic",
-            "commit_cancellation", "graph_metadata")]
+        precision = [
+            "precision_cancellation_Q4",
+            "precision_finite_gate_overflow_Q4",
+            "precision_state_projection_Q4",
+            "precision_cancellation_generic",
+            "precision_finite_gate_overflow_generic",
+            "precision_state_projection_generic",
+            "precision_commit_cancellation",
+            "dk64_precision_commit_cancellation",
+            "precision_graph_metadata",
+        ]
         all_cases = names("all")
         gate_checks = {"precision_finite_gate_overflow_Q4", "precision_finite_gate_overflow_generic"}
-        self.assertEqual(len(all_cases), 85)
-        self.assertEqual(len(set(all_cases)), 85)
+        self.assertEqual(len(all_cases), 141)
+        self.assertEqual(len(set(all_cases)), 141)
         self.assertEqual(names("precision"), precision)
         self.assertEqual(names("functional"), [name for name in all_cases
                          if name not in precision or name in gate_checks])
-        self.assertEqual(len(names("functional")), 79)
+        self.assertEqual(len(names("functional")), 134)
         self.assertEqual(names("functional", True), [name for name in names("functional")
                          if not name.startswith("diagnostics_")])
         phase_arg = next(node for node in ast.walk(main) if isinstance(node, ast.Call)
@@ -509,11 +516,12 @@ class FunctionalCITests(unittest.TestCase):
         self.assertIn("'^[A-Za-z0-9._-]+$'", workflow)
         # Torch versions come from a dispatch input too, so every board x torch
         # pair builds its own wheel on a whitelisted preinstalled image.
-        self.assertIn("torch: ${{ fromJson(inputs.torch_versions || '[\"2.10.0\"]') }}", workflow)
+        self.assertIn("torch: ${{ fromJson(inputs.torch_versions || '[\"2.14.1\"]') }}", workflow)
         resolve = workflow.split("- name: Resolve Torch image", 1)[1].split("      - ", 1)[0]
         self.assertIn("shell: bash", resolve)
         self.assertIn("TORCH: ${{ matrix.torch }}", resolve)
         self.assertIn('*) echo "::error::Unsupported torch version', resolve)
+        self.assertEqual(resolve.count("2.14.1) image="), 1)
         for version in ("2.10.0", "2.13.0"):
             self.assertEqual(resolve.count(f"{version}) image="), 1)
         self.assertNotIn("env.SAIL_IMAGE", workflow)
@@ -567,7 +575,9 @@ class FunctionalCITests(unittest.TestCase):
             self.assertIn(f"{field}: ${{{{ needs.merge.outputs.{field} }}}}", workflow)
         for secret in ("RELEASE_USERNAME", "RELEASE_TOKEN", "TEMPLATE_TOKEN"):
             self.assertIn("secrets." + secret, workflow)
-        self.assertNotIn("://", workflow)
+        # The pip mirror is the only URL allowed here; publishing addresses
+        # must still come from the reusable upload template.
+        self.assertNotIn("://", workflow.replace("https://mirrors.aliyun.com/pypi/simple/", ""))
 
     def test_entry_requires_serial_review_gates(self):
         workflow = (runner.ROOT / ".github/workflows/ci.yml").read_text()

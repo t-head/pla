@@ -22,10 +22,10 @@ on:
         type: string
         default: '["ZW-M890P"]'
       torch_versions:
-        description: 'JSON array; allowed values: 2.10.0, 2.13.0'
+        description: 'JSON array; allowed values: 2.10.0, 2.13.0, 2.14.1'
         required: false
         type: string
-        default: '["2.10.0"]'
+        default: '["2.14.1"]'
       target_ref:
         description: "PR URL, branch name, tag or commit id. Empty builds the triggering ref."
         required: false
@@ -60,7 +60,7 @@ jobs:
       fail-fast: false
       matrix:
         board: ${{ fromJson(inputs.matrix || '["ZW-M890P"]') }}
-        torch: ${{ fromJson(inputs.torch_versions || '["2.10.0"]') }}
+        torch: ${{ fromJson(inputs.torch_versions || '["2.14.1"]') }}
     env:
       REPORT_ROOT: /wl_nas/devops/pla-ci-tmp/${{ github.run_id }}/${{ github.run_attempt }}/${{ matrix.board }}/torch-${{ matrix.torch }}
       WORKER_REPORT_ROOT: /mnt/wl_nas/devops/pla-ci-tmp/${{ github.run_id }}/${{ github.run_attempt }}/${{ matrix.board }}/torch-${{ matrix.torch }}
@@ -84,13 +84,14 @@ jobs:
         shell: bash
         env:
           TORCH: ${{ matrix.torch }}
-          TORCH_VERSIONS: ${{ inputs.torch_versions || '["2.10.0"]' }}
+          TORCH_VERSIONS: ${{ inputs.torch_versions || '["2.14.1"]' }}
         run: |
           set -euo pipefail
           case "$TORCH" in
             2.10.0) image='download.t-head.cn/docker_release/pytorch:sdk2.2.1-2.10.0-ubuntu24.04-hggcrt3-py312-20261123' ;;
             2.13.0) image='download.t-head.cn/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-hggcrt3-py312-20261123' ;;
-            *) echo "::error::Unsupported torch version '$TORCH': expected 2.10.0 or 2.13.0"; exit 1 ;;
+            2.14.1) image='download.t-head.cn/docker_release/pytorch:2.14.1-ubuntu24.04-hggcrt3-py312-sdk2.2.2' ;;
+            *) echo "::error::Unsupported torch version '$TORCH': expected 2.10.0, 2.13.0 or 2.14.1"; exit 1 ;;
           esac
           # Wheels of different Torch versions share one file name, so the
           # published copies carry the version only when one run builds several.
@@ -207,6 +208,7 @@ jobs:
 
             cd /workspace/source
             unset PIP_INDEX_URL PYTHONPATH PLA_BUILD_NAMESPACE PPU_ACTLIZE_DIR
+            pip config set global.index-url https://mirrors.aliyun.com/pypi/simple/
             export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
             source /usr/local/PPU_SDK/envsetup.sh
             set -u
