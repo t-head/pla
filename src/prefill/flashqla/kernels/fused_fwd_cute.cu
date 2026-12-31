@@ -972,14 +972,15 @@ __device__ __forceinline__ void ff_issue_chunk_aiu(
       Kd, K_src, /*row_stride=*/Hg * FF_DK, /*rows=*/actual);
   ff_aiu_load_2d_b16(reinterpret_cast<Element*>(gd),
                      reinterpret_cast<const __half*>(g_src),
-                     /*dim_c=*/2, /*dim_w=*/actual, /*stride=*/(int64_t)H * 4);
+                     /*dim_c=*/2, /*dim_w=*/actual, /*stride=*/(int64_t)H * 4,
+                     /*cube_w=*/FF_DK == 64 ? FF_CS : actual);
   // V and A get cube_w=FF_CS so the engine zero-fills rows [actual, FF_CS) on a
   // partial chunk. V needs it: its tail rows are read unmasked by GEMM1's
   // `W = V - g_exp*U` epilogue, so stale bits (a NaN pattern in untouched smem)
   // would reach W and then survive GEMM2 as 0 * NaN. A does not strictly need it
   // -- its reader assigns a literal 0 outside [0,actual) -- but padding it costs
   // nothing and removes the dependence on that mask staying in place.
-  // g/b deliberately keep the default: their reader substitutes g_last_w, not 0.
+  // The D64 pairwise coefficient loads also read the padded g/b rows.
   //
   // Verified by planting NaN in rows [actual, FF_CS) just before this issue: the
   // tail cases in e2e_acc_full.py Section 5 fail without cube_w and pass with it,
@@ -997,7 +998,8 @@ __device__ __forceinline__ void ff_issue_chunk_aiu(
 #endif
   ff_aiu_load_2d_b16(reinterpret_cast<Element*>(bd),
                      reinterpret_cast<const __half*>(b_src),
-                     /*dim_c=*/2, /*dim_w=*/actual, /*stride=*/(int64_t)H * 4);
+                     /*dim_c=*/2, /*dim_w=*/actual, /*stride=*/(int64_t)H * 4,
+                     /*cube_w=*/FF_DK == 64 ? FF_CS : actual);
   ff_aiu_commit();
 }
 

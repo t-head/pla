@@ -184,8 +184,12 @@ def benchmark(length, args):
             for _ in range(args.warmup):
                 run()
             torch.cuda.synchronize()
+            if args.profile_range:
+                torch.cuda.cudart().cudaProfilerStart()
             run()
             torch.cuda.synchronize()
+            if args.profile_range:
+                torch.cuda.cudart().cudaProfilerStop()
             return {"length": length, "trace_only": name}
         sizes = logical_bytes(x)
         peak = warm_and_measure_memory(run, x, 1 if name == "torch" else args.warmup)
@@ -214,6 +218,20 @@ def benchmark(length, args):
             ref / new for ref, new in zip(result["us"], stats["pla64"]["us"])
         ]
     ratio = stats["pla64"]["effective_GB_s"] / stats["pla128"]["effective_GB_s"]
+    if "torch" in runners:
+        # Outside the timed loop, verify the reference adapter and native op
+        # consume the same state layout, scale, and grouped-head order.
+        reference = runners["torch"]()
+        for name in names:
+            if name in ("torch", "pla128"):
+                continue
+            actual = runners[name]()
+            errors = {}
+            for key, y, ref in zip(("output", "state"), actual, reference):
+                diff = y.float() - ref.float()
+                errors[key] = dict(max_abs=diff.abs().max().item(),
+                                   rel_l2=(diff.norm() / ref.float().norm().clamp_min(1e-30)).item())
+            stats[name]["vs_torch"] = errors
     return dict(length=length, first_order=names, alternating=True,
                 effective_GB_s_ratio_64_over_128=ratio, results=stats)
 
@@ -231,6 +249,8 @@ def main():
     parser.add_argument("--repeat", type=int, default=12, help="Calls per sample except PyTorch")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--json", metavar="FILE")
+    parser.add_argument("--profile-range", action="store_true",
+                        help="Bracket the measured trace-only invocation with profiler APIs")
     parser.add_argument("--trace-only", choices=["pla64", "pla128", "torch", "fla_repo", "fla_installed"],
                         help="Run warmup then one untimed call for an external profiler")
     args = parser.parse_args()

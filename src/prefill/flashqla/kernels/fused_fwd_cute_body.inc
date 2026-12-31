@@ -52,6 +52,7 @@
 #endif
 #if FF_REG_CHAIN && defined(FLASHQLA_ARCH_150) && defined(FF_VD_INPLACE)
   constexpr bool FF_TC02_GVA_SPEC =
+      FF_DK == 64 ||
       (H_TPL == 12 && Hg_TPL == 4) || (H_TPL == 6 && Hg_TPL == 2) ||
       (H_TPL == 8 && (Hg_TPL == 2 || Hg_TPL == 4)) ||
       (H_TPL == 16 && (Hg_TPL == 2 || Hg_TPL == 8)) ||
@@ -420,7 +421,11 @@
 #pragma clang loop licm(disable)
   for (int c = 0; c < num_chunks; ++c) {
     const int chunk_start = seq_start + c * FF_CS;
+#ifdef FF_BODY_GDN64
+    const int actual = FullTiles ? FF_CS : min(FF_CS, seq_end - chunk_start);
+#else
     const int actual = min(FF_CS, seq_end - chunk_start);
+#endif
     const Element* K_src = k + (int64_t)chunk_start * Hg * FF_DK + kv_head_idx * FF_DK;
     const Element* Q_src = q + (int64_t)chunk_start * Hg * FF_DK + kv_head_idx * FF_DK;
     const Element* V_src =
@@ -524,7 +529,7 @@
         const float gi = (i < actual) ? g_buf[i] : g_last_w;
         if (w == 0)      g_exp[i]     = exp2f(gi * FF_LOG2E);
         else if (w == 1) g_rev[i]     = exp2f((g_last_w - gi) * FF_LOG2E);
-        else             g_log[i]     = gi;
+        else if constexpr (FF_DK != 64) g_log[i] = gi;
       }
 #if !FF_REG_CHAIN
       // Phase C: snapshot register-h -> hstmT_g (pre-decay). Reads only regs,
@@ -553,7 +558,9 @@
     // block above, which lets a single barrier below publish both. Inside the
     // r >= c2 && r < actual && c2 < actual guard the two hold the same value:
     // g_log[i] is g_buf[i] for i < actual and g_last_w only past it.
-    if constexpr (FF_TC02_GVA_SPEC) {
+    if constexpr (FF_DK == 64) {
+      // The single warp group forms Ag alongside Pg below.
+    } else if constexpr (FF_TC02_GVA_SPEC) {
       // The register chain consumes only Ag_swz, so the gated A_buf copy is
       // not written back.  Each item reads its row of A and the eight column
       // gates/betas as vectors; the per-element arithmetic is unchanged.
@@ -723,10 +730,13 @@
           const float g_row = g_buf[row];
           const float2 g_col =
               *reinterpret_cast<const float2*>(&g_buf[col]);
-          const float e0 = scale * exp2f((g_row - g_col.x) * FF_LOG2E) *
-                           rP(2 * i, 0, 0);
-          const float e1 = scale * exp2f((g_row - g_col.y) * FF_LOG2E) *
-                           rP(2 * i + 1, 0, 0);
+          const float d0 = exp2f((g_row - g_col.x) * FF_LOG2E);
+          const float d1 = exp2f((g_row - g_col.y) * FF_LOG2E);
+          const float e0 = scale * d0 * rP(2 * i, 0, 0);
+          const float e1 = scale * d1 * rP(2 * i + 1, 0, 0);
+#ifdef FF_BODY_GDN64
+          ff_store_ag_pair(Ag_swz, A_buf, b_buf, row, col, actual, d0, d1);
+#endif
           const bool row_ok = row < actual;
           const float pg0 = row_ok && row >= col ? e0 : 0.0f;
           const float pg1 = row_ok && row >= col + 1 ? e1 : 0.0f;
@@ -763,7 +773,7 @@
     // drain barrier, so the H12 specialization issues them before the Ag/Pg
     // rendezvous.  Each group then overlaps the other group's asymmetric
     // Ag or Pg work with tensor-cell work instead of idling at the barrier.
-    constexpr bool ff_early_qk = (H_TPL == 12 && Hg_TPL == 4) ||
+    constexpr bool ff_early_qk = FF_DK == 64 || (H_TPL == 12 && Hg_TPL == 4) ||
         (H_TPL == 8 && (Hg_TPL == 2 || Hg_TPL == 4)) ||
         (H_TPL == 16 && (Hg_TPL == 2 || Hg_TPL == 8)) ||
         (H_TPL == 32 && (Hg_TPL == 4 || Hg_TPL == 8 || Hg_TPL == 16)) || (H_TPL == 24 && Hg_TPL == 8);

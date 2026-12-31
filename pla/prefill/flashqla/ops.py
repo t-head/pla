@@ -44,6 +44,7 @@ own raw batch.
 import atexit
 import math
 import os
+import weakref
 from typing import Optional, Sequence, Set, Tuple, Union
 
 import torch
@@ -140,6 +141,23 @@ def _resolve_raw_cu(
     _sanity.require_host_read(cu_seqlens, "chunk planning")
     resolved = tuple(cu_seqlens.tolist())
     return resolved, tensor_version
+
+
+_last_dense_offsets = None
+
+
+def _dense_offsets(cu: torch.Tensor) -> Tuple[int, ...]:
+    """Reuse versioned host bounds without creating an unused device chunk map."""
+    global _last_dense_offsets
+    cached = _last_dense_offsets
+    if cached is not None and cached[0]() is cu and cached[1] == cu._version:
+        return cached[2]
+    values, version = _resolve_raw_cu(cu, CHUNK_SIZE)
+    # Inference tensors have no version counter. A host mirror supplied by
+    # the caller is the only way to avoid a new read in that case.
+    if version is not None:
+        _last_dense_offsets = (weakref.ref(cu), version, values)
+    return values
 
 
 def _current_stream_key(tensor: torch.Tensor) -> Tuple[Optional[int], int]:
@@ -490,7 +508,7 @@ def chunk_gated_delta_rule_fwd(
                     or cu_seqlens.device not in (torch.device("cpu"), q.device)):
                 raise ValueError("GDN64 expects one int32/int64 sequence [0,T]")
             if raw_cu is None:
-                raw_cu, _ = _resolve_raw_cu(cu_seqlens, CHUNK_SIZE)
+                raw_cu = _dense_offsets(cu_seqlens)
         if raw_cu is not None and tuple(raw_cu) != (0, num_tokens):
             raise ValueError("GDN64 requires one complete unpadded sequence [0,T]")
         if final_state_dtype not in (None, torch.float32):
@@ -501,7 +519,8 @@ def chunk_gated_delta_rule_fwd(
                 raise ValueError("GDN64 requires contiguous FP32 initial_state [1,128,64,64]")
             initial_state.record_stream(torch.cuda.current_stream(q.device))
         sums, a, o, ht = flashqla_cute._gdn64_fwd(
-            q, k, v, g, beta, initial_state, float(scale), output_final_state)
+            q, k, v, g, beta, initial_state, float(scale), output_final_state,
+            os.environ.get("PLA_FLASHQLA_TC02_FOLDED", "1") != "0")
         if is_inference:
             empty = o.new_empty(0)
             return empty, empty, o, empty, empty

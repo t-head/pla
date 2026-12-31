@@ -453,7 +453,7 @@ __forceinline__ __device__ void kkt_aiu_swzl_write_k_cs32(
 //      per-warp drains just that warp's cube. The prior single-thread variant
 //      serialized all 4 cubes and left 3 warps' FIFOs empty (breaking the
 //      per-thread wait_group discipline the fused_fwd pipeline relies on). ----
-template <typename Element, int DK = KKT_DK>
+template <typename Element>
 __forceinline__ __device__ void kkt_aiu_swzl_write_k_cube(
     Element* smem, const Element* gmem, int row_stride_elems, int rows, int cube) {
 #if defined(__HGGC_ARCH__)
@@ -461,7 +461,7 @@ __forceinline__ __device__ void kkt_aiu_swzl_write_k_cube(
       32 * 32 * 16, typename fq::ElementTraits<Element>::CuteType, /*Trans=*/false,
       /*CUBE_H=*/32, /*CUBE_W=*/32, /*Swzl=*/true>;
   cute::AiuDesc desc;
-  desc.init(reinterpret_cast<const uint8_t*>(gmem), /*h=*/rows, /*w=*/DK,
+  desc.init(reinterpret_cast<const uint8_t*>(gmem), /*h=*/rows, /*w=*/KKT_DK,
             /*stride_w=*/row_stride_elems);
   uint32_t dst_shared = static_cast<uint32_t>(
       __cvta_generic_to_shared(smem + cube * 32 * 32));
@@ -1445,16 +1445,12 @@ kkt_solve_pair_cute_kernel(
 // Lane j owns column j of A = (I + tril(diag(beta) G, -1))^{-1} in registers,
 // so the forward substitution needs only broadcast Gram reads and one beta
 // shuffle per row, with no block or warp barriers inside the recurrence.
-template <int DK>
-struct KktGroupLayout {
-    static_assert(DK == 64 || DK == 128);
-    static constexpr int Gram = KKT_CS * DK * 2;
-    static constexpr int Bytes = Gram + KKT_CS * KKT_CS * sizeof(float);
-};
-constexpr int KKT_GROUP_SMEM_BYTES = KktGroupLayout<KKT_DK>::Bytes;
+constexpr int KKT_GROUP_OFF_K = 0;
+constexpr int KKT_GROUP_OFF_GRAM = KKT_GROUP_OFF_K + KKT_CS * KKT_DK * 2;
+constexpr int KKT_GROUP_SMEM_BYTES = KKT_GROUP_OFF_GRAM + KKT_CS * KKT_CS * 4;
 
 #if defined(FLASHQLA_ARCH_150)
-template <typename Element, int GroupsPerKey = 1, int DK = KKT_DK>
+template <typename Element, int GroupsPerKey = 1>
 __global__ void __launch_bounds__(KKT_NThreads, 12)
 kkt_solve_group_cute_kernel(
     Element* __restrict__ A_out,
@@ -1479,23 +1475,22 @@ kkt_solve_group_cute_kernel(
     const int seq_idx = chunk_indices ? chunk_indices[global_chunk * 2] : 0;
     const int local_chunk = chunk_indices
         ? chunk_indices[global_chunk * 2 + 1] : global_chunk;
-    // DK64 is a single dense sequence with no device-side metadata.
-    const int seq_start = DK == 64 ? 0 : cu_seqlens[seq_idx];
-    const int seq_end = DK == 64 ? num_tokens : cu_seqlens[seq_idx + 1];
+    const int seq_start = cu_seqlens[seq_idx];
+    const int seq_end = cu_seqlens[seq_idx + 1];
     const int chunk_start = seq_start + local_chunk * KKT_CS;
     const int actual = chunk_start < seq_end
         ? kkt_min(KKT_CS, seq_end - chunk_start) : 0;
     if (actual <= 0) return;
 
     extern __shared__ char smem[];
-    Element* K_buf = reinterpret_cast<Element*>(smem);
-    float* Gram = reinterpret_cast<float*>(smem + KktGroupLayout<DK>::Gram);
+    Element* K_buf = reinterpret_cast<Element*>(smem + KKT_GROUP_OFF_K);
+    float* Gram = reinterpret_cast<float*>(smem + KKT_GROUP_OFF_GRAM);
 
-    if (lane == 0 && warp < (DK / 32)) {
+    if (lane == 0 && warp < (KKT_DK / 32)) {
         const Element* src = K +
-            (int64_t)chunk_start * Hg * DK + key_head * DK;
-        kkt_aiu_swzl_write_k_cube<Element, DK>(
-            K_buf, src, Hg * DK, actual, warp);
+            (int64_t)chunk_start * Hg * KKT_DK + key_head * KKT_DK;
+        kkt_aiu_swzl_write_k_cube<Element>(
+            K_buf, src, Hg * KKT_DK, actual, warp);
     }
     kkt_aiu_commit();
 
@@ -1510,7 +1505,7 @@ kkt_solve_group_cute_kernel(
     __syncthreads();
     {
         auto tC = fq::make_acc<KKT_CS, KKT_CS, fq::TiledMmaM32T<Element>, Element>(tx);
-        fq::flashqla_gemm_ss_swzlAB_m32<KKT_CS, KKT_CS, DK, decltype(tC), Element>(
+        fq::flashqla_gemm_ss_swzlAB_m32<KKT_CS, KKT_CS, KKT_DK, decltype(tC), Element>(
             K_buf, K_buf, tx, tC);
         fq::store_acc_to_smem_fp32<fq::TiledMmaM32T<Element>>(
             tC, Gram, KKT_CS, KKT_CS, KKT_CS, tx);
@@ -1545,7 +1540,7 @@ kkt_solve_group_cute_kernel(
     }
 }
 #else
-template <typename Element, int GroupsPerKey = 1, int DK = KKT_DK>
+template <typename Element, int GroupsPerKey = 1>
 __global__ void __launch_bounds__(KKT_NThreads, 12)
 kkt_solve_group_cute_kernel(
     Element* __restrict__, const Element* __restrict__,

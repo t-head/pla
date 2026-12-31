@@ -113,6 +113,17 @@ def _mapping_and_boundaries():
     for x, y in zip(actual, expected):
         torch.testing.assert_close(x.float(), y, rtol=0, atol=0)
 
+    # Also exercise a full folded tile pair without a collinearity repair.
+    # At t=31 the rotating key selects the same j+32 row as above.
+    token = torch.arange(64, device=q.device).view(-1, 1)
+    head = torch.arange(HG, device=q.device).view(1, -1)
+    rotating = eye[(token + head + 1) % D].unsqueeze(0).bfloat16()
+    dense = (inputs[0][:, :64], rotating, inputs[2][:, :64], g[:, :64], beta[:, :64])
+    actual = _run(dense, h0)
+    expected = _reference(dense, h0)
+    for x, y in zip(actual, expected):
+        torch.testing.assert_close(x.float(), y, rtol=0, atol=0)
+
 
 def _require_tc02():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9):
@@ -143,6 +154,122 @@ def test_gdn_d64_rejects_unsupported_inputs():
     ):
         with pytest.raises(ValueError):
             chunk_gated_delta_rule_fwd(**dict(valid, **invalid))
+
+
+@torch.inference_mode(False)
+def test_gdn_d64_rechecks_mutated_offsets(monkeypatch):
+    import pytest
+
+    _require_tc02()
+    from pla.prefill.flashqla import chunk_gated_delta_rule_fwd
+
+    # Sanity mode reads offsets itself, bypassing the versioned dense cache.
+    monkeypatch.delenv("PLA_SANITY_CHECK", raising=False)
+    inputs = _inputs(33, torch.Generator(device="cuda").manual_seed(33))
+    cu = torch.tensor([0, 33], device="cuda", dtype=torch.int32)
+
+    def run():
+        return chunk_gated_delta_rule_fwd(
+            *inputs, cu_seqlens=cu, auto_cp=False, is_inference=False)[2]
+
+    version = cu._version
+    expected = run()
+    assert torch.equal(expected, run())
+    cu[1] = 32
+    assert cu._version > version
+    with pytest.raises(ValueError, match="complete unpadded sequence"):
+        run()
+    cu[1] = 33
+    assert torch.equal(expected, run())
+
+
+@torch.inference_mode()
+def test_gdn_d64_return_modes():
+    _require_tc02()
+    from pla.prefill.flashqla import chunk_gated_delta_rule_fwd
+
+    rng = torch.Generator(device="cuda").manual_seed(328)
+    inputs = _inputs(33, rng)
+    h0 = torch.randn(1, H, D, D, device="cuda", generator=rng, dtype=torch.float32) * 0.1
+    saved = h0.clone()
+
+    def run(inference, return_state):
+        result = chunk_gated_delta_rule_fwd(
+            *inputs, initial_state=h0, auto_cp=False,
+            is_inference=inference, output_final_state=return_state)
+        assert isinstance(result, tuple) and len(result) == 5
+        assert torch.equal(h0, saved)
+        return result
+
+    sums, a, output, _, state = run(False, True)
+    assert state is not None and sums.numel() and a.numel()
+    no_state = run(False, False)
+    assert no_state[3] is None and no_state[4] is None
+    for tensor, expected in zip(no_state[:3], (sums, a, output)):
+        torch.testing.assert_close(tensor, expected, rtol=0, atol=0)
+    for return_state in (False, True):
+        result = run(True, return_state)
+        torch.testing.assert_close(result[2], output, rtol=0, atol=0)
+        for index in (0, 1, 3, 4):
+            empty = result[index]
+            assert empty.numel() == 0 and empty.device == output.device
+            assert empty.dtype == output.dtype
+
+
+@torch.inference_mode()
+def test_gdn_d64_strong_decay():
+    _require_tc02()
+    rng = torch.Generator(device="cuda").manual_seed(100)
+    for tokens in (64, 65):
+        inputs = _inputs(tokens, rng)
+        g, beta = inputs[3:]
+        # An isolated reset inside a tile can overflow exp(g_i - g_j) above
+        # the causal diagonal. Those masked values must never reach the output.
+        g[:, 49] = -100.0
+        beta.fill_(1.0)
+        h0 = torch.randn(1, H, D, D, device="cuda", generator=rng, dtype=torch.float32) * 0.1
+        expected = _reference(inputs, h0)
+        actual = _run(inputs, h0)
+        _report(actual, expected, case="strong_decay", tokens=tokens)
+        reset = _metrics(actual[0][:, 49], expected[0][:, 49])
+        assert reset["nonfinite"] == 0 and reset["rel_l2"] < REL_L2_LIMIT, reset
+
+
+@torch.inference_mode()
+def test_gdn_d64_alternating_keys():
+    _require_tc02()
+    q = torch.zeros(1, 64, HG, D, dtype=torch.bfloat16, device="cuda")
+    q[..., 0] = 0.25
+    q[..., 1] = (15 ** 0.5) / 4
+    q[:, 1::2, :, 1].neg_()
+    v = q.new_ones(1, 64, H, D)
+    v[:, 0::4] = -1
+    v[:, 1::4] = -1
+    g = torch.zeros(1, 64, H, device="cuda")
+    inputs = q, q.clone(), v, g, torch.full_like(g, 0.9)
+    _report(_run(inputs, None), _reference(inputs, None), case="alternating_keys")
+
+
+@torch.inference_mode()
+def test_gdn_d64_repeated_keys(monkeypatch):
+    _require_tc02()
+    rng = torch.Generator(device="cuda").manual_seed(521)
+    for tokens in (128, 129):
+        q, k, v, g, beta = _inputs(tokens, rng)
+        # Only one Q/K head is collinear. Its four V heads require an
+        # accurate replay, while all other heads retain their normal path.
+        k[:, 1:, 7] = k[:, :1, 7].clone()
+        q[:, :, 7] = k[:, :, 7]
+        g[:, :, 28:32] = -0.01
+        beta[:, :, 28:32] = 0.9
+        inputs = q, k, v, g, beta
+        h0 = torch.randn(1, H, D, D, device="cuda", generator=rng) * 0.1
+        expected = _reference(inputs, h0)
+        for folded in ("0", "1"):
+            monkeypatch.setenv("PLA_FLASHQLA_TC02_FOLDED", folded)
+            actual = _run(inputs, h0)
+            _report(actual, expected, case="repeated_keys", tokens=tokens, folded=folded)
+            assert _metrics(actual[1][:, 28:32], expected[1][:, 28:32])["rel_l2"] < 1e-4
 
 
 @torch.inference_mode()
