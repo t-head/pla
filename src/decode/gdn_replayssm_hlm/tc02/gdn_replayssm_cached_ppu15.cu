@@ -284,8 +284,8 @@ bool try_small_t1(const CachedVerify& p, hggcStream_t stream) {
 // Preserve the original dispatch for packed/strided inputs and nonzero offsets.
 bool try_register_i64(const CachedVerify& p, hggcStream_t stream) {
   const int64_t work = int64_t(p.batch) * p.value_heads;
-  const bool decode = p.max_steps == 1 && work >= 128;
-  const bool verify = (p.max_steps == 3 || p.max_steps == 4) && work >= 128;
+  const bool decode = p.max_steps == 1 && work >= 64;
+  const bool verify = (p.max_steps == 3 || p.max_steps == 4) && work >= 64;
   if ((!decode && !verify) || p.state.dtype != F32 || !processed_fp32_gates(p) ||
       p.offsets.data || p.slots.data != p.replay.data || p.slots.dtype != I64 ||
       p.replay.dtype != I64 || p.lengths.dtype != I64 || p.buffers.dtype != I64 ||

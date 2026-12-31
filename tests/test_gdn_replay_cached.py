@@ -1284,6 +1284,102 @@ class LifecycleTests(DeviceBase):
         self.bits(u_buf[:4], t.full((4,), 7, dtype=t.bfloat16))
         self.bits(u_buf[-4:], t.full((4,), 7, dtype=t.bfloat16))
 
+    def test_layered_commit_fp32_values_8byte_aligned(self):
+        # Contiguous BF16 old_u shifted by 4 elements is 8-byte aligned (not 16B).
+        # heads=64 (>48, <=384) exercises 810E FP32 SIMT FMA (load_bf16x4) and 890P ShortSplits=1.
+        t, device = self.t, self.device
+        decay = 1 - 2**-10  # Rounds to 1 in BF16; requires FP32 accumulation precision.
+        state = t.ones((1, 1, 64, 128, 128), dtype=t.float32, device=device)
+        k = t.ones((1, 1, 2, 16, 8, 128), dtype=t.bfloat16, device=device)
+        k[..., 1::3] = 0
+        k[:, :, 0, 2:] = float("nan")
+        u_buf = t.full((2 * 16 * 64 * 128 + 8,), 7, dtype=t.bfloat16, device=device)
+        u_view = u_buf[4:-4].view(1, 1, 2, 16, 64, 128)
+        self.assertEqual(u_view.data_ptr() & 15, 8)
+        u_view.zero_()
+        u_view[..., 0, 0, :, ::2] = 1
+        gates = t.zeros((1, 1, 2, 64, 16), dtype=t.float32, device=device)
+        gates[..., 1] = math.log(decay)
+        getattr(self.adapter, COMMIT)(
+            ssm_states=state, old_u=u_view, old_k=k, old_G=gates,
+            replay_work_items=t.tensor([[0, 0, 2, 0]], dtype=t.int32, device=device),
+            n_writes=t.tensor(1, dtype=t.int32, device=device), history_size=16)
+        expected = t.full(state.shape, decay, dtype=t.float32)
+        expected[..., ::2, :] *= 2
+        expected[..., 1::3] = decay
+        t.testing.assert_close(self.cpu(state), expected, atol=1e-6, rtol=1e-6)
+        self.bits(u_buf[:4], t.full((4,), 7, dtype=t.bfloat16))
+        self.bits(u_buf[-4:], t.full((4,), 7, dtype=t.bfloat16))
+
+    def test_layered_commit_fp32_short_and_grid_stride_graph(self):
+        # heads=216 hits 890P ShortSplits=1 and 810E fma_grid=216;
+        # heads=1280 hits 810E fma_grid=1024 grid-stride loop and 890P TwoPass=false.
+        t, device = self.t, self.device
+        configs = (
+            ("short_heads_216", 9, 4, 2, 6, (0, 1, 3, 4, 0)),
+            ("grid_stride_heads_1280", 4, 20, 8, 16, (1, 0, 20, 7)),
+        )
+        commit = getattr(self.adapter, COMMIT)
+        for label, layers, batch, h, hv, actives in configs:
+            with self.subTest(config=label):
+                slots = batch + 1
+                state = t.ones((layers, slots, hv, 128, 128), dtype=t.float32, device=device)
+                scale = t.tensor([[(1 + (l * hv + i) % 7) * 0.25 for i in range(hv)]
+                                  for l in range(layers)], dtype=t.float32, device=device)
+                u = scale.view(layers, 1, 1, 1, hv, 1).expand(
+                    layers, slots, 2, 16, hv, 128).to(t.bfloat16).contiguous()
+                k = t.ones((layers, slots, 2, 16, h, 128), dtype=t.bfloat16, device=device)
+                k[:, :, 1].neg_()
+                k[..., 1::2] = 0
+                gates = -(t.arange(1, 17, dtype=t.float32, device=device) * 0.0625)
+                gates = gates.view(1, 1, 1, 1, 16).expand(layers, slots, 2, hv, 16).contiguous()
+                rows = [[10, 1, 16, 0], [20, 2, 0, 1], [30, -1, -99, -99]]
+                if batch == 4:
+                    rows.append([40, 3, 7, 1])
+                else:
+                    for r in range(3, batch):
+                        rows.append([r, r + 1, (r * 5) % 17, r % 2])
+                for _, slot, count, bank in rows:
+                    if slot >= 0:
+                        k[:, slot, 1 - bank, :] = float("nan")
+                        if count > 0 and count < 16:
+                            k[:, slot, bank, count:] = float("nan")
+                        elif count == 0:
+                            k[:, slot, bank, :] = float("nan")
+                items = t.tensor(rows, dtype=t.int32, device=device)
+                n = t.zeros(1, dtype=t.int32, device=device)
+                kwargs = dict(ssm_states=state, old_u=u, old_k=k, old_G=gates,
+                              replay_work_items=items, n_writes=n, history_size=16)
+                commit(**kwargs)
+                graph = t.cuda.CUDAGraph()
+                with t.cuda.graph(graph):
+                    commit(**kwargs)
+                scale_cpu = self.cpu(scale)
+                ones_slot = t.ones((layers, hv, 128, 128), dtype=t.float32)
+                for active in actives:
+                    state.fill_(1.0)
+                    n.fill_(active)
+                    graph.replay()
+                    t.cuda.synchronize(device)
+                    self.assertEqual(int(n), active)
+                    written = {}
+                    for _, slot, count, bank in rows[:active]:
+                        if slot >= 0 and count > 0:
+                            written[slot] = (count, bank)
+                    for slot in range(slots):
+                        if slot not in written:
+                            self.bits(state[:, slot], ones_slot, f"{label} untouched slot {slot}")
+                            continue
+                        count, bank = written[slot]
+                        last = -count * 0.0625
+                        decay = math.exp(last)
+                        weight_sum = math.fsum(math.exp(last + (step + 1) * 0.0625) for step in range(count))
+                        sign = -1.0 if bank == 1 else 1.0
+                        expected = t.full((layers, hv, 128, 128), decay, dtype=t.float32)
+                        even = decay + sign * scale_cpu * weight_sum
+                        expected[..., ::2] = even.view(layers, hv, 1, 1)
+                        t.testing.assert_close(self.cpu(state[:, slot]), expected, atol=1e-5, rtol=1e-5)
+
     def test_layered_descriptors_and_sliced_slot_views(self):
         self._layered_descriptors(CachedCase(B=2, H=1, HV=2))
 
@@ -1449,10 +1545,109 @@ class LifecycleTests(DeviceBase):
             for key in ("out", "u", "hk", "G", "state"):
                 self.bits(d[key], baseline[key], key + " scheduling hint changed values")
 
+    def test_cached_fp32_mid_work_register_i64_inline_overflow(self):
+        # Exercises the PPU1.5 (890P) try_register_i64 work >= 64 route for
+        # both main (count=8) and inline_overflow (count=16) with int64 indices.
+        cases = (
+            (1, 16, 64, 1, 16, False),
+            (1, 16, 64, 4, 16, True),
+            (2, 16, 48, 3, 8, False),
+            (2, 16, 48, 4, 16, False),
+        )
+        for B, H, HV, T, count_val, materialize_overflow in cases:
+            c = CachedCase(B=B, H=H, HV=HV, K=128, V=128, T=T, L=16,
+                           dtype="bfloat16", state_dtype="float32",
+                           gate_mode="raw", norm="l2_outside_sqrt", dot_precision="tf32")
+            counts = [count_val] * B
+            d = make_cached_case(c, counts=counts, shared_mapping=True,
+                                 integer="int64", device=self.device)
+            before = copy_case(d)
+            expected, masks = reference_cached(before)
+            work = self.overflow_work(before)
+            items = None
+            n_items = None
+            if materialize_overflow:
+                padded = [[931, s, p, b] for s, _, p, b in work]
+                while len(padded) < B:
+                    padded.append([-91, 0, 0, 0])
+                items = self.t.tensor(padded[:B], dtype=self.t.int32, device=self.device)
+                n_items = self.t.tensor([len(work)], dtype=self.t.int32, device=self.device)
+            with self.subTest(B=B, H=H, HV=HV, T=T, count=count_val, deferred=materialize_overflow):
+                getattr(self.adapter, UPDATE)(**adapter_kwargs(d, items=items, n_items=n_items))
+                self.t.cuda.synchronize(self.device)
+                self.check_writes(d, before, expected, masks)
+                self.read_only(d, before, state=False)
+                if materialize_overflow:
+                    self.bits(d["state"], before["state"], "deferred update must not fold state")
+                else:
+                    self.check_fold(d, before, work)
+
+    def test_cached_fp32_stream_large_grid_paths(self):
+        # Exercises the PPU1.1 (810E) tc01_fp32_stream_kernel rows >= 128 path
+        # across T in {1, 3, 4}, count in {0, 8, 14, 16}, raw/processed gates,
+        # int32/int64 indices, inline/deferred overflow, null slots, NaN canaries,
+        # and strided/unaligned q/k/v inputs.
+        cases = (
+            (8, 4, 16, 1, "raw", "int32", False, False, ()),
+            (5, 16, 48, 3, "processed", "int64", False, True, ()),
+            (16, 4, 16, 4, "raw", "int32", False, False, (15,)),
+            (8, 4, 16, 4, "raw", "int64", True, False, ()),
+        )
+        cycle = [0, 8, 14, 16]
+        for B, H, HV, T, gate_mode, integer, deferred, strided_qkv, null_rows in cases:
+            c = CachedCase(B=B, H=H, HV=HV, K=128, V=128, T=T, L=16,
+                           dtype="bfloat16", state_dtype="float32",
+                           gate_mode=gate_mode, norm="l2_outside_sqrt", dot_precision="tf32")
+            counts = [cycle[i % len(cycle)] for i in range(B)]
+            d = make_cached_case(
+                c, counts=counts, shared_mapping=True, null_rows=null_rows,
+                strided=False, integer=integer, device=self.device,
+            )
+            if strided_qkv:
+                # Exercise unaligned/strided q, k, v while keeping history/state contiguous.
+                for key in ("q", "k", "v"):
+                    src = d[key]
+                    pad = self.t.full((src.shape[0], src.shape[1] + 1, *src.shape[2:]),
+                                      float("nan"), dtype=src.dtype, device=self.device)
+                    pad[:, 1:].copy_(src)
+                    d[key] = pad[:, 1:]
+            # Plant NaN canaries in unused tail history slots for partial rows.
+            for row in range(B):
+                if row in null_rows:
+                    continue
+                cnt = counts[row]
+                if cnt < c.L:
+                    rep = int(d["replays"][row])
+                    buf = int(d["buffers"][rep])
+                    d["u"][rep, buf, cnt:].fill_(float("nan"))
+                    d["hk"][rep, buf, cnt:].fill_(float("nan"))
+                    d["G"][rep, buf, :, cnt:].fill_(float("nan"))
+            before = copy_case(d)
+            expected, masks = reference_cached(before)
+            work = self.overflow_work(before)
+            items = None
+            n_items = None
+            if deferred:
+                padded = [[931, s, p, b] for s, _, p, b in work]
+                while len(padded) < B:
+                    padded.append([-91, 0, 0, 0])
+                items = self.t.tensor(padded[:B], dtype=self.t.int32, device=self.device)
+                n_items = self.t.tensor([len(work)], dtype=self.t.int32, device=self.device)
+            with self.subTest(B=B, H=H, HV=HV, T=T, gate=gate_mode, integer=integer, deferred=deferred):
+                getattr(self.adapter, UPDATE)(**adapter_kwargs(d, items=items, n_items=n_items))
+                self.t.cuda.synchronize(self.device)
+                self.check_writes(d, before, expected, masks)
+                self.read_only(d, before, state=False)
+                if deferred:
+                    self.bits(d["state"], before["state"], "deferred update must not fold state")
+                else:
+                    self.check_fold(d, before, work)
+
 
 RANGE_CASES = ("negative_count", "large_count", "negative_buffer", "large_buffer", "wide_buffer", "nonzero_start",
                "wide_count", "wide_start", "source_oob", "replay_oob", "cu_decreasing", "cu_too_long", "cu_endpoint",
-               "commit_n_negative", "commit_n_overflow", "commit_buffer")
+               "commit_n_negative", "commit_n_overflow", "commit_buffer",
+               "commit_fp32_128_n_negative", "commit_fp32_128_n_overflow", "commit_fp32_128_buffer")
 
 
 class BoundaryTests(DeviceBase):
@@ -1611,6 +1806,22 @@ class BoundaryTests(DeviceBase):
         name = OPTIONS.range_case
         d = make_cached_case(CachedCase(), counts=[3, 7, 11], explicit_cu=True, integer="int64", device=self.device)
         r = int(d["replays"][0])
+        if name.startswith("commit_fp32_128_"):
+            t, device = self.t, self.device
+            state = t.ones((1, 2, 64, 128, 128), dtype=t.float32, device=device)
+            u = t.zeros((1, 2, 2, 16, 64, 128), dtype=t.bfloat16, device=device)
+            k = t.zeros((1, 2, 2, 16, 8, 128), dtype=t.bfloat16, device=device)
+            gates = t.zeros((1, 2, 2, 64, 16), dtype=t.float32, device=device)
+            items = t.tensor([[83, 1, 3, 2 if name.endswith("buffer") else 0]],
+                             dtype=t.int32, device=device)
+            n = t.tensor(-1 if name.endswith("n_negative") else 2 if name.endswith("n_overflow") else 1,
+                         dtype=t.int32, device=device)
+            with self.assertRaises((ValueError, RuntimeError, AssertionError)):
+                getattr(self.adapter, COMMIT)(
+                    ssm_states=state, old_u=u, old_k=k, old_G=gates,
+                    replay_work_items=items, n_writes=n, history_size=16)
+                t.cuda.synchronize(device)
+            return  # No more GPU operations in the poisoned child context.
         if name.startswith("commit_"):
             items = self.t.tensor([[83, r, 3, 2 if name == "commit_buffer" else 0]],
                                   dtype=self.t.int32, device=self.device)
