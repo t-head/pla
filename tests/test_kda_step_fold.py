@@ -314,6 +314,34 @@ def _check_padding_commit(api, *, rollback):
     "TC02 required",
 )
 class TestKdaStepFold(unittest.TestCase):
+    def _require_fp64_repair(self):
+        from pla.decode import kda_replayssm_sglang as api
+
+        if not api._C._kda_step_fold_fp64_repair:
+            self.skipTest("requires a build with PLA_KDA_NATIVE_FP64_REPAIR=1")
+
+    def test_repair_mode(self):
+        from pla.decode import kda_replayssm_sglang as api
+
+        # A saturated update selects the repair path only in a protected
+        # build. The next ordinary window must reset any prior tag.
+        for dtype in _STATE_DTYPES:
+            with self.subTest(dtype=dtype):
+                _, x, (q, k, _) = self._undamped_window(dtype, 2, 1)
+                x["recurrent_state"].fill_(2**26)
+                x["beta"].fill_(20)
+                q.fill_(1)
+                k.fill_(1)
+                tag = x["g_cache"][0, 0, x["g_cache"].size(2)//2, 0]
+                tag.fill_(1.)
+                out = api.kda_step_fold_verify(**x)
+                self.assertTrue(torch.isfinite(out).all())
+                self.assertEqual(tag.item(), float(api._C._kda_step_fold_fp64_repair))
+                x["mixed_qkv"].zero_()
+                x["beta"].zero_()
+                api.kda_step_fold_verify(**x)
+                self.assertEqual(tag.item(), 0.)
+
     def test_kda_step_fold(self):
         for t in range(2, 9):
             for sliding, norm in ((False, False), (True, True)):
@@ -528,6 +556,7 @@ class TestKdaStepFold(unittest.TestCase):
         materialize(page)
 
     def test_projection_cancellation(self):
+        self._require_fp64_repair()
         from pla.decode import kda_replayssm_sglang as api
 
         cases = ((2, False), (8, False), (7, True), (8, True))
@@ -572,6 +601,7 @@ class TestKdaStepFold(unittest.TestCase):
             _close(x["d_cache"][:1, :, :t], d)
 
     def test_triangular_cancellation_per_token(self):
+        self._require_fp64_repair()
         from pla.decode import kda_replayssm_sglang as api
 
         for t, dtype in itertools.product((2, 4, 8), _STATE_DTYPES):
@@ -654,6 +684,7 @@ class TestKdaStepFold(unittest.TestCase):
                 self.assertTrue(torch.isfinite(api.kda_step_fold_verify(**{**x, **records})).all())
 
     def test_repaired_prefix_survives_materialize_and_next_verify(self):
+        self._require_fp64_repair()
         for dtype in _STATE_DTYPES:
             for t in (2, 4, 8):
                 with self.subTest(dtype=dtype, steps=t):
@@ -784,6 +815,7 @@ class TestKdaStepFold(unittest.TestCase):
             self.assertTrue((pending[:, 1] == 1).all())
 
     def test_state_and_projection_residuals(self):
+        self._require_fp64_repair()
         for dtype, t in itertools.product(_STATE_DTYPES, range(2, 9)):
             with self.subTest(dtype=dtype, steps=t):
                 self._check_state_and_projection_residuals(dtype, t)
@@ -852,6 +884,7 @@ class TestKdaStepFold(unittest.TestCase):
         return state, x, x["mixed_qkv"].view(batch, t, 256).split((64, 64, 128), -1)
 
     def test_finite_inputs_overflow_reductions(self):
+        self._require_fp64_repair()
         from pla.decode import kda_replayssm_sglang as api
 
         for dtype, t in itertools.product(_STATE_DTYPES, (2, 4, 8)):
@@ -877,6 +910,7 @@ class TestKdaStepFold(unittest.TestCase):
                                                expected, rtol=1.e-5, atol=0.)
 
     def test_rms_overflow_retains_normalized_values(self):
+        self._require_fp64_repair()
         from pla.decode import kda_replayssm_sglang as api
 
         for dtype in _STATE_DTYPES:
@@ -896,6 +930,7 @@ class TestKdaStepFold(unittest.TestCase):
             torch.testing.assert_close(out.cpu().double(), ref, rtol=.005, atol=0.)
 
     def test_accepted_update_without_query(self):
+        self._require_fp64_repair()
         from pla.decode import kda_replayssm_sglang as api
 
         for dtype, t in itertools.product(_STATE_DTYPES, range(2, 9)):
@@ -938,6 +973,7 @@ class TestKdaStepFold(unittest.TestCase):
                 self.assertTrue(torch.equal(state["recurrent_state"], exported["recurrent_state"]))
 
     def test_replay_range_and_coordinate_residual(self):
+        self._require_fp64_repair()
         from pla.decode import kda_replayssm_sglang as api
 
         for dtype, t in itertools.product(_STATE_DTYPES, range(2, 9)):

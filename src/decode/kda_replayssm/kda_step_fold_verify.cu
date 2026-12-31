@@ -141,9 +141,8 @@ DEV int projection_column(int k) {
 }
 
 template<int S> struct __align__(128) Projection {
-  // The MMA uses only 2*S of its 16 columns. Pack beta*V after the
-  // solved columns, reusing the spare space for short windows.
-  float qw[4*S < 16 ? 16 : 4*S][K];
+  // Only repair builds need beta*V beyond the 2*S solved columns.
+  float qw[kNativeNumericalProtection && 4*S > 16 ? 4*S : 16][K];
   float retained[S];
   DEV float* beta_v(int t, int v) { return &qw[2*S + 2*t + v/K][v%K]; }
 
@@ -402,15 +401,17 @@ DEV int front(const Verify& in, int H, int L, int record, int scratch, int bos,
   const long base=((long)record*H+h)*L;
   const long rec_off=base*K+tid;
   __shared__ int remaining;
-  // An RMS gain above 2^20 can expose a lost coordinate directly.
-  if (!tid) repair = in.norm && in.eps < 0x1p-40f ? -1 : 0;
+  if constexpr (kNativeNumericalProtection) {
+    // An RMS gain above 2^20 can expose a lost coordinate directly.
+    if (!tid) repair = in.norm && in.eps < 0x1p-40f ? -1 : 0;
+  }
   if (tid >= 64) {
     // A live VERIFY row owns its record. Read the pending length while
     // the other warps convolve, then clear it after the first CTA barrier.
     const int n = in.state.pending[long(record)*H+h];
     const int a = unsigned(n) <= 8 && n <= L/2 ? n : 0;
-    // The tag and count are independent loads. Ignore the tag on an empty row.
-    const bool precise = in.state.log_g[repair_tag(in.state, base)] == 1.f && a != 0;
+    const bool precise = kNativeNumericalProtection && a != 0 &&
+                         in.state.log_g[repair_tag(in.state, base)] == 1.f;
     if (tid == 64) remaining = precise ? 0 : a;
     if (precise) fold_precise(in.state, state, base, a, tid - 64, 64);
     else if (a) prep(work.hist, in.state, base, a, tid - 64);
@@ -524,26 +525,28 @@ DEV int front(const Verify& in, int H, int L, int record, int scratch, int bos,
     const float qt = __shfl_sync(0xffffffffu, inv, is_q ? row : S + row + 1, 32);
     if (tid < Layout::SUMS) {
       const float sum = partial[0][tid] + partial[1][tid];
-      // Check the unnormalized sum too: rsqrt(+inf) is a finite zero.
-      bool unstable = nonfinite(sum);
       total[tid] = tid < 2 * S ? inv : sum * kp * qt;
-      // An isolated update can nearly erase H in the key direction
-      // even if no current query or later key observes that direction.
-      if (tid >= S && tid < 2 * S) {
-        const float update = total[Layout::BETA_OFF + tid - S] * (sum * inv * inv);
-        work.coeff.retained[tid - S] = sum > 0.f ? 1.f - update : 0.f;
-        unstable |= update >= 1.f - 0x1p-10f;
-        // When the regularizer is below 1/16 of FP32 relative epsilon,
-        // a rounded unit key can erase a residual even for dense Q and
-        // substantial decay. Only request inspection, not FP64 yet.
-        if (sum * 0x1p-27f >= L2_EPS) atomicCAS(&repair, 0, -1);
+      if constexpr (kNativeNumericalProtection) {
+        // Check the unnormalized sum too: rsqrt(+inf) is a finite zero.
+        bool unstable = nonfinite(sum);
+        // An isolated update can nearly erase H in the key direction
+        // even if no current query or later key observes that direction.
+        if (tid >= S && tid < 2 * S) {
+          const float update = total[Layout::BETA_OFF + tid - S] * (sum * inv * inv);
+          work.coeff.retained[tid - S] = sum > 0.f ? 1.f - update : 0.f;
+          unstable |= update >= 1.f - 0x1p-10f;
+          // When the regularizer is below 1/16 of FP32 relative epsilon,
+          // a rounded unit key can erase a residual even for dense Q and
+          // substantial decay. Only request inspection, not FP64 yet.
+          if (sum * 0x1p-27f >= L2_EPS) atomicCAS(&repair, 0, -1);
+        }
+        // Nearly parallel pairs can already be ill-conditioned before solving.
+        if (tid >= Layout::KK_OFF) {
+          const float corr = fabsf(total[tid]) * (is_q ? 1.f / scale : 1.f);
+          unstable |= corr * total[Layout::BETA_OFF + col] >= 1.f - 0x1p-10f;
+        }
+        if (unstable) atomicExch(&repair, 1);
       }
-      // Nearly parallel pairs can already be ill-conditioned before solving.
-      if (tid >= Layout::KK_OFF) {
-        const float corr = fabsf(total[tid]) * (is_q ? 1.f / scale : 1.f);
-        unstable |= corr * total[Layout::BETA_OFF + col] >= 1.f - 0x1p-10f;
-      }
-      if (unstable) atomicExch(&repair, 1);
     }
   }
   __syncthreads();
@@ -554,9 +557,11 @@ DEV int front(const Verify& in, int H, int L, int record, int scratch, int bos,
     float cum = 1.f;
 #pragma unroll
     for (int t = 0; t < S; ++t) {
-      // A weakly damped or unobserved update can lose one state
-      // coordinate without affecting either projection in this step.
-      inspect |= k[t] != 0.f && (q[t] == 0.f || d[t] >= 1.f - 0x1p-20f);
+      if constexpr (kNativeNumericalProtection) {
+        // A weakly damped or unobserved update can lose one state
+        // coordinate without affecting either projection in this step.
+        inspect |= k[t] != 0.f && (q[t] == 0.f || d[t] >= 1.f - 0x1p-20f);
+      }
       cum *= d[t];
       const float wk = cum * k[t] * total[S + t];
       float uk = wk;
@@ -570,8 +575,10 @@ DEV int front(const Verify& in, int H, int L, int record, int scratch, int bos,
       }
       const float beta = total[Layout::BETA_OFF + t];
       in.state.key[rec_off+t*K]=k[t]*total[S+t];
-      *reinterpret_cast<float2*>(work.coeff.beta_v(t, 2 * tid)) =
-          make_float2(beta * v[t].x, beta * v[t].y);
+      if constexpr (kNativeNumericalProtection) {
+        *reinterpret_cast<float2*>(work.coeff.beta_v(t, 2 * tid)) =
+            make_float2(beta * v[t].x, beta * v[t].y);
+      }
       k[t] = uk * beta;
       v[t] = make_float2(uv.x * beta, uv.y * beta);
       const float wq = cum * q[t] * total[t];
@@ -584,33 +591,38 @@ DEV int front(const Verify& in, int H, int L, int record, int scratch, int bos,
         pv.x = fmaf(r, v[p].x, pv.x);
         pv.y = fmaf(r, v[p].y, pv.y);
       }
-      // One update is covered by the pair test. For multiple updates, flag
-      // a nonzero half-vector whose solved coefficients have collapsed.
-      const auto lost = [](float before, float after) {
-        const unsigned live = __ballot_sync(0xffffffffu, fabsf(after) > 0x1p-10f * fabsf(before));
-        return !live && before != 0.f;
-      };
-      if (t >= 1) collapsed |= lost(wq, pq);
-      if (t >= 2) collapsed |= lost(wk, uk);
+      if constexpr (kNativeNumericalProtection) {
+        // One update is covered by the pair test. For multiple updates, flag
+        // a nonzero half-vector whose solved coefficients have collapsed.
+        const auto lost = [](float before, float after) {
+          const unsigned live = __ballot_sync(0xffffffffu, fabsf(after) > 0x1p-10f * fabsf(before));
+          return !live && before != 0.f;
+        };
+        if (t >= 1) collapsed |= lost(wq, pq);
+        if (t >= 2) collapsed |= lost(wk, uk);
+      }
       reinterpret_cast<float2*>(work.sol.U[t])[tid]=v[t];
       // Each K8 MMA consumes two columns from each of four lanes. A
       // 16-byte BF16 load holds twice as many columns as its FP32 peer.
       const int col = projection_column<StateT>(tid);
       work.coeff.qw[2*t][col] = pq;
       work.coeff.qw[2*t+1][col] = k[t];
-      if constexpr (std::is_same_v<StateT, float>) {
+      if constexpr (kNativeNumericalProtection && std::is_same_v<StateT, float>) {
         coeff_norm[t] = fabsf(pq);
         coeff_norm[S + t] = fabsf(k[t]);
       }
       reinterpret_cast<float2*>(value_bias[t])[tid] = pv;
     }
-    // Keep the state contribution when a product of gates would underflow.
-    // The same repair tag protects the subsequent accepted-prefix Fold.
-    if (collapsed || cum < 0x1p-115f) atomicExch(&repair, 1);
-    else if (inspect) atomicCAS(&repair, 0, -1);  // Never downgrade a full repair.
+    if constexpr (kNativeNumericalProtection) {
+      // Keep the state contribution when a product of gates would underflow.
+      // The same repair tag protects the subsequent accepted-prefix Fold.
+      if (collapsed || cum < 0x1p-115f) atomicExch(&repair, 1);
+      else if (inspect) atomicCAS(&repair, 0, -1);  // Never downgrade a full repair.
+    }
+    constexpr int used = kNativeNumericalProtection ? 4 * S : 2 * S;
 #pragma unroll
-    for (int t = 4 * S; t < 16; ++t) work.coeff.qw[t][tid] = 0.f;
-    if constexpr (std::is_same_v<StateT, float>) {
+    for (int t = used; t < 16; ++t) work.coeff.qw[t][tid] = 0.f;
+    if constexpr (kNativeNumericalProtection && std::is_same_v<StateT, float>) {
       group_sums<2 * S, 32>(coeff_norm, lane, [&](int t, float sum) {
         work.coeff.abs_sum[t][warp] = sum;
       });
@@ -755,7 +767,7 @@ DEV void precise_verify(const Verify& in, int bos, int record, long base, const 
 // overflow when squared. Keep its scale and product wide until normalized.
 DEV float4 normalize_row(float4 o, float eps) {
   const float sum = bfly_add(o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w, 32);
-  if (!nonfinite(sum)) {
+  if (!kNativeNumericalProtection || !nonfinite(sum)) {
     const float inv = rsqrtf(sum * (1.f / V) + eps);
     return make_float4(o.x * inv, o.y * inv, o.z * inv, o.w * inv);
   }
@@ -845,7 +857,7 @@ DEV void project(const StateRows<StateT>& state, const StateT* checkpoint,
   for (int j = 0; j < Tile::Parts; ++j) {
 #pragma unroll
     for (int r = 0; r < Tile::Rows; ++r) {
-      if constexpr (!Tile::bf16) {
+      if constexpr (kNativeNumericalProtection && !Tile::bf16) {
         const float4 h = state.x[r][j];
         peak[r] = fmaxf(peak[r], fmaxf(fmaxf(fabsf(h.x), fabsf(h.y)),
                                        fmaxf(fabsf(h.z), fabsf(h.w))));
@@ -864,7 +876,7 @@ DEV void project(const StateRows<StateT>& state, const StateT* checkpoint,
         };
         const A h = fragment_a(fragment(2*g), fragment(2*g+1), i);
         awmma::mma_sync(acc[g], h, coeff, acc[g]);
-        if constexpr (Tile::bf16) {
+        if constexpr (kNativeNumericalProtection && Tile::bf16) {
 #pragma unroll
           for (int z = 0; z < 4; ++z)
             squares[z] = fmaf(h.x[z], h.x[z], squares[z]);
@@ -876,7 +888,7 @@ DEV void project(const StateRows<StateT>& state, const StateT* checkpoint,
   for (int r = 0; r < Tile::Rows; ++r) {
 #pragma unroll
     for (int i = W / 2; i; i >>= 1)
-      if constexpr (!Tile::bf16)
+      if constexpr (kNativeNumericalProtection && !Tile::bf16)
         peak[r] = fmaxf(peak[r], __shfl_xor_sync(0xffffffffu, peak[r], i, 32));
   }
 #pragma unroll
@@ -890,7 +902,7 @@ DEV void project(const StateRows<StateT>& state, const StateT* checkpoint,
         if (t < S) {
           float& value = acc[r / 2].x[4 * i + 2 * (r % 2) + side];
           float delta = value;
-          if constexpr (!Tile::bf16) {
+          if constexpr (kNativeNumericalProtection && !Tile::bf16) {
             const auto& norm = p.abs_sum[side * S + t];
             const float bound = peak[r] * (norm[0] + norm[1]);
             const bool danger = bound > 0.f && fabsf(value) <= 0x1p-18f * bound;
@@ -901,19 +913,22 @@ DEV void project(const StateRows<StateT>& state, const StateT* checkpoint,
           float& dst = side ? sol.U[t][v] : f.bias[t][v];
           const float bias = dst;
           dst = side ? bias - delta : bias + delta;
-          if (side) risk = fmaxf(risk, 0.125f * state_risk(p, t, v, dst));
-          const float scale = side ? 0.125f : 1.f;
-          if constexpr (Tile::bf16) {
-            value = scale * fmaf(-0x1p19f, fabsf(dst), fabsf(bias));
-            risk = fmaxf(risk, value);
-          } else {
-            risk = fmaxf(risk, scale * cancellation(dst, bias, delta));
+          if constexpr (kNativeNumericalProtection) {
+            if (side) risk = fmaxf(risk, 0.125f * state_risk(p, t, v, dst));
+            const float scale = side ? 0.125f : 1.f;
+            if constexpr (Tile::bf16) {
+              value = scale * fmaf(-0x1p19f, fabsf(dst), fabsf(bias));
+              risk = fmaxf(risk, value);
+            } else {
+              risk = fmaxf(risk, scale * cancellation(dst, bias, delta));
+            }
           }
         }
       }
     }
   }
 
+  if constexpr (!kNativeNumericalProtection) return;
   if constexpr (Tile::bf16) {
     // Gate decay and I - beta*k*k^T are contractions. The solved Q and
     // scaled K columns have L2 norm <= 1/8. Cauchy-Schwarz bounds the
@@ -1050,8 +1065,10 @@ __global__ __launch_bounds__(128) void kda_k64_step_fold_verify(Verify in) {
   __syncthreads();
   project<S>(rows, state, work.coeff, f, work.sol, repair);
   __syncthreads();
-  if (repair < 0) check_coordinates(in.state, base, state, work.sol, repair);
-  const bool precise = repair > 0;
+  if constexpr (kNativeNumericalProtection) {
+    if (repair < 0) check_coordinates(in.state, base, state, work.sol, repair);
+  }
+  const bool precise = kNativeNumericalProtection && repair > 0;
   if (!tid) {
     in.state.log_g[repair_tag(in.state, base)] = float(precise);
     in.state.pending[rec_row] = 0;
@@ -1104,7 +1121,7 @@ __global__ __launch_bounds__(128) void materialize(State s, IndexArg slots, Inde
   __shared__ FoldFP32 hist;
   auto* state = static_cast<StateT*>(s.h) + long(layer)*s.h_layer_stride
                 + long(slot)*s.h_slot_stride + long(head)*V*K;
-  if (s.log_g[repair_tag(s, rec_row * s.length)] == 1.f) {
+  if (kNativeNumericalProtection && s.log_g[repair_tag(s, rec_row * s.length)] == 1.f) {
     fold_precise(s, state, rec_row * s.length, a, tid, blockDim.x);
     return;
   }

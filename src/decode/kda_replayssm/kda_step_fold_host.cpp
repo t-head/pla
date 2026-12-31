@@ -389,6 +389,7 @@ void materialize(const Tensor& h,const Tensor& d,const Tensor& k,const Tensor& g
 }  // namespace
 
 void register_kda_step_fold(pybind11::module_& m) {
+  m.attr("_kda_step_fold_fp64_repair") = pybind11::bool_(pla::kda_mtp::kNativeNumericalProtection);
   m.def("kda_step_fold_verify", &verify);
   m.def("_validate_kda_step_fold_commit", &validate_rollback);
   m.def("kda_step_fold_commit", &commit<true>);

@@ -289,9 +289,14 @@ def kda_step_fold_verify(
     and BF16 activations and output. D, normalized K and log-gate are separate
     contiguous FP32 [slots,H,L,128/64/64] buffers with 2*T <= L <= 32.
     Reserve L >= 2*max(T) when changing window sizes. Preserve both halves
-    as one opaque window until Fold. Repaired D/K use paired FP32 words
-    and a repair flag in the second half of the gate buffer. Out-of-range
-    D uses a scaled pair in reverse order. pending_lens is
+    as one opaque window until Fold.
+
+    The default FP32 path does not repair severe cancellation or overflow.
+    Build with ``PLA_KDA_NATIVE_FP64_REPAIR=1`` for conditioning checks and
+    selective FP64 recomputation. Repaired records use the second half for
+    D/K low words and a tag. Consume pending records with the same build.
+
+    pending_lens is
     int32 [slots,H], initially zero. Each live slot, record and scratch row is
     unique within the batch. ssm_state_indices select H and record_indices
     select the records, pending lengths and conv state. Negative slots denote
