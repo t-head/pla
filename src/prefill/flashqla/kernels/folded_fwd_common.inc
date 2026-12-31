@@ -663,19 +663,37 @@ __device__ __forceinline__ void folded_kkt_body(
   diagonal[col * LD + 16] =
       D == 64 ? early_beta : (lane < actual ? beta[(int64_t)(begin + lane) * heads + head] : 0.f);
   __syncwarp();
-  float column[16];
-  CUTE_UNROLL
-  for (int i = 0; i < 16; ++i)
-    column[i] = 0.f;
-  CUTE_UNROLL
-  for (int row = 0; row < 16; ++row) {
-    float sum = 0.f;
+  if constexpr (D == 64) {
+    // Keep one partial sum per remaining row in registers. Resolving the
+    // column at compile time avoids dynamic indexing into a 16-float array.
+    // Every dot product still accumulates in ascending column order.
+    float sums[16] = {};
+    cute::for_each(cute::make_seq<16>{}, [&](auto I) {
+      constexpr int row = decltype(I)::value;
+      // Each half-warp solves its own diagonal block. The row's beta
+      // is already in the corresponding lane from the early load.
+      const float b = __shfl_sync(0xffffffffu, early_beta, row, 16);
+      const float x = col == row ? 1.f : (col < row ? -b * sums[row] : 0.f);
+      diagonal[row * LD + col] = x;
+      CUTE_UNROLL
+      for (int j = row + 1; j < 16; ++j)
+        sums[j] = fmaf(gram[(half * 16 + j) * C + half * 16 + row], x, sums[j]);
+    });
+  } else {
+    float column[16];
     CUTE_UNROLL
-    for (int j = 0; j < row; ++j)
-      sum += gram[(half * 16 + row) * C + half * 16 + j] * column[j];
-    column[row] =
-        col == row ? 1.f : (col < row ? -diagonal[row * LD + 16] * sum : 0.f);
-    diagonal[row * LD + col] = column[row];
+    for (int i = 0; i < 16; ++i)
+      column[i] = 0.f;
+    CUTE_UNROLL
+    for (int row = 0; row < 16; ++row) {
+      float sum = 0.f;
+      CUTE_UNROLL
+      for (int j = 0; j < row; ++j)
+        sum += gram[(half * 16 + row) * C + half * 16 + j] * column[j];
+      column[row] =
+          col == row ? 1.f : (col < row ? -diagonal[row * LD + 16] * sum : 0.f);
+      diagonal[row * LD + col] = column[row];
+    }
   }
   __syncwarp();
   if (actual > 16) {

@@ -47,8 +47,13 @@ storage. The non-folded path reserves up to 17 MiB of temporary storage
 for 1024 rows, plus 2 MiB for state when T > 1024 and the caller does not
 request it. Those buffers are allocated even when no head is marked.
 The public gate prefix sums and ungated A still use the original 32-row
-tiles. Reordering FP32 operations can change the last bits of the state
-and rounding of the BF16 output.
+tiles. The D64 solves accumulate each dot product in ascending column
+order. Two warps share a Gram tile and a QK tile. Each half-warp forms
+both gated matrices for one V head using the same decay product.
+The forward reads K in both orientations from one swizzled shared tile.
+It accumulates four independent FP32 state increments before merging each
+with the carried state in a single FMA. Keep this final FMA separate from
+the matrix products to limit drift on long sequences without decay.
 
 Run from a checkout matching the installed binary.
 
@@ -71,4 +76,6 @@ The repair benchmark alternates two native extensions on the same
 inputs. It varies the number of marked Q/K heads for repeated keys,
 near-collinear keys and a short run confined to one tile. It checks
 unmarked heads and both public auxiliary tensors for exact equality.
-Use the independent sequential FP32 tests above to check accuracy.
+Add `--require-exact` to check all output and state values against the
+previous tiled FP32 implementation. Use the independent sequential FP32
+tests above to check accuracy.

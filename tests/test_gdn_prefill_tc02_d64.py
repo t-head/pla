@@ -367,6 +367,24 @@ def test_gdn_d64_repair_unit_decay():
 
 
 @torch.inference_mode()
+def test_gdn_d64_repair_partial_tiles():
+    _require_tc02()
+    rng = torch.Generator(device="cuda").manual_seed(673)
+    heads = torch.arange(H, device="cuda")
+    h0 = torch.randn(1, H, D, D, device="cuda", generator=rng) * 0.1
+    for tail in range(1, 16):
+        # Every key head is marked in the first tile. The second tile must
+        # zero-fill K and V but leave the state unchanged on padded rows.
+        q, k, v, g, beta = _inputs(16 + tail, rng)
+        k = F.normalize(k[:, :1].float() + 0.04 * k.float(), dim=-1).bfloat16()
+        # Distinct gates across rows and heads expose fragment mix-ups.
+        g[:, 16, ::3] = -100.0
+        beta[:, -1, 1::3] = 1.0
+        inputs = q, k, v, g, beta
+        _check_repaired_heads(_run(inputs, h0), _reference(inputs, h0), heads)
+
+
+@torch.inference_mode()
 def test_gdn_d64_all_heads_repair_return_modes():
     _require_tc02()
     from pla.prefill.flashqla import chunk_gated_delta_rule_fwd
