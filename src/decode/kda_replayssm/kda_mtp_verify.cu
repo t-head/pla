@@ -66,9 +66,15 @@
 namespace {
 
 using BF16 = __ppu_bfloat16;
+using pla::kda_mtp::bf16_perm_raw8;
+using pla::kda_mtp::bf16_perm_u4_offset;
+using pla::kda_mtp::bf16_perm_unpack8;
+using pla::kda_mtp::bf16_unpack4;
 using pla::kda_mtp::IndexArg;
 using pla::kda_mtp::ring_offset;
 using pla::kda_mtp::state_load4;
+using pla::kda_mtp::state_load4_bf16_raw;
+using pla::kda_mtp::state_load8_bf16_raw;
 
 // Branch-free: an int64 index's low word (== static_cast<int>, little endian)
 // is int32 element 2*i. A wide/narrow branch made the compiler drain every
@@ -526,15 +532,37 @@ __global__ __launch_bounds__(THREADS) void verify_kernel(
   }
 
   float4 st[PASSES_PB][KeyVectors];
+  if constexpr (sizeof(StateT) == sizeof(BF16)) {
+    static_assert(KGRPS % 2 == 0 && KeyVectors % 2 == 0);
+    uint4 raw_st[PASSES_PB][KeyVectors / 2];
 #pragma unroll
-  for (int p = 0; p < PASSES_PB; ++p) {
-    const int v = v_local + (i_vs * PASSES_PB + p) * VROWS;
-    const StateT* row = h0 + (long)slot *
-        (NATIVE ? native.state_slot_stride : replay.state.slot) +
-        ((long)i_hv * DIM + v) * DK;
+    for (int p = 0; p < PASSES_PB; ++p) {
+      const int v = v_local + (i_vs * PASSES_PB + p) * VROWS;
+      const StateT* row = h0 + (long)slot *
+          (NATIVE ? native.state_slot_stride : replay.state.slot) +
+          ((long)i_hv * DIM + v) * DK;
 #pragma unroll
-    for (int i = 0; i < KeyVectors; ++i)
-      st[p][i] = state_load4(row + 4 * (k_grp + KGRPS * i));
+      for (int j = 0; j < KeyVectors / 2; ++j)
+        raw_st[p][j] = state_load8_bf16_raw(
+            row + bf16_perm_u4_offset<KGRPS>(k_grp, j));
+    }
+#pragma unroll
+    for (int p = 0; p < PASSES_PB; ++p)
+#pragma unroll
+      for (int j = 0; j < KeyVectors / 2; ++j)
+        bf16_perm_unpack8(raw_st[p][j], k_grp & 1,
+                          st[p][2 * j], st[p][2 * j + 1]);
+  } else {
+#pragma unroll
+    for (int p = 0; p < PASSES_PB; ++p) {
+      const int v = v_local + (i_vs * PASSES_PB + p) * VROWS;
+      const StateT* row = h0 + (long)slot *
+          (NATIVE ? native.state_slot_stride : replay.state.slot) +
+          ((long)i_hv * DIM + v) * DK;
+#pragma unroll
+      for (int i = 0; i < KeyVectors; ++i)
+        st[p][i] = state_load4(row + 4 * (k_grp + KGRPS * i));
+    }
   }
 
   __syncthreads();
@@ -855,7 +883,7 @@ struct VerifySteps {
 // Assign one key and an adjacent pair of values to each thread. Both warps
 // contribute to the same triangular solve as verify_steps_kernel. The initial
 // checkpoint is read only for the final projection.
-template <int S, typename... Norm>
+template <int S, typename StateT = float, typename... Norm>
 __global__ __launch_bounds__(64) void verify64_steps(
     const BF16* __restrict__ x_q, const BF16* __restrict__ x_k,
     const BF16* __restrict__ x_v, const BF16* __restrict__ g_in,
@@ -869,7 +897,7 @@ __global__ __launch_bounds__(64) void verify64_steps(
     float* __restrict__ ring_g, float* __restrict__ ring_beta,
     IndexArg slot_idx, IndexArg scratch_idx, IndexArg cu, int H, int L,
     float scale, float lower_bound, VerifyStrides strides,
-    const float* __restrict__ h0, Norm... norm) {
+    const StateT* __restrict__ h0, Norm... norm) {
   constexpr int K = 64, V = 128;
   static_assert(S >= 2 && S <= 10 && sizeof...(Norm) <= 1);
   using Layout = VerifySteps<S>;
@@ -1045,15 +1073,28 @@ __global__ __launch_bounds__(64) void verify64_steps(
   // Project four rows at a time to reuse the query vectors across rows.
   constexpr int Group = 8, Rows = 4, RowStep = 64 / Group, Vec = K / (4 * Group);
   const int kg = tid % Group;
-  const float4* state = reinterpret_cast<const float4*>(h0 + ((long)slot * H + h) * K * V);
+  const StateT* state_base = h0 + (long)slot * replay.state.slot + (long)h * K * V;
 #pragma unroll
   for (int row = tid / Group; row < V; row += Rows * RowStep) {
     float4 sv[Rows][Vec];
+    if constexpr (sizeof(StateT) == sizeof(BF16)) {
+      static_assert(Vec == 2);
+      uint4 raw[Rows];
+      const int u4_off = bf16_perm_u4_offset<Group>(kg, 0);
 #pragma unroll
-    for (int p = 0; p < Rows; ++p)
+      for (int p = 0; p < Rows; ++p)
+        raw[p] = state_load8_bf16_raw(state_base + (row + p * RowStep) * K + u4_off);
 #pragma unroll
-      for (int i = 0; i < Vec; ++i)
-        sv[p][i] = state[(row + p * RowStep) * (K / 4) + kg + i * Group];
+      for (int p = 0; p < Rows; ++p)
+        bf16_perm_unpack8(raw[p], kg & 1, sv[p][0], sv[p][1]);
+    } else {
+      const float4* state = reinterpret_cast<const float4*>(state_base);
+#pragma unroll
+      for (int p = 0; p < Rows; ++p)
+#pragma unroll
+        for (int i = 0; i < Vec; ++i)
+          sv[p][i] = state[(row + p * RowStep) * (K / 4) + kg + i * Group];
+    }
     float dot[Rows][S] = {};
 #pragma unroll
     for (int i = 0; i < Vec; ++i)
@@ -3601,15 +3642,37 @@ __global__ __launch_bounds__((MODE == Out::kNormWide256 || MODE == Out::kNormWid
     }
     return;
   }
+  constexpr bool BF16_STATE = sizeof(StateT) == sizeof(BF16);
+  // Single-step BF16 verify is memory-bound and wins with branchless 128-bit
+  // warp-permuted loads; multi-step BF16 verify is VALU/IALU-bound and wins
+  // with shuffle-free 64-bit loads at lower VGPR pressure.
+  constexpr bool BF16_USE_U4 = BF16_STATE && (STEPS == 1);
+  static_assert(!BF16_STATE || (!NATIVE && GROUPS % 2 == 0 && VECTORS % 2 == 0));
+  constexpr int BF16_PAIRS = VECTORS / 2;
   const int kg = tid % GROUPS, rlocal = tid / GROUPS;
   const long state_stride = NATIVE ? native.state_slot_stride : replay.state.slot;
   const StateT* state = h0 + (long)slot * state_stride + ((long)h * DIM + row0) * DK;
-  float4 early[EARLY > 0 ? EARLY : 1][VECTORS];
+  float4 early[(!BF16_STATE && EARLY > 0) ? EARLY : 1][VECTORS];
+  uint4 early_raw8[(BF16_USE_U4 && EARLY > 0) ? EARLY : 1][BF16_USE_U4 ? BF16_PAIRS : 1];
+  uint2 early_raw4[((BF16_STATE && !BF16_USE_U4) && EARLY > 0) ? EARLY : 1][VECTORS];
 #pragma unroll
-  for (int p = 0; p < EARLY; ++p)
+  for (int p = 0; p < EARLY; ++p) {
+    if constexpr (BF16_USE_U4) {
 #pragma unroll
-    for (int i = 0; i < VECTORS; ++i)
-      early[p][i] = state_load4(state + (rlocal + p * PASS_ROWS) * DK + 4 * (kg + GROUPS * i));
+      for (int j = 0; j < BF16_PAIRS; ++j)
+        early_raw8[p][j] = state_load8_bf16_raw(
+            state + (rlocal + p * PASS_ROWS) * DK + bf16_perm_u4_offset<GROUPS>(kg, j));
+    } else if constexpr (BF16_STATE) {
+#pragma unroll
+      for (int i = 0; i < VECTORS; ++i)
+        early_raw4[p][i] = state_load4_bf16_raw(
+            state + (rlocal + p * PASS_ROWS) * DK + 4 * (kg + GROUPS * i));
+    } else {
+#pragma unroll
+      for (int i = 0; i < VECTORS; ++i)
+        early[p][i] = state_load4(state + (rlocal + p * PASS_ROWS) * DK + 4 * (kg + GROUPS * i));
+    }
+  }
 
   __shared__ float partial[WARPS][Layout::SUMS];
   __shared__ float total[Layout::TOTAL];
@@ -3732,16 +3795,17 @@ __global__ __launch_bounds__((MODE == Out::kNormWide256 || MODE == Out::kNormWid
                                  [&](int i, float s) { partial[warp][i] = s; });
   }
   __syncthreads();
-  if constexpr (MODE == Out::kPlainTile6) {
-    // Each warp owns the same twelve norms. Its full set of lanes exchanges
-    // them before publishing its subset of the two triangular corrections.
+  if constexpr (MODE == Out::kPlainTile6 || BF16_STATE) {
+    // Each warp computes the 2*STEPS norms once and exchanges them by shuffle
+    // before publishing its subset of the two triangular corrections.
+    static_assert(2 * STEPS <= 32, "norms fit in one warp");
     if (warp < (Layout::SUMS + 31) / 32) {
-    auto reduced = [&](int i) {
-      float s = partial[0][i];
+      auto reduced = [&](int i) {
+        float s = partial[0][i];
 #pragma unroll
-      for (int w = 1; w < WARPS; ++w) s += partial[w][i];
-      return s;
-    };
+        for (int w = 1; w < WARPS; ++w) s += partial[w][i];
+        return s;
+      };
       float norm = 0.f;
       if (lane < 2 * STEPS) {
         norm = rsqrtf(reduced(lane) + L2_EPS);
@@ -3749,11 +3813,12 @@ __global__ __launch_bounds__((MODE == Out::kNormWide256 || MODE == Out::kNormWid
       }
       const bool is_q = tid >= Layout::KQ_OFF;
       const int i = tid - (is_q ? Layout::KQ_OFF : Layout::KK_OFF);
-      const int row = (i >= 1) + (i >= 3) + (i >= 6) + (i >= 10) + (i >= 15);
+      const int row = (i >= 1) + (i >= 3) + (i >= 6) + (i >= 10) + (i >= 15) +
+                      (i >= 21) + (i >= 28) + (i >= 36) + (i >= 45);
       const int p = i < 0 ? 0 : i - row * (row + 1) / 2;
       const int t = row + !is_q;
-      const float kp = __shfl_sync(0xffffffffu, norm, STEPS + p, 32);
-      const float qt = __shfl_sync(0xffffffffu, norm, is_q ? t : STEPS + t, 32);
+      const float kp = __shfl_sync(0xffffffffu, norm, (STEPS + p) & 31, 32);
+      const float qt = __shfl_sync(0xffffffffu, norm, (is_q ? t : STEPS + t) & 31, 32);
       if (tid < Layout::SUMS)
         total[tid] = tid < 2 * STEPS ? norm : reduced(tid) * kp * qt;
     }
@@ -3864,7 +3929,177 @@ __global__ __launch_bounds__((MODE == Out::kNormWide256 || MODE == Out::kNormWid
     }
   }
   __syncthreads();
-  if constexpr (MODE == Out::kPlainTile6) {
+  if constexpr (BF16_USE_U4) {
+    constexpr bool USE_TILE4 = (plain && STEPS <= 6 && PASSES >= 4);
+    constexpr int ROW_TILE = USE_TILE4 ? 4 : PREFETCH;
+    static_assert(PASSES % ROW_TILE == 0);
+    const int odd = kg & 1;
+    const long out_step = (long)H * DIM;
+    BF16* out_head = plain ? (out + (long)bos * out_step + h * DIM + row0) : nullptr;
+#pragma unroll
+    for (int base = 0; base < PASSES; base += ROW_TILE) {
+      float dot[ROW_TILE][STEPS] = {};
+      uint4 slice_raw[2][ROW_TILE];
+      auto load_slice = [&](int bank, int j) {
+        const int u4_off = bf16_perm_u4_offset<GROUPS>(kg, j);
+#pragma unroll
+        for (int r = 0; r < ROW_TILE; ++r) {
+          const int pass = base + r;
+          slice_raw[bank][r] = pass < EARLY
+              ? early_raw8[pass < EARLY ? pass : 0][j]
+              : state_load8_bf16_raw(state + (rlocal + pass * PASS_ROWS) * DK + u4_off);
+        }
+      };
+      load_slice(0, 0);
+#pragma unroll
+      for (int j = 0; j < BF16_PAIRS; ++j) {
+        if (j + 1 < BF16_PAIRS) load_slice((j + 1) & 1, j + 1);
+        uint4 perm_raw[ROW_TILE];
+#pragma unroll
+        for (int r = 0; r < ROW_TILE; ++r)
+          perm_raw[r] = bf16_perm_raw8(slice_raw[j & 1][r], odd);
+        float4 h_row[ROW_TILE];
+#pragma unroll
+        for (int r = 0; r < ROW_TILE; ++r)
+          h_row[r] = bf16_unpack4(perm_raw[r].x, perm_raw[r].y);
+        const int f4_lo = kg + GROUPS * (2 * j);
+#pragma unroll
+        for (int t = 0; t < STEPS; ++t) {
+          const float4 a = reinterpret_cast<const float4*>(result[t])[f4_lo];
+#pragma unroll
+          for (int r = 0; r < ROW_TILE; ++r) {
+            const float4 h4 = h_row[r];
+            dot[r][t] = fmaf(h4.w, a.w, fmaf(h4.z, a.z,
+                fmaf(h4.y, a.y, fmaf(h4.x, a.x, dot[r][t]))));
+          }
+        }
+#pragma unroll
+        for (int r = 0; r < ROW_TILE; ++r)
+          h_row[r] = bf16_unpack4(perm_raw[r].z, perm_raw[r].w);
+        const int f4_hi = f4_lo + GROUPS;
+#pragma unroll
+        for (int t = 0; t < STEPS; ++t) {
+          const float4 a = reinterpret_cast<const float4*>(result[t])[f4_hi];
+#pragma unroll
+          for (int r = 0; r < ROW_TILE; ++r) {
+            const float4 h4 = h_row[r];
+            dot[r][t] = fmaf(h4.w, a.w, fmaf(h4.z, a.z,
+                fmaf(h4.y, a.y, fmaf(h4.x, a.x, dot[r][t]))));
+          }
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < ROW_TILE; ++r) {
+        const int row = rlocal + (base + r) * PASS_ROWS;
+        group_sums<STEPS, GROUPS>(dot[r], lane, [&](int t, float sum) {
+          const float val = sum + result[STEPS + t][row0 + row];
+          if constexpr (plain)
+            out_head[(long)t * out_step + row] = PLA_FLOAT2BF16(val);
+          else
+            stage[t][row] = val;
+        });
+      }
+    }
+    if constexpr (plain) return;
+  } else if constexpr (BF16_STATE) {
+    if constexpr (plain && STEPS <= 6 && PASSES >= 4) {
+      constexpr int ROW_TILE = 4;
+      static_assert(PASSES % ROW_TILE == 0);
+      const long out_step = (long)H * DIM;
+      BF16* out_head = out + (long)bos * out_step + h * DIM + row0;
+#pragma unroll
+      for (int base = 0; base < PASSES; base += ROW_TILE) {
+        float dot[ROW_TILE][STEPS] = {};
+        uint2 slice_raw[2][ROW_TILE];
+        auto load_slice = [&](int bank, int i) {
+          const int off = 4 * (kg + GROUPS * i);
+#pragma unroll
+          for (int r = 0; r < ROW_TILE; ++r) {
+            const int pass = base + r;
+            slice_raw[bank][r] = pass < EARLY
+                ? early_raw4[pass < EARLY ? pass : 0][i]
+                : state_load4_bf16_raw(state + (rlocal + pass * PASS_ROWS) * DK + off);
+          }
+        };
+        load_slice(0, 0);
+#pragma unroll
+        for (int i = 0; i < VECTORS; ++i) {
+          if (i + 1 < VECTORS) load_slice((i + 1) & 1, i + 1);
+          float4 h_row[ROW_TILE];
+#pragma unroll
+          for (int r = 0; r < ROW_TILE; ++r) {
+            const uint2 raw = slice_raw[i & 1][r];
+            h_row[r] = bf16_unpack4(raw.x, raw.y);
+          }
+          const int f4 = kg + GROUPS * i;
+#pragma unroll
+          for (int t = 0; t < STEPS; ++t) {
+            const float4 a = reinterpret_cast<const float4*>(result[t])[f4];
+#pragma unroll
+            for (int r = 0; r < ROW_TILE; ++r) {
+              const float4 h4 = h_row[r];
+              dot[r][t] = fmaf(h4.w, a.w, fmaf(h4.z, a.z,
+                  fmaf(h4.y, a.y, fmaf(h4.x, a.x, dot[r][t]))));
+            }
+          }
+        }
+#pragma unroll
+        for (int r = 0; r < ROW_TILE; ++r) {
+          const int row = rlocal + (base + r) * PASS_ROWS;
+          group_sums<STEPS, GROUPS>(dot[r], lane, [&](int t, float sum) {
+            out_head[(long)t * out_step + row] =
+                PLA_FLOAT2BF16(sum + result[STEPS + t][row0 + row]);
+          });
+        }
+      }
+      return;
+    } else {
+      static_assert(!PROTECT, "native protection uses FP32 state");
+#pragma unroll
+      for (int pass = 0; pass < PASSES; pass += PREFETCH) {
+        uint2 loaded_raw[PREFETCH][VECTORS];
+#pragma unroll
+        for (int pair = 0; pair < PREFETCH; ++pair) {
+          const int p = pass + pair;
+#pragma unroll
+          for (int i = 0; i < VECTORS; ++i) {
+            loaded_raw[pair][i] = p < EARLY
+                ? early_raw4[p < EARLY ? p : 0][i]
+                : state_load4_bf16_raw(
+                      state + (rlocal + p * PASS_ROWS) * DK + 4 * (kg + GROUPS * i));
+          }
+        }
+        float dot[PREFETCH][STEPS] = {};
+#pragma unroll
+        for (int i = 0; i < VECTORS; ++i) {
+          float4 s_row[PREFETCH];
+#pragma unroll
+          for (int pair = 0; pair < PREFETCH; ++pair) {
+            const uint2 raw = loaded_raw[pair][i];
+            s_row[pair] = bf16_unpack4(raw.x, raw.y);
+          }
+          const int f4 = kg + GROUPS * i;
+#pragma unroll
+          for (int p = 0; p < STEPS; ++p) {
+            const float4 a = reinterpret_cast<const float4*>(result[p])[f4];
+#pragma unroll
+            for (int pair = 0; pair < PREFETCH; ++pair) {
+              const float4 s = s_row[pair];
+              dot[pair][p] = fmaf(s.w, a.w, fmaf(s.z, a.z,
+                  fmaf(s.y, a.y, fmaf(s.x, a.x, dot[pair][p]))));
+            }
+          }
+        }
+#pragma unroll
+        for (int pair = 0; pair < PREFETCH; ++pair) {
+          const int row = rlocal + (pass + pair) * PASS_ROWS;
+          group_sums<STEPS, GROUPS>(dot[pair], lane, [&](int step, float s) {
+            stage[step][row] = s + result[STEPS + step][row0 + row];
+          });
+        }
+      }
+    }
+  } else if constexpr (MODE == Out::kPlainTile6) {
     static_assert(STEPS == 6 && VS == 1 && !NATIVE && sizeof(StateT) == sizeof(float));
     constexpr int ROW_TILE = 4;
     static_assert(PASSES % ROW_TILE == 0);
@@ -4336,9 +4571,9 @@ void launch_onorm(void* out, const OnormArgs& onorm, int rows, int H,
       static_cast<BF16*>(out), onorm, rows, H);
 }
 
-// Cache lazy/eager resident CTA counts per thread and window for the current
-// device. Refresh on device changes; failed queries use lazy and may retry.
-template <int STEPS>
+// Cache lazy/eager resident CTA counts per thread, window, and state dtype
+// for the current device. Refresh on device changes; failed queries use lazy.
+template <int STEPS, typename StateT = float>
 bool verify_steps_eager_at(int64_t ctas, int device) {
   const int64_t forced = verify_eager_override();
   if (forced != 0) return forced > 0;
@@ -4349,10 +4584,10 @@ bool verify_steps_eager_at(int64_t ctas, int device) {
     if (hggcDeviceGetAttribute(&cus, hggcDevAttrMultiProcessorCount, device) !=
             hggcSuccess ||
         hggcOccupancyMaxActiveBlocksPerMultiprocessor(
-            &lazy, verify_steps_kernel<STEPS, 1, false, Out::kPlain>, 128, 0) !=
+            &lazy, verify_steps_kernel<STEPS, 1, false, Out::kPlain, false, StateT>, 128, 0) !=
             hggcSuccess ||
         hggcOccupancyMaxActiveBlocksPerMultiprocessor(
-            &eager, verify_steps_kernel<STEPS, 1, true, Out::kPlain>, 128, 0) !=
+            &eager, verify_steps_kernel<STEPS, 1, true, Out::kPlain, false, StateT>, 128, 0) !=
             hggcSuccess)
       return false;
     caps = std::pair<int64_t, int64_t>(static_cast<int64_t>(cus) * lazy,
@@ -4415,11 +4650,19 @@ bool verify_tc02_39cu_at(int device) {
   return verify_cc8_minor_at(device) == 9 && verify_compute_units_at(device) == 39;
 }
 
-template <int STEPS>
+template <int STEPS, typename StateT = float>
 bool verify_steps_eager_tc02(int64_t ctas, bool norm, int device, bool tc02_39cu,
                              bool float_aligned_l16) {
   const int64_t forced = verify_eager_override();
   if (forced != 0) return forced > 0;
+  if constexpr (std::is_same_v<StateT, BF16>) {
+    // Double-buffered 4-row BF16 projection hides per-pass HBM latency without
+    // holding 16 VGPRs of early state across the channel/triangle phases once
+    // STEPS >= 4; STEPS <= 3 has low enough registers to follow occupancy.
+    if constexpr (STEPS >= 4) {
+      if (!norm) return false;
+    }
+  }
   if (tc02_39cu && float_aligned_l16) {
     if constexpr (STEPS == 2) {
       if (norm) {
@@ -4440,7 +4683,7 @@ bool verify_steps_eager_tc02(int64_t ctas, bool norm, int device, bool tc02_39cu
       }
     }
   }
-  return verify_steps_eager_at<STEPS>(ctas, device);
+  return verify_steps_eager_at<STEPS, StateT>(ctas, device);
 }
 
 bool verify_single_pass4_at(int H, int N, int device, bool norm) {
@@ -4525,7 +4768,7 @@ void launch_verify_typed(
   if (strides.replay.key_dim == 64) {
     // Dense rectangular windows use the same projected-state algorithm.
     // Keep the recurrent kernel for non-dense rings and general windows.
-    if constexpr (std::is_same_v<StateT, float>) {
+    if constexpr (std::is_same_v<StateT, float> || std::is_same_v<StateT, BF16>) {
       if (strides.replay.dense_rings && aligned_weights && strides.replay.state_aligned &&
           verify_fast_gate() >= 0 && (int64_t)H * N >= verify_fast_gate() &&
           t_loop >= 2 && t_loop <= 10 && current_device_is_ppu15()) {
@@ -4534,60 +4777,64 @@ void launch_verify_typed(
             ((reinterpret_cast<uintptr_t>(x_v) | reinterpret_cast<uintptr_t>(cs_v) |
               reinterpret_cast<uintptr_t>(ic_v) | reinterpret_cast<uintptr_t>(ring_rawv) |
               reinterpret_cast<uintptr_t>(out)) & 3u) == 0;
-        const int64_t v64_mode = pla::kda_mtp::verify64_opt_mode();
         const auto launch = [&](auto steps) {
           constexpr int count = decltype(steps)::value;
           if (packed64) {
-            if (v64_mode == 2) {
-              if (norm)
-                verify64_steps_256<count, OnormArgs>
-                    <<<dim3(H, N), 256, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
-              else
-                verify64_steps_256<count>
-                    <<<dim3(H, N), 256, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);
-              return;
-            }
-            if (v64_mode >= 1) {
-              if (v64_mode == 3) {
+            // The optional DK64 kernels take FP32 checkpoints. BF16 uses
+            // the typed packed kernel below for every VERIFY64 mode.
+            if constexpr (std::is_same_v<StateT, float>) {
+              const int64_t v64_mode = pla::kda_mtp::verify64_opt_mode();
+              if (v64_mode == 2) {
                 if (norm)
-                  verify64_steps_opt<count, 2, false, OnormArgs>
+                  verify64_steps_256<count, OnormArgs>
+                      <<<dim3(H, N), 256, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
+                else
+                  verify64_steps_256<count>
+                      <<<dim3(H, N), 256, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);
+                return;
+              }
+              if (v64_mode >= 1) {
+                if (v64_mode == 3) {
+                  if (norm)
+                    verify64_steps_opt<count, 2, false, OnormArgs>
+                        <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
+                  else
+                    verify64_steps_opt<count, 2, false>
+                        <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);
+                  return;
+                }
+                if (v64_mode == 4) {
+                  if (norm)
+                    verify64_steps_opt<count, 1, false, OnormArgs>
+                        <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
+                  else
+                    verify64_steps_opt<count, 1, false>
+                        <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);
+                  return;
+                }
+                if (v64_mode == 5) {
+                  if (norm)
+                    verify64_steps_opt<count, 1, true, OnormArgs>
+                        <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
+                  else
+                    verify64_steps_opt<count, 1, true>
+                        <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);
+                  return;
+                }
+                if (norm)
+                  verify64_steps_opt<count, 2, true, OnormArgs>
                       <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
                 else
-                  verify64_steps_opt<count, 2, false>
+                  verify64_steps_opt<count, 2, true>
                       <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);
                 return;
               }
-              if (v64_mode == 4) {
-                if (norm)
-                  verify64_steps_opt<count, 1, false, OnormArgs>
-                      <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
-                else
-                  verify64_steps_opt<count, 1, false>
-                      <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);
-                return;
-              }
-              if (v64_mode == 5) {
-                if (norm)
-                  verify64_steps_opt<count, 1, true, OnormArgs>
-                      <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
-                else
-                  verify64_steps_opt<count, 1, true>
-                      <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);
-                return;
-              }
-              if (norm)
-                verify64_steps_opt<count, 2, true, OnormArgs>
-                    <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
-              else
-                verify64_steps_opt<count, 2, true>
-                    <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);
-              return;
             }
             if (norm)
-              verify64_steps<count, OnormArgs>
+              verify64_steps<count, StateT, OnormArgs>
                   <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS, onorm);
             else
-              verify64_steps<count>
+              verify64_steps<count, StateT>
                   <<<dim3(H, N), 64, 0, stream>>>(PLA_VERIFY_STEPS_ARGS);
             return;
           }
@@ -4662,8 +4909,8 @@ void launch_verify_typed(
     case 4: PLA_VERIFY_STEPS_MODES(STEPS, 4, false, Out::kStage) break;        \
     case 2: PLA_VERIFY_STEPS_MODES(STEPS, 2, false, Out::kStage) break;        \
     default:                                                                   \
-      if (verify_steps_eager_tc02<STEPS>(static_cast<int64_t>(H) * N, norm,    \
-                                         device, tc02_39cu, float_aligned_l16)) \
+      if (verify_steps_eager_tc02<STEPS, StateT>(static_cast<int64_t>(H) * N, norm, \
+                                                 device, tc02_39cu, float_aligned_l16)) \
         PLA_VERIFY_STEPS_MODES(STEPS, 1, true, Out::kNorm)                     \
       else                                                                     \
         PLA_VERIFY_STEPS_MODES(STEPS, 1, false, Out::kNorm)                    \
@@ -4815,7 +5062,8 @@ void launch_verify_typed(
       return;
     }
   }
-  if constexpr (std::is_same_v<StateT, float> && THREADS == 2 * DIM && KGRPS == 4) {
+  if constexpr ((std::is_same_v<StateT, float> || std::is_same_v<StateT, BF16>) &&
+                THREADS == 2 * DIM && KGRPS == 4) {
     const int64_t heads = static_cast<int64_t>(H) * N;
     if (VSPLIT_FORCE == 0 && norm && t_loop == 16 && ring_len == 16 &&
         strides.replay.dense_rings && strides.replay.state_aligned &&
@@ -4837,7 +5085,8 @@ void launch_verify_typed(
   const bool split2 = CAN_SPLIT2 && vsplit == 2;
   if (split2) {
     if constexpr (CAN_SPLIT2) {
-      if constexpr (std::is_same_v<StateT, float> && THREADS == 2 * DIM && KGRPS == 4) {
+      if constexpr ((std::is_same_v<StateT, float> || std::is_same_v<StateT, BF16>) &&
+                    THREADS == 2 * DIM && KGRPS == 4) {
         // Prepare the sixteen-step convolution window once per split on the
         // measured small grids. The 64-CU board crosses over above 128 heads.
         const int64_t heads = static_cast<int64_t>(H) * N;
@@ -4854,7 +5103,8 @@ void launch_verify_typed(
       launch_verify_generic<StateT, 2>(PLA_VERIFY_ARGS);
     }
   } else {
-    if constexpr (std::is_same_v<StateT, float> && THREADS == 2 * DIM && KGRPS == 4) {
+    if constexpr ((std::is_same_v<StateT, float> || std::is_same_v<StateT, BF16>) &&
+                  THREADS == 2 * DIM && KGRPS == 4) {
       const int64_t heads = static_cast<int64_t>(H) * N;
       if (norm && t_loop == 16 && ring_len == 16 && strides.replay.dense_rings &&
           strides.replay.state_aligned && heads >= 256 && heads <= 2560 &&

@@ -488,11 +488,136 @@ def run_mapped_case(dtype, layout="pitched", steps=8, inner=False,
     print(f"PASS fold dtype={dtype} layout={layout} steps={steps} inner={inner} rows={ring_rows} layers={layers}")
 
 
+def run_bf16_fast_paths_case():
+    """Verify BF16 3-group conv scatter, single-step rollback, and DK=64 fast paths."""
+    # 1. H=64, 2 layers, ring_len=6, 3 separate conv groups (dim_width and width_dim), CUDA Graph + overlap fallback.
+    for conv_layout in ("dim_width", "width_dim"):
+        cfg = Cfg(bs=4, pool=8, ring_pool=8, scratch_pool=8, heads=64,
+                  num_spec=5, ring_len=6, layers=2, checkpoint_dtype=torch.bfloat16)
+        ci = build_commit_inputs(cfg)
+        ci["temporal"], _, _ = layout_copy(ci["temporal"], "pitched")
+        ci["state_batch_indices"] = torch.tensor([3, 1, -1, 5], device="cuda", dtype=torch.int32)
+        ci["accept_lens"] = torch.tensor([4, 1, 0, 6], device="cuda", dtype=torch.int32)
+        ci["last_correct_step_indices"] = torch.tensor([3, 0, -1, 5], device="cuda", dtype=torch.int64)
+        ch = 64 * 128
+        if conv_layout == "width_dim":
+            conv = [torch.randn((2, 8, 3, ch), device="cuda", dtype=torch.bfloat16) for _ in range(3)]
+            icw = [torch.randn((2, 8, 6, 3, ch), device="cuda", dtype=torch.bfloat16) for _ in range(3)]
+        else:
+            conv = [torch.randn((2, 8, ch, 3), device="cuda", dtype=torch.bfloat16) for _ in range(3)]
+            icw = [torch.randn((2, 8, 6, ch, 3), device="cuda", dtype=torch.bfloat16) for _ in range(3)]
+        ci["conv"] = conv
+        ci["intermediate_conv_window"] = icw
+        init_h = ci["temporal"].clone()
+        init_c = [t.clone() for t in conv]
+        st = SpecState.from_commit_inputs(ci)
+        kwargs = dict(state_batch_indices=ci["state_batch_indices"],
+                      accept_lens=ci["accept_lens"],
+                      last_correct_step_indices=ci["last_correct_step_indices"],
+                      null_block_id=-1, conv_state_layout=conv_layout)
+        commit_kda_replayssm_after_verify(spec_state=st, **kwargs)
+        fp32_st = copy.copy(st)
+        fp32_st.temporal = init_h.float().clone()
+        fp32_st.conv = [t.clone() for t in init_c]
+        commit_kda_replayssm_after_verify(spec_state=fp32_st, **kwargs)
+        torch.cuda.synchronize()
+        assert torch.equal(st.temporal, fp32_st.temporal.bfloat16()), f"BF16 3-conv {conv_layout} mismatch"
+        for a, b in zip(st.conv, fp32_st.conv):
+            assert torch.equal(a, b), f"BF16 3-conv {conv_layout} conv mismatch"
+        eager_h = st.temporal.clone()
+        eager_c = [t.clone() for t in st.conv]
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            commit_kda_replayssm_after_verify(spec_state=st, **kwargs)
+        st.temporal.copy_(init_h)
+        for t, it in zip(st.conv, init_c):
+            t.copy_(it)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(st.temporal, eager_h), f"BF16 3-conv {conv_layout} graph state mismatch"
+        for a, b in zip(st.conv, eager_c):
+            assert torch.equal(a, b), f"BF16 3-conv {conv_layout} graph conv mismatch"
+        # Overlap fallback: conv[1] aliases conv[0]'s storage.
+        ov_st = copy.copy(st)
+        ov_st.temporal = init_h.clone()
+        ov_c = [init_c[0].clone(), None, init_c[2].clone()]
+        ov_c[1] = ov_c[0]
+        ov_st.conv = ov_c
+        commit_kda_replayssm_after_verify(spec_state=ov_st, **kwargs)
+        torch.cuda.synchronize()
+        assert torch.equal(ov_st.temporal, eager_h), "BF16 overlap fallback state mismatch"
+        print(f"PASS BF16 H=64 3-group conv scatter layout={conv_layout} graph+overlap")
+
+    # 2. H=64, 1 layer, ring_len=1, BF16 single-layer rollback (TiledRollback ROWS=4 BV=64 U4).
+    cfg = Cfg(bs=4, pool=8, ring_pool=8, scratch_pool=8, heads=64,
+              num_spec=0, ring_len=1, layers=1, checkpoint_dtype=torch.bfloat16)
+    ci = build_commit_inputs(cfg)
+    ci["temporal"], _, _ = layout_copy(ci["temporal"], "pitched")
+    ci["state_batch_indices"] = torch.tensor([3, 1, -1, 5], device="cuda", dtype=torch.int32)
+    ci["accept_lens"] = torch.tensor([1, 0, 1, 1], device="cuda", dtype=torch.int32)
+    ci["last_correct_step_indices"] = torch.tensor([0, -1, -1, 0], device="cuda", dtype=torch.int64)
+    init_h = ci["temporal"].clone()
+    init_c = [ci["conv"][0].clone()]
+    st = SpecState.from_commit_inputs(ci)
+    kwargs = dict(state_batch_indices=ci["state_batch_indices"],
+                  accept_lens=ci["accept_lens"],
+                  last_correct_step_indices=ci["last_correct_step_indices"],
+                  null_block_id=-1)
+    commit_kda_replayssm_after_verify(spec_state=st, **kwargs)
+    fp32_st = copy.copy(st)
+    fp32_st.temporal = init_h.float().clone()
+    fp32_st.conv = [t.clone() for t in init_c]
+    commit_kda_replayssm_after_verify(spec_state=fp32_st, **kwargs)
+    torch.cuda.synchronize()
+    assert torch.equal(st.temporal, fp32_st.temporal.bfloat16()), "BF16 H=64 L=1 rollback mismatch"
+    assert torch.equal(st.conv[0], fp32_st.conv[0]), "BF16 H=64 L=1 rollback conv mismatch"
+    eager_h, eager_c = st.temporal.clone(), st.conv[0].clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        commit_kda_replayssm_after_verify(spec_state=st, **kwargs)
+    st.temporal.copy_(init_h)
+    st.conv[0].copy_(init_c[0])
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(st.temporal, eager_h), "BF16 H=64 L=1 rollback graph state mismatch"
+    assert torch.equal(st.conv[0], eager_c), "BF16 H=64 L=1 rollback graph conv mismatch"
+    print("PASS BF16 H=64 L=1 single-layer rollback + graph")
+
+    # 3. DK=64, DV=128 BF16 fast fold (with and without tracking) and single-layer rollback.
+    for layers, track in ((2, False), (2, True), (1, False)):
+        cfg = Cfg(bs=8, pool=16, ring_pool=16, scratch_pool=16, heads=32, key_dim=64,
+                  num_spec=5, ring_len=6, layers=layers, checkpoint_dtype=torch.bfloat16)
+        ci = build_commit_inputs(cfg)
+        ci["state_batch_indices"] = torch.arange(8, device="cuda", dtype=torch.int32)
+        ci["accept_lens"] = torch.tensor([0, 1, 2, 3, 4, 5, 6, 4], device="cuda", dtype=torch.int32)
+        ci["last_correct_step_indices"] = (ci["accept_lens"] - 1).to(torch.int64)
+        init_h = ci["temporal"].clone()
+        init_c = [ci["conv"][0].clone()]
+        st = SpecState.from_commit_inputs(ci)
+        kwargs = dict(state_batch_indices=ci["state_batch_indices"],
+                      accept_lens=ci["accept_lens"],
+                      last_correct_step_indices=ci["last_correct_step_indices"],
+                      null_block_id=-1)
+        if track:
+            kwargs["mamba_track_indices"] = torch.arange(8, 16, device="cuda", dtype=torch.int32)
+            kwargs["mamba_steps_to_track"] = torch.tensor([-1, 0, 0, 1, 2, 1, 3, 0], device="cuda", dtype=torch.int32)
+        commit_kda_replayssm_after_verify(spec_state=st, **kwargs)
+        fp32_st = copy.copy(st)
+        fp32_st.temporal = init_h.float().clone()
+        fp32_st.conv = [t.clone() for t in init_c]
+        commit_kda_replayssm_after_verify(spec_state=fp32_st, **kwargs)
+        torch.cuda.synchronize()
+        assert torch.equal(st.temporal, fp32_st.temporal.bfloat16()), f"BF16 DK64 L={layers} track={track} mismatch"
+        assert torch.equal(st.conv[0], fp32_st.conv[0]), f"BF16 DK64 L={layers} track={track} conv mismatch"
+        print(f"PASS BF16 DK=64 DV=128 fold layers={layers} track={track}")
+
+
 def main():
     for heads in (6, 48, 96):
         run_joint_rollback_case(heads)
     run_joint_rollback_case(8, padded_requests=15)
     run_joint_rollback_case(8, padded_requests=126)
+    run_bf16_fast_paths_case()
     for dtype in (torch.float32, torch.bfloat16):
         for layout in ("pitched", "envelope", "unaligned"):
             run_mapped_case(dtype, layout)

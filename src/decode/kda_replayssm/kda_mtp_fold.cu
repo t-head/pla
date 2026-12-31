@@ -54,11 +54,21 @@
 namespace {
 
 using BF16 = __ppu_bfloat16;
+using pla::kda_mtp::bf16_pack_perm8;
+using pla::kda_mtp::bf16_pack4;
+using pla::kda_mtp::bf16_perm_u4_offset;
+using pla::kda_mtp::bf16_perm_unpack8;
+using pla::kda_mtp::bf16_unpack4;
 using pla::kda_mtp::IndexArg;
+using pla::kda_mtp::PackedConvPair;
 using pla::kda_mtp::RingStrides;
 using pla::kda_mtp::ReplayIO;
 using pla::kda_mtp::state_load4;
+using pla::kda_mtp::state_load4_bf16_raw;
+using pla::kda_mtp::state_load8_bf16_raw;
 using pla::kda_mtp::state_store4;
+using pla::kda_mtp::state_store4_bf16_raw;
+using pla::kda_mtp::state_store8_bf16_raw;
 
 // Branch-free: an int64 index's low word (== static_cast<int>, little endian)
 // is int32 element 2*i. A wide/narrow branch made the compiler drain every
@@ -215,7 +225,7 @@ static_assert(KDIM % 32 == 0, "K must spread evenly over a warp");
 // Stage the whole accepted window once, up front (H20 "attempt C"): barriers
 // drop from 3*n_commit to exactly one. Each warp takes whole steps so its ksq
 // reduction is warp-local; the single __syncthreads only publishes the table.
-template <bool STAGE_VALUES, int DK, int BV>
+template <bool STAGE_VALUES, int DK, int BV, bool RV_ALIGNED = false>
 __device__ __forceinline__ void stage_window(
     float* __restrict__ s_kk, float* __restrict__ s_dc, int warp, int lane,
     int nwarps, int n_commit, const BF16* __restrict__ rawk_p,
@@ -242,12 +252,39 @@ __device__ __forceinline__ void stage_window(
       const uint2 packed = reinterpret_cast<const uint2*>(rk)[lane];
       const float4 gate = reinterpret_cast<const float4*>(gk)[lane];
       const float bv = beta_p[t];
+      const BF16* rv_row = rawv_p + (long)t * V + v_base;
       float values[(BV + 31) / 32];
+      uint2 vraw4{};
+      __ppu_bfloat162 vraw2{};
+      if constexpr (BV == 128 && RV_ALIGNED) {
+        vraw4 = state_load4_bf16_raw(rv_row + 4 * lane);
+      } else if constexpr (BV == 64 && RV_ALIGNED) {
+        vraw2 = reinterpret_cast<const __ppu_bfloat162*>(rv_row)[lane];
+      } else {
+        const bool rv_aligned8 = (reinterpret_cast<uintptr_t>(rv_row) & 7u) == 0;
+        const bool rv_aligned4 = (reinterpret_cast<uintptr_t>(rv_row) & 3u) == 0;
+        if constexpr (BV == 128) {
+          if (rv_aligned8) vraw4 = state_load4_bf16_raw(rv_row + 4 * lane);
+          else {
 #pragma unroll
-      for (int i = 0; i < (BV + 31) / 32; ++i) {
-        const int v = lane + i * 32;
-        values[i] = v < BV && v_base + v < V ?
-            PLA_BF162FLOAT(rawv_p[(long)t * V + v_base + v]) : 0.f;
+            for (int i = 0; i < 4; ++i)
+              values[i] = PLA_BF162FLOAT(rv_row[lane + i * 32]);
+          }
+        } else if constexpr (BV == 64) {
+          if (rv_aligned4) vraw2 = reinterpret_cast<const __ppu_bfloat162*>(rv_row)[lane];
+          else {
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+              values[i] = PLA_BF162FLOAT(rv_row[lane + i * 32]);
+          }
+        } else {
+#pragma unroll
+          for (int i = 0; i < (BV + 31) / 32; ++i) {
+            const int v = lane + i * 32;
+            values[i] = v < BV && v_base + v < V ?
+                PLA_BF162FLOAT(rv_row[v]) : 0.f;
+          }
+        }
       }
       const float2 lo = PLA_BF1622FLOAT2(
           *reinterpret_cast<const __ppu_bfloat162*>(&packed.x));
@@ -259,9 +296,33 @@ __device__ __forceinline__ void stage_window(
           make_float4(lo.x * kinv, lo.y * kinv, hi.x * kinv, hi.y * kinv);
       reinterpret_cast<float4*>(dc_t)[lane] =
           make_float4(__expf(gate.x), __expf(gate.y), __expf(gate.z), __expf(gate.w));
+      if constexpr (BV == 128 && RV_ALIGNED) {
+        reinterpret_cast<float4*>(s_v + t * BV)[lane] = bf16_unpack4(vraw4.x, vraw4.y);
+      } else if constexpr (BV == 64 && RV_ALIGNED) {
+        reinterpret_cast<float2*>(s_v + t * BV)[lane] = PLA_BF1622FLOAT2(vraw2);
+      } else {
+        const bool rv_aligned8 = (reinterpret_cast<uintptr_t>(rv_row) & 7u) == 0;
+        const bool rv_aligned4 = (reinterpret_cast<uintptr_t>(rv_row) & 3u) == 0;
+        if constexpr (BV == 128) {
+          if (rv_aligned8)
+            reinterpret_cast<float4*>(s_v + t * BV)[lane] = bf16_unpack4(vraw4.x, vraw4.y);
+          else {
 #pragma unroll
-      for (int i = 0; i < (BV + 31) / 32; ++i)
-        if (lane + i * 32 < BV) s_v[t * BV + lane + i * 32] = values[i];
+            for (int i = 0; i < 4; ++i) s_v[t * BV + lane + i * 32] = values[i];
+          }
+        } else if constexpr (BV == 64) {
+          if (rv_aligned4)
+            reinterpret_cast<float2*>(s_v + t * BV)[lane] = PLA_BF1622FLOAT2(vraw2);
+          else {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) s_v[t * BV + lane + i * 32] = values[i];
+          }
+        } else {
+#pragma unroll
+          for (int i = 0; i < (BV + 31) / 32; ++i)
+            if (lane + i * 32 < BV) s_v[t * BV + lane + i * 32] = values[i];
+        }
+      }
       if (lane == 0) s_beta[t] = bv;
     } else {
       float kv[K_PER_LANE];
@@ -339,20 +400,20 @@ __device__ __forceinline__ void inline_rollback_row(Copy conv, int dst, int row)
 
 // Keep the launch and kernel in sync. A wide DK64 block shares
 // the key and decay vectors across all four 32-row value tiles.
-template <bool Staged, int Rows, int DK>
+template <bool Staged, int Rows, int DK, int BVOverride = 0>
 struct FoldTile {
-  static constexpr bool wide = Staged && DK == 64 && Rows == 4;
-  static constexpr int threads = wide ? 256 : Staged ? STAGE_LANES / Rows : KDA_FOLD_THREADS;
-  // A narrow key has only DK/4 float4 vectors. Cover more value rows
-  // when the configured non-staged mapping would exceed that limit.
+  static constexpr bool wide_dk64 = Staged && DK == 64 && Rows == 4 && BVOverride == 0;
   static constexpr int plain_rows = KGRPS_CHK > DK / 4 ? KDA_FOLD_THREADS / (DK / 4) : KDA_FOLD_BV;
-  static constexpr int values = wide ? 128 : Staged ? STAGE_BV : plain_rows;
+  static constexpr int values = wide_dk64 ? 128 : Staged ? (BVOverride > 0 ? BVOverride : STAGE_BV) : plain_rows;
+  static constexpr int threads = wide_dk64 ? 256 :
+      Staged ? (BVOverride > 0 ? (values * 8) / Rows : STAGE_LANES / Rows) : KDA_FOLD_THREADS;
+  static constexpr bool wide = Staged && Rows == 4 && (threads * Rows / values) == 8;
 };
 
 template <bool STAGE_VALUES, int ROWS, bool NATIVE = false, bool GLOBAL_STORE = false,
           bool INPLACE = false, typename StateT = float, bool REVERSE = false,
-          int DK = KDIM, typename... Rollback>
-__global__ __launch_bounds__((FoldTile<STAGE_VALUES, ROWS, DK>::threads))
+          int DK = KDIM, int BV_OVERRIDE = 0, bool BF16_U4 = false, typename... Rollback>
+__global__ __launch_bounds__((FoldTile<STAGE_VALUES, ROWS, DK, BV_OVERRIDE>::threads))
 void fold_kernel(
     StateT* __restrict__ h0, const BF16* __restrict__ rawv,
     const BF16* __restrict__ rawk, const float* __restrict__ gkc,
@@ -375,7 +436,7 @@ void fold_kernel(
   }
   constexpr bool PROTECT = NATIVE && GLOBAL_STORE && pla::kda_mtp::kNativeNumericalProtection;
   static_assert(STAGE_VALUES || ROWS == 1, "only the staged path blocks rows");
-  using Tile = FoldTile<STAGE_VALUES, ROWS, DK>;
+  using Tile = FoldTile<STAGE_VALUES, ROWS, DK, BV_OVERRIDE>;
   constexpr bool wide = Tile::wide;
   constexpr int THREADS = Tile::threads;
   // The tc02 joint launch admits only requests without checkpoint tracking.
@@ -515,24 +576,91 @@ void fold_kernel(
   float* const s_dc = s_kk + (long)L * DK;
 
   // Wide tiles also serve multi-layer views with unaligned slot or layer pitches.
+  // Single-layer BF16 rollback (typically L=1) opts into branchless 128-bit
+  // warp-permuted loads via BF16_U4; multi-step BF16 folds stay on 64-bit
+  // shuffle-free loads for lower VGPR pressure and higher CU throughput.
+  constexpr bool BF16_PERM8 =
+      BF16_U4 && STAGE_VALUES && sizeof(StateT) == sizeof(BF16) &&
+      (KGRPS % 2 == 0) && (F4_PER_THREAD % 2 == 0);
+  constexpr bool BF16_U2 =
+      !BF16_PERM8 && STAGE_VALUES && sizeof(StateT) == sizeof(BF16);
   const bool aligned_state = NATIVE || INLINE_ROLLBACK || replay.state_aligned;
+  const int odd = k_grp & 1;
   float4 st[ROWS][F4_PER_THREAD];
   if constexpr (!STAGE_VALUES) {
+    if (v_ok) {
+      if (aligned_state) {
 #pragma unroll
-    for (int i = 0; i < F4_PER_THREAD; ++i)
-      st[0][i] = v_ok ? state_load4(p_h_row + 4 * f4_index<KGRPS>(k_grp, i), aligned_state) : make_float4(0.f, 0.f, 0.f, 0.f);
+        for (int i = 0; i < F4_PER_THREAD; ++i)
+          st[0][i] = state_load4(p_h_row + 4 * f4_index<KGRPS>(k_grp, i), true);
+      } else {
+#pragma unroll
+        for (int i = 0; i < F4_PER_THREAD; ++i)
+          st[0][i] = state_load4(p_h_row + 4 * f4_index<KGRPS>(k_grp, i), false);
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < F4_PER_THREAD; ++i) st[0][i] = make_float4(0.f, 0.f, 0.f, 0.f);
+    }
   }
   float* const s_v = s_dc + (long)L * DK;
   float* const s_beta = s_v + (STAGE_VALUES ? L * BV : 0);
-  stage_window<STAGE_VALUES, DK, BV>(s_kk, s_dc, tid >> 5, tid & 31, THREADS / 32,
+  stage_window<STAGE_VALUES, DK, BV, (BV_OVERRIDE > 0)>(
+      s_kk, s_dc, tid >> 5, tid & 31, THREADS / 32,
       n_commit, rawk_p, gk_p, s_v, s_beta, rawv_p, beta_p, i_vtile * BV, V, ks, gs, vs, bs);
   if constexpr (STAGE_VALUES) {
+    if constexpr (BF16_PERM8) {
+      if (aligned_state) {
+        uint4 raw_st[ROWS][F4_PER_THREAD / 2];
 #pragma unroll
-    for (int r = 0; r < ROWS; ++r)
+        for (int r = 0; r < ROWS; ++r) {
+          const StateT* row_p = p_h_row + (long)r * ROW_STEP * DK;
 #pragma unroll
-      for (int i = 0; i < F4_PER_THREAD; ++i)
-        st[r][i] = state_load4(p_h_row + r * ROW_STEP * DK +
-                              4 * f4_index<KGRPS>(k_grp, i), aligned_state);
+          for (int j = 0; j < F4_PER_THREAD / 2; ++j)
+            raw_st[r][j] = state_load8_bf16_raw(row_p + bf16_perm_u4_offset<KGRPS>(k_grp, j));
+        }
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+          for (int j = 0; j < F4_PER_THREAD / 2; ++j)
+            bf16_perm_unpack8(raw_st[r][j], odd, st[r][2 * j], st[r][2 * j + 1]);
+      } else {
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+          for (int i = 0; i < F4_PER_THREAD; ++i)
+            st[r][i] = state_load4(p_h_row + (long)r * ROW_STEP * DK +
+                                   4 * f4_index<KGRPS>(k_grp, i), false);
+      }
+    } else if constexpr (BF16_U2) {
+      if (aligned_state) {
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+          const StateT* row_p = p_h_row + (long)r * ROW_STEP * DK;
+          uint2 raw_r[F4_PER_THREAD];
+#pragma unroll
+          for (int i = 0; i < F4_PER_THREAD; ++i)
+            raw_r[i] = state_load4_bf16_raw(row_p + 4 * f4_index<KGRPS>(k_grp, i));
+#pragma unroll
+          for (int i = 0; i < F4_PER_THREAD; ++i)
+            st[r][i] = bf16_unpack4(raw_r[i].x, raw_r[i].y);
+        }
+      } else {
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+          for (int i = 0; i < F4_PER_THREAD; ++i)
+            st[r][i] = state_load4(p_h_row + (long)r * ROW_STEP * DK +
+                                   4 * f4_index<KGRPS>(k_grp, i), false);
+      }
+    } else {
+#pragma unroll
+      for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+        for (int i = 0; i < F4_PER_THREAD; ++i)
+          st[r][i] = state_load4(p_h_row + r * ROW_STEP * DK +
+                                4 * f4_index<KGRPS>(k_grp, i), aligned_state);
+    }
     __syncthreads();
   }
 
@@ -631,16 +759,55 @@ void fold_kernel(
     if (has_track && t == t_track && slot_track > null_block_id && v_ok && !defer_boundary) {
       StateT* p_tr = h0 + i_layer * stride_h_layer + (long)slot_track * stride_h_slot +
           (long)i_hv * V * DK + (long)v * DK;
+      if constexpr (BF16_PERM8) {
+        if (aligned_state) {
 #pragma unroll
-      for (int r = 0; r < ROWS; ++r)
+          for (int r = 0; r < ROWS; ++r) {
+            StateT* dst_row = p_tr + (long)r * ROW_STEP * DK;
 #pragma unroll
-        for (int i = 0; i < F4_PER_THREAD; ++i) {
-          const int offset = r * ROW_STEP * DK / 4 + f4_index<KGRPS>(k_grp, i);
-          if constexpr (NATIVE && GLOBAL_STORE)
-            store_native_state_vector(reinterpret_cast<float4*>(p_tr) + offset, st[r][i]);
-          else
-            state_store4(p_tr + 4 * offset, st[r][i], aligned_state);
+            for (int j = 0; j < F4_PER_THREAD / 2; ++j)
+              state_store8_bf16_raw(
+                  dst_row + bf16_perm_u4_offset<KGRPS>(k_grp, j),
+                  bf16_pack_perm8(st[r][2 * j], st[r][2 * j + 1], odd));
+          }
+        } else {
+#pragma unroll
+          for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+            for (int i = 0; i < F4_PER_THREAD; ++i)
+              state_store4(p_tr + (long)r * ROW_STEP * DK + 4 * f4_index<KGRPS>(k_grp, i),
+                           st[r][i], false);
         }
+      } else if constexpr (BF16_U2) {
+        if (aligned_state) {
+#pragma unroll
+          for (int r = 0; r < ROWS; ++r) {
+            StateT* dst_row = p_tr + (long)r * ROW_STEP * DK;
+#pragma unroll
+            for (int i = 0; i < F4_PER_THREAD; ++i)
+              state_store4_bf16_raw(dst_row + 4 * f4_index<KGRPS>(k_grp, i),
+                                    bf16_pack4(st[r][i]));
+          }
+        } else {
+#pragma unroll
+          for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+            for (int i = 0; i < F4_PER_THREAD; ++i)
+              state_store4(p_tr + (long)r * ROW_STEP * DK + 4 * f4_index<KGRPS>(k_grp, i),
+                           st[r][i], false);
+        }
+      } else {
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+          for (int i = 0; i < F4_PER_THREAD; ++i) {
+            const int offset = r * ROW_STEP * DK / 4 + f4_index<KGRPS>(k_grp, i);
+            if constexpr (NATIVE && GLOBAL_STORE)
+              store_native_state_vector(reinterpret_cast<float4*>(p_tr) + offset, st[r][i]);
+            else
+              state_store4(p_tr + 4 * offset, st[r][i], aligned_state);
+          }
+      }
     }
   }
 
@@ -675,16 +842,55 @@ void fold_kernel(
     if constexpr (NATIVE && !INPLACE)
       destination = h0 + (long)index_at(native.final_indices, i_n) * stride_h_slot +
                     (long)i_hv * V * DK + (long)v * DK;
+    if constexpr (BF16_PERM8) {
+      if (aligned_state) {
 #pragma unroll
-    for (int r = 0; r < ROWS; ++r)
+        for (int r = 0; r < ROWS; ++r) {
+          StateT* dst_row = destination + (long)r * ROW_STEP * DK;
 #pragma unroll
-      for (int i = 0; i < F4_PER_THREAD; ++i) {
-        const int offset = r * ROW_STEP * DK / 4 + f4_index<KGRPS>(k_grp, i);
-        if constexpr (NATIVE && GLOBAL_STORE)
-          store_native_state_vector(reinterpret_cast<float4*>(destination) + offset, st[r][i]);
-        else
-          state_store4(destination + 4 * offset, st[r][i], aligned_state);
+          for (int j = 0; j < F4_PER_THREAD / 2; ++j)
+            state_store8_bf16_raw(
+                dst_row + bf16_perm_u4_offset<KGRPS>(k_grp, j),
+                bf16_pack_perm8(st[r][2 * j], st[r][2 * j + 1], odd));
+        }
+      } else {
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+          for (int i = 0; i < F4_PER_THREAD; ++i)
+            state_store4(destination + (long)r * ROW_STEP * DK + 4 * f4_index<KGRPS>(k_grp, i),
+                         st[r][i], false);
       }
+    } else if constexpr (BF16_U2) {
+      if (aligned_state) {
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+          StateT* dst_row = destination + (long)r * ROW_STEP * DK;
+#pragma unroll
+          for (int i = 0; i < F4_PER_THREAD; ++i)
+            state_store4_bf16_raw(dst_row + 4 * f4_index<KGRPS>(k_grp, i),
+                                  bf16_pack4(st[r][i]));
+        }
+      } else {
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+          for (int i = 0; i < F4_PER_THREAD; ++i)
+            state_store4(destination + (long)r * ROW_STEP * DK + 4 * f4_index<KGRPS>(k_grp, i),
+                         st[r][i], false);
+      }
+    } else {
+#pragma unroll
+      for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+        for (int i = 0; i < F4_PER_THREAD; ++i) {
+          const int offset = r * ROW_STEP * DK / 4 + f4_index<KGRPS>(k_grp, i);
+          if constexpr (NATIVE && GLOBAL_STORE)
+            store_native_state_vector(reinterpret_cast<float4*>(destination) + offset, st[r][i]);
+          else
+            state_store4(destination + 4 * offset, st[r][i], aligned_state);
+        }
+    }
   }
 }
 
@@ -774,12 +980,16 @@ __global__ void conv_scatter_kernel(
   const long dst_base = i_layer * d_layer + (long)d_i * d_req;
   if constexpr (PACKED) {
     constexpr int ELEMENTS = sizeof(uint4) / sizeof(T);
-    const int per_tile = (int)blockDim.x * D_PER_THREAD * KM1 / ELEMENTS;
+    const int per_tile = (int)blockDim.x * 4;
     const long first = (long)blockIdx.z * per_tile;
+    const long total_vecs = (long)dim * KM1 / ELEMENTS;
     const uint4* sp = reinterpret_cast<const uint4*>(src + src_base);
     uint4* dp = reinterpret_cast<uint4*>(dst + dst_base);
-    for (int i = threadIdx.x; i < per_tile; i += blockDim.x)
-      if (first + i < (long)dim * KM1 / ELEMENTS) dp[first + i] = sp[first + i];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      const long idx = first + threadIdx.x + r * (long)blockDim.x;
+      if (idx < total_vecs) dp[idx] = sp[idx];
+    }
     return;
   }
   const int d0 = blockIdx.z * (blockDim.x * D_PER_THREAD) + threadIdx.x;
@@ -796,10 +1006,60 @@ __global__ void conv_scatter_kernel(
 }
 
 
-template <bool HAS_TRACK_ARG, bool HAS_RINGS, bool WIDE_IDX>
+__global__ __launch_bounds__(256)
+void conv_scatter3_packed_kernel(
+    PackedConvPair p0, PackedConvPair p1, PackedConvPair p2,
+    int tiles0, int tiles01,
+    IndexArg dst_idx, IndexArg step_idx, IndexArg src_idx,
+    int src_req_size, int src_step_size, int dst_req_size) {
+  const int i_req = blockIdx.x;
+  const long i_layer = blockIdx.y;
+  const int step = pla::kda_mtp::checked_index(step_idx, i_req);
+  const int d_i = pla::kda_mtp::checked_index(dst_idx, i_req);
+  const int s_i = src_idx.data ? pla::kda_mtp::checked_index(src_idx, i_req) : i_req;
+  if (step < 0 || d_i < 0 || d_i >= dst_req_size ||
+      s_i < 0 || s_i >= src_req_size || step >= src_step_size)
+    return;
+  constexpr int64_t kVecsPerTile = 256 * 4;
+  const int tz = static_cast<int>(blockIdx.z);
+  const uint4* sp;
+  uint4* dp;
+  int64_t vecs;
+  int local_tile;
+  if (tz < tiles0) {
+    local_tile = tz;
+    vecs = p0.vectors;
+    sp = static_cast<const uint4*>(p0.src) + i_layer * p0.src_layer +
+         static_cast<int64_t>(s_i) * p0.src_req + static_cast<int64_t>(step) * p0.src_step;
+    dp = static_cast<uint4*>(p0.dst) + i_layer * p0.dst_layer +
+         static_cast<int64_t>(d_i) * p0.dst_req;
+  } else if (tz < tiles01) {
+    local_tile = tz - tiles0;
+    vecs = p1.vectors;
+    sp = static_cast<const uint4*>(p1.src) + i_layer * p1.src_layer +
+         static_cast<int64_t>(s_i) * p1.src_req + static_cast<int64_t>(step) * p1.src_step;
+    dp = static_cast<uint4*>(p1.dst) + i_layer * p1.dst_layer +
+         static_cast<int64_t>(d_i) * p1.dst_req;
+  } else {
+    local_tile = tz - tiles01;
+    vecs = p2.vectors;
+    sp = static_cast<const uint4*>(p2.src) + i_layer * p2.src_layer +
+         static_cast<int64_t>(s_i) * p2.src_req + static_cast<int64_t>(step) * p2.src_step;
+    dp = static_cast<uint4*>(p2.dst) + i_layer * p2.dst_layer +
+         static_cast<int64_t>(d_i) * p2.dst_req;
+  }
+  const int64_t first = static_cast<int64_t>(local_tile) * kVecsPerTile;
+#pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    const int64_t idx = first + threadIdx.x + r * 256;
+    if (idx < vecs) dp[idx] = sp[idx];
+  }
+}
+
+template <typename StateT, bool HAS_TRACK_ARG, bool HAS_RINGS, bool WIDE_IDX>
 __global__ __launch_bounds__(256)
 void fold_dk64_fast_kernel(
-    float* __restrict__ h0, const BF16* __restrict__ rawv,
+    StateT* __restrict__ h0, const BF16* __restrict__ rawv,
     const BF16* __restrict__ rawk, const float* __restrict__ gkc,
     const float* __restrict__ betac, IndexArg slot_idx, IndexArg accept_lens,
     IndexArg track_idx, IndexArg track_step, int64_t stride_h_layer,
@@ -836,7 +1096,7 @@ void fold_dk64_fast_kernel(
   __shared__ float s_v[8 * V];
   __shared__ float s_beta[8];
   __shared__ int s_track_step;
-  __shared__ float* s_track_base;
+  __shared__ StateT* s_track_base;
 
   if constexpr (HAS_TRACK_ARG) {
     if (tid == 0) {
@@ -874,14 +1134,26 @@ void fold_dk64_fast_kernel(
     if (!lane) s_beta[t] = beta_p[t];
   }
 
-  float* p_h_row = h0 + i_layer * stride_h_layer + (int64_t)slot * stride_h_slot +
-                   (int64_t)i_hv * V * DK + (int64_t)v_local * DK;
+  StateT* p_h_row = h0 + i_layer * stride_h_layer + (int64_t)slot * stride_h_slot +
+                    (int64_t)i_hv * V * DK + (int64_t)v_local * DK;
+  const int odd64 = k_grp & 1;
+  const int u4_off64 = bf16_perm_u4_offset<KGRPS>(k_grp, 0);
   float4 st[ROWS][F4];
+  if constexpr (sizeof(StateT) == sizeof(BF16)) {
+    uint4 raw_st[ROWS];
 #pragma unroll
-  for (int r = 0; r < ROWS; ++r)
+    for (int r = 0; r < ROWS; ++r)
+      raw_st[r] = state_load8_bf16_raw(p_h_row + r * ROW_STEP * DK + u4_off64);
 #pragma unroll
-    for (int i = 0; i < F4; ++i)
-      st[r][i] = reinterpret_cast<const float4*>(p_h_row + r * ROW_STEP * DK)[k_grp + KGRPS * i];
+    for (int r = 0; r < ROWS; ++r)
+      bf16_perm_unpack8(raw_st[r], odd64, st[r][0], st[r][1]);
+  } else {
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+      for (int i = 0; i < F4; ++i)
+        st[r][i] = reinterpret_cast<const float4*>(p_h_row + r * ROW_STEP * DK)[k_grp + KGRPS * i];
+  }
   __syncthreads();
 
   const int ts_local = HAS_TRACK_ARG ? s_track_step : -1;
@@ -922,12 +1194,19 @@ void fold_dk64_fast_kernel(
     }
     if constexpr (HAS_TRACK_ARG) {
       if (t == ts_local) {
-        float* p_tr = s_track_base + (int64_t)v_local * DK;
+        StateT* p_tr = s_track_base + (int64_t)v_local * DK;
+        if constexpr (sizeof(StateT) == sizeof(BF16)) {
 #pragma unroll
-        for (int r = 0; r < ROWS; ++r)
+          for (int r = 0; r < ROWS; ++r)
+            state_store8_bf16_raw(p_tr + r * ROW_STEP * DK + u4_off64,
+                                  bf16_pack_perm8(st[r][0], st[r][1], odd64));
+        } else {
 #pragma unroll
-          for (int i = 0; i < F4; ++i)
-            reinterpret_cast<float4*>(p_tr + r * ROW_STEP * DK)[k_grp + KGRPS * i] = st[r][i];
+          for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+            for (int i = 0; i < F4; ++i)
+              reinterpret_cast<float4*>(p_tr + r * ROW_STEP * DK)[k_grp + KGRPS * i] = st[r][i];
+        }
       }
     }
   };
@@ -947,11 +1226,18 @@ void fold_dk64_fast_kernel(
     for (int t = 0; t < n_commit; ++t) do_step(t);
   }
 
+  if constexpr (sizeof(StateT) == sizeof(BF16)) {
 #pragma unroll
-  for (int r = 0; r < ROWS; ++r)
+    for (int r = 0; r < ROWS; ++r)
+      state_store8_bf16_raw(p_h_row + r * ROW_STEP * DK + u4_off64,
+                            bf16_pack_perm8(st[r][0], st[r][1], odd64));
+  } else {
 #pragma unroll
-    for (int i = 0; i < F4; ++i)
-      reinterpret_cast<float4*>(p_h_row + r * ROW_STEP * DK)[k_grp + KGRPS * i] = st[r][i];
+    for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+      for (int i = 0; i < F4; ++i)
+        reinterpret_cast<float4*>(p_h_row + r * ROW_STEP * DK)[k_grp + KGRPS * i] = st[r][i];
+  }
 }
 
 }  // namespace
@@ -1011,7 +1297,7 @@ bool launch_fold_typed(
         reinterpret_cast<uintptr_t>(rawk) % 4 == 0 &&
         reinterpret_cast<uintptr_t>(gk) % 8 == 0;
     if (rollback && (!stage || layers != 1 || has_track || !replay.state_aligned ||
-                     !std::is_same_v<StateT, float> || fold_device() != FoldDevice::kTc02))
+                     fold_device() != FoldDevice::kTc02))
       return false;
     auto launch = [&](auto row_count, auto... copy) {
       constexpr int rows = decltype(row_count)::value;
@@ -1021,7 +1307,7 @@ bool launch_fold_typed(
       constexpr int threads = Tile::threads;
       dim3 grid((V + tile - 1) / tile, staged ? HV * layers : B, staged ? B : HV * layers);
       const int smem = sizeof(float) * L * (2 * 64 + (staged ? tile + 1 : 0));
-      fold_kernel<staged, rows, false, false, false, StateT, false, 64, decltype(copy)...>
+      fold_kernel<staged, rows, false, false, false, StateT, false, 64, 0, false, decltype(copy)...>
           <<<grid, threads, smem, stream>>>(
               static_cast<StateT*>(h0), static_cast<const BF16*>(rawv),
               static_cast<const BF16*>(rawk), gk, beta, slot_idx, accept_lens,
@@ -1036,23 +1322,21 @@ bool launch_fold_typed(
       else
         launch(std::integral_constant<int, 2>{}, InlineRollback{*rollback});
     } else if (!stage) launch(std::integral_constant<int, 1>{});
-    else if (int64_t(B) * HV * layers >= 1024) {
-      if constexpr (std::is_same_v<StateT, float>) {
-        if (V == 128 && L <= 8 && replay.state_aligned &&
-            rawv_s0 % 4 == 0 && rawv_s1 % 4 == 0 &&
-            reinterpret_cast<uintptr_t>(rawv) % 8 == 0 &&
-            HV <= 65535 && B <= 65535 && layers <= 65535) {
-          const dim3 fast_grid(HV, B, layers);
-          const bool has_rings = replay.rings.data != nullptr;
-          const bool wide_idx = slot_idx.wide || accept_lens.wide;
-#define PLA_DK64_FAST_CALL(TR, RG, WI)   fold_dk64_fast_kernel<TR, RG, WI><<<fast_grid, 256, 0, stream>>>(       static_cast<float*>(h0), static_cast<const BF16*>(rawv),       static_cast<const BF16*>(rawk), gk, beta, slot_idx, accept_lens,       track_idx, track_step, h0_s0, h0_s1, rawv_s0, rawv_s1, rawk_s0, rawk_s1,       gk_s0, gk_s1, beta_s0, beta_s1, num_k_heads, HV, L, null_block_id, replay)
-          if (!has_track && !has_rings && !wide_idx) PLA_DK64_FAST_CALL(false, false, false);
-          else if (has_track && !has_rings && !wide_idx) PLA_DK64_FAST_CALL(true, false, false);
-          else if (!has_track) PLA_DK64_FAST_CALL(false, true, true);
-          else PLA_DK64_FAST_CALL(true, true, true);
+    else if (int64_t(B) * HV * layers >= (std::is_same_v<StateT, BF16> ? 256 : 1024)) {
+      if (V == 128 && L <= 8 && replay.state_aligned &&
+          rawv_s0 % 4 == 0 && rawv_s1 % 4 == 0 &&
+          reinterpret_cast<uintptr_t>(rawv) % 8 == 0 &&
+          HV <= 65535 && B <= 65535 && layers <= 65535) {
+        const dim3 fast_grid(HV, B, layers);
+        const bool has_rings = replay.rings.data != nullptr;
+        const bool wide_idx = slot_idx.wide || accept_lens.wide;
+#define PLA_DK64_FAST_CALL(TR, RG, WI)   fold_dk64_fast_kernel<StateT, TR, RG, WI><<<fast_grid, 256, 0, stream>>>(       static_cast<StateT*>(h0), static_cast<const BF16*>(rawv),       static_cast<const BF16*>(rawk), gk, beta, slot_idx, accept_lens,       track_idx, track_step, h0_s0, h0_s1, rawv_s0, rawv_s1, rawk_s0, rawk_s1,       gk_s0, gk_s1, beta_s0, beta_s1, num_k_heads, HV, L, null_block_id, replay)
+        if (!has_track && !has_rings && !wide_idx) PLA_DK64_FAST_CALL(false, false, false);
+        else if (has_track && !has_rings && !wide_idx) PLA_DK64_FAST_CALL(true, false, false);
+        else if (!has_track) PLA_DK64_FAST_CALL(false, true, true);
+        else PLA_DK64_FAST_CALL(true, true, true);
 #undef PLA_DK64_FAST_CALL
-          return true;
-        }
+        return true;
       }
       launch(std::integral_constant<int, 4>{});
     } else launch(std::integral_constant<int, 2>{});
@@ -1076,61 +1360,84 @@ bool launch_fold_typed(
   const int smem = static_cast<int>(sizeof(float)) * L *
       (2 * KDIM + (stage_values ? tile + 1 : 0));
   if (rollback) {
-    if (!std::is_same_v<StateT, float> || !stage_values || rows != 2 ||
+    if (!stage_values || rows != 2 ||
         layers != 1 || grid.y >= 65535 || has_track || !replay.state_aligned) return false;
-    if constexpr (std::is_same_v<StateT, float>) {
-      if (fold_device() == FoldDevice::kTc02) {
-        // On 39-CU tc02 (14 blocks/CU = 546 CTAs/wave):
-        // - HV <= 4 (+25% CTAs) and HV == 32 (4608 vecs on 1 copy row) always win inline.
-        // - For HV <= 16: S4/S6/S16 benefit from parallel 96-sreg copy CTAs unless +1 row
-        //   spills a wave; S2/S3/S8 and wave-spilling cases win inline.
-        // - For HV == 24: use 2-row tiled rollback when it fits in the same wave count as 1 row,
-        //   halving copy work per thread; otherwise 1-row packed rollback.
-        // - For HV >= 48: parallel one_layer=true tiled copy CTAs (4 vecs/thread/row).
-        constexpr int64_t kWave = 14 * 39;
-        const int64_t fold_ctas = static_cast<int64_t>(grid.x) * HV * B;
-        const int64_t packed_ctas = static_cast<int64_t>(grid.x) * (HV + 1) * B;
-        const bool saves_wave =
-            ((fold_ctas + kWave - 1) / kWave) < ((packed_ctas + kWave - 1) / kWave);
-        const bool packed_steps =
-            rollback->steps == 4 || rollback->steps == 6 || rollback->steps == 16;
-        if (HV <= 4 || HV == 32 || (HV <= 16 && (!packed_steps || saves_wave))) {
-          fold_kernel<true, 2, false, false, false, StateT, false, 128, InlineRollback>
-              <<<grid, threads, smem, stream>>>(
-                static_cast<StateT*>(h0), static_cast<const BF16*>(rawv),
-                static_cast<const BF16*>(rawk), gk, beta, slot_idx, accept_lens,
-                track_idx, track_step, h0_s0, h0_s1, rawv_s0, rawv_s1, rawk_s0,
-                rawk_s1, gk_s0, gk_s1, beta_s0, beta_s1, num_k_heads, HV, V,
-                L, null_block_id, false, {}, replay, InlineRollback{*rollback});
-          return true;
+    if (fold_device() == FoldDevice::kTc02) {
+      if constexpr (std::is_same_v<StateT, BF16>) {
+        // For BF16 single-layer rollback on 39-CU tc02, HV >= 48 benefits from
+        // ROWS=4, BV=64 (128T, 2 CTAs/head) with branchless 128-bit state access.
+        if ((HV == 48 || HV >= 64) &&
+            rawv_s0 % 4 == 0 && rawv_s1 % 4 == 0 &&
+            reinterpret_cast<uintptr_t>(rawv) % 8 == 0) {
+          constexpr int kBv64 = 64;
+          const unsigned gx64 = (V + kBv64 - 1) / kBv64;
+          const int thr64 = 128;  // ROWS=4, BV=64 -> 128 threads
+          const int smem64 = static_cast<int>(sizeof(float)) * L * (2 * KDIM + kBv64 + 1);
+          const int64_t vecs_per_row = static_cast<int64_t>(gx64) * thr64 * 4;
+          const int64_t copy_rows = (rollback->vectors + vecs_per_row - 1) / vecs_per_row;
+          if (copy_rows <= 65535 - grid.y) {
+            const dim3 joint64(gx64, grid.y + static_cast<unsigned>(copy_rows), grid.z);
+            fold_kernel<true, 4, false, false, true, StateT, false, 128, kBv64, true, TiledRollback>
+                <<<joint64, thr64, smem64, stream>>>(
+                  static_cast<StateT*>(h0), static_cast<const BF16*>(rawv),
+                  static_cast<const BF16*>(rawk), gk, beta, slot_idx, accept_lens,
+                  track_idx, track_step, h0_s0, h0_s1, rawv_s0, rawv_s1, rawk_s0,
+                  rawk_s1, gk_s0, gk_s1, beta_s0, beta_s1, num_k_heads, HV, V,
+                  L, null_block_id, false, {}, replay, TiledRollback{*rollback});
+            return true;
+          }
         }
-        const int64_t vectors_per_row = static_cast<int64_t>(grid.x) * threads * 4;
-        const int64_t copy_rows = (rollback->vectors + vectors_per_row - 1) / vectors_per_row;
-        const bool tile_hv24 = HV == 24 && copy_rows == 2 &&
-            ((static_cast<int64_t>(grid.x) * (HV + 2) * B + kWave - 1) / kWave) ==
-            ((packed_ctas + kWave - 1) / kWave);
-        if (HV == 48 || HV >= 64 || tile_hv24) {
-          if (copy_rows > 65535 - grid.y) return false;
-          const dim3 joint_grid(grid.x, grid.y + static_cast<unsigned>(copy_rows), grid.z);
-          fold_kernel<true, 2, false, false, true, StateT, false, 128, TiledRollback>
-              <<<joint_grid, threads, smem, stream>>>(
-                static_cast<StateT*>(h0), static_cast<const BF16*>(rawv),
-                static_cast<const BF16*>(rawk), gk, beta, slot_idx, accept_lens,
-                track_idx, track_step, h0_s0, h0_s1, rawv_s0, rawv_s1, rawk_s0,
-                rawk_s1, gk_s0, gk_s1, beta_s0, beta_s1, num_k_heads, HV, V,
-                L, null_block_id, false, {}, replay, TiledRollback{*rollback});
-          return true;
-        }
-        const dim3 joint_grid(grid.x, grid.y + 1, grid.z);
-        fold_kernel<true, 2, false, false, true, StateT, false, 128, pla::kda_mtp::PackedRollback>
+      }
+      // On 39-CU tc02 (14 blocks/CU = 546 CTAs/wave):
+      // - HV <= 4 (+25% CTAs) and HV == 32 (4608 vecs on 1 copy row) always win inline.
+      // - For HV <= 16: S4/S6/S16 benefit from parallel 96-sreg copy CTAs unless +1 row
+      //   spills a wave; S2/S3/S8 and wave-spilling cases win inline.
+      // - For HV == 24: use 2-row tiled rollback when it fits in the same wave count as 1 row,
+      //   halving copy work per thread; otherwise 1-row packed rollback.
+      // - For HV >= 48: parallel one_layer=true tiled copy CTAs (4 vecs/thread/row).
+      constexpr int64_t kWave = 14 * 39;
+      const int64_t fold_ctas = static_cast<int64_t>(grid.x) * HV * B;
+      const int64_t packed_ctas = static_cast<int64_t>(grid.x) * (HV + 1) * B;
+      const bool saves_wave =
+          ((fold_ctas + kWave - 1) / kWave) < ((packed_ctas + kWave - 1) / kWave);
+      const bool packed_steps =
+          rollback->steps == 4 || rollback->steps == 6 || rollback->steps == 16;
+      if (HV <= 4 || HV == 32 || (HV <= 16 && (!packed_steps || saves_wave))) {
+        fold_kernel<true, 2, false, false, false, StateT, false, 128, 0, false, InlineRollback>
+            <<<grid, threads, smem, stream>>>(
+              static_cast<StateT*>(h0), static_cast<const BF16*>(rawv),
+              static_cast<const BF16*>(rawk), gk, beta, slot_idx, accept_lens,
+              track_idx, track_step, h0_s0, h0_s1, rawv_s0, rawv_s1, rawk_s0,
+              rawk_s1, gk_s0, gk_s1, beta_s0, beta_s1, num_k_heads, HV, V,
+              L, null_block_id, false, {}, replay, InlineRollback{*rollback});
+        return true;
+      }
+      const int64_t vectors_per_row = static_cast<int64_t>(grid.x) * threads * 4;
+      const int64_t copy_rows = (rollback->vectors + vectors_per_row - 1) / vectors_per_row;
+      const bool tile_hv24 = HV == 24 && copy_rows == 2 &&
+          ((static_cast<int64_t>(grid.x) * (HV + 2) * B + kWave - 1) / kWave) ==
+          ((packed_ctas + kWave - 1) / kWave);
+      if (HV == 48 || HV >= 64 || tile_hv24) {
+        if (copy_rows > 65535 - grid.y) return false;
+        const dim3 joint_grid(grid.x, grid.y + static_cast<unsigned>(copy_rows), grid.z);
+        fold_kernel<true, 2, false, false, true, StateT, false, 128, 0, false, TiledRollback>
             <<<joint_grid, threads, smem, stream>>>(
               static_cast<StateT*>(h0), static_cast<const BF16*>(rawv),
               static_cast<const BF16*>(rawk), gk, beta, slot_idx, accept_lens,
               track_idx, track_step, h0_s0, h0_s1, rawv_s0, rawv_s1, rawk_s0,
               rawk_s1, gk_s0, gk_s1, beta_s0, beta_s1, num_k_heads, HV, V,
-              L, null_block_id, false, {}, replay, *rollback);
+              L, null_block_id, false, {}, replay, TiledRollback{*rollback});
         return true;
       }
+      const dim3 joint_grid(grid.x, grid.y + 1, grid.z);
+      fold_kernel<true, 2, false, false, true, StateT, false, 128, 0, false, pla::kda_mtp::PackedRollback>
+          <<<joint_grid, threads, smem, stream>>>(
+            static_cast<StateT*>(h0), static_cast<const BF16*>(rawv),
+            static_cast<const BF16*>(rawk), gk, beta, slot_idx, accept_lens,
+            track_idx, track_step, h0_s0, h0_s1, rawv_s0, rawv_s1, rawk_s0,
+            rawk_s1, gk_s0, gk_s1, beta_s0, beta_s1, num_k_heads, HV, V,
+            L, null_block_id, false, {}, replay, *rollback);
+      return true;
     }
     // With few heads, the copy row moves short four-token folds into another wave.
     const int64_t head_rows = static_cast<int64_t>(B) * HV;
@@ -1139,7 +1446,7 @@ bool launch_fold_typed(
     const auto launch_mode = [&](const auto& copy, unsigned copy_rows, auto order, auto inplace) {
       constexpr bool reverse = decltype(order)::value;
       const dim3 joint_grid(grid.x, grid.y + copy_rows, grid.z);
-      fold_kernel<true, 2, false, false, decltype(inplace)::value, StateT, reverse>
+      fold_kernel<true, 2, false, false, decltype(inplace)::value, StateT, reverse, 128, 0>
           <<<joint_grid, threads, smem, stream>>>(
             static_cast<StateT*>(h0), static_cast<const BF16*>(rawv),
             static_cast<const BF16*>(rawk), gk, beta, slot_idx, accept_lens,
@@ -1173,20 +1480,22 @@ bool launch_fold_typed(
     }
     return true;
   }
-#define PLA_FOLD_LAUNCH(STAGE, ROWS, INPLACE)                                  \
+#define PLA_FOLD_LAUNCH_BV(STAGE, ROWS, INPLACE, BV_OVR, GRID_ARG, THR_ARG, SMEM_ARG) \
   do {                                                                        \
-    if (smem > 48 * 1024)                                                      \
-      hggcFuncSetAttribute(                                                    \
-          fold_kernel<STAGE, ROWS, false, false, INPLACE, StateT>,              \
-          hggcFuncAttributeMaxDynamicSharedMemorySize, smem);                   \
-    fold_kernel<STAGE, ROWS, false, false, INPLACE, StateT>                     \
-        <<<grid, threads, smem, stream>>>(                                     \
+    if ((SMEM_ARG) > 48 * 1024)                                               \
+      hggcFuncSetAttribute(                                                   \
+          fold_kernel<STAGE, ROWS, false, false, INPLACE, StateT, false, 128, BV_OVR>, \
+          hggcFuncAttributeMaxDynamicSharedMemorySize, (SMEM_ARG));           \
+    fold_kernel<STAGE, ROWS, false, false, INPLACE, StateT, false, 128, BV_OVR> \
+        <<<(GRID_ARG), (THR_ARG), (SMEM_ARG), stream>>>(                      \
         static_cast<StateT*>(h0), static_cast<const BF16*>(rawv), static_cast<const BF16*>(rawk), \
-        gk, beta, slot_idx, accept_lens, track_idx, track_step,                 \
-        h0_s0, h0_s1, rawv_s0, rawv_s1, rawk_s0, rawk_s1,                      \
-        gk_s0, gk_s1, beta_s0, beta_s1,                                        \
-        num_k_heads, HV, V, L, null_block_id, has_track, {}, replay);           \
+        gk, beta, slot_idx, accept_lens, track_idx, track_step,               \
+        h0_s0, h0_s1, rawv_s0, rawv_s1, rawk_s0, rawk_s1,                     \
+        gk_s0, gk_s1, beta_s0, beta_s1,                                       \
+        num_k_heads, HV, V, L, null_block_id, has_track, {}, replay);         \
   } while (false)
+#define PLA_FOLD_LAUNCH(STAGE, ROWS, INPLACE) \
+  PLA_FOLD_LAUNCH_BV(STAGE, ROWS, INPLACE, 0, grid, threads, smem)
   if constexpr (std::is_same_v<StateT, float>) {
     // Only this 32-step ring shape range qualified for short and long accepts.
     // The gate uses capture-stable metadata; accept_lens can change on replay.
@@ -1209,11 +1518,36 @@ bool launch_fold_typed(
       }
     }
   }
+  if constexpr (std::is_same_v<StateT, BF16>) {
+    if (stage_values && !has_track) {
+      if (rows == 1) {
+        PLA_FOLD_LAUNCH(true, 1, true);
+        return true;
+      }
+      if (rows == 4) {
+        PLA_FOLD_LAUNCH(true, 4, true);
+        return true;
+      }
+      const int64_t total_heads = static_cast<int64_t>(B) * HV * layers;
+      if (L > 1 && total_heads >= 128 &&
+          rawv_s0 % 4 == 0 && rawv_s1 % 4 == 0 &&
+          reinterpret_cast<uintptr_t>(rawv) % 8 == 0) {
+        constexpr int kTile64 = 64;
+        const dim3 grid64((V + kTile64 - 1) / kTile64, head_layers, B);
+        const int smem64 = static_cast<int>(sizeof(float)) * L * (2 * KDIM + kTile64 + 1);
+        PLA_FOLD_LAUNCH_BV(true, 4, true, kTile64, grid64, 128, smem64);
+      } else {
+        PLA_FOLD_LAUNCH(true, 2, true);
+      }
+      return true;
+    }
+  }
   if (!stage_values) PLA_FOLD_LAUNCH(false, 1, false);
   else if (rows == 1) PLA_FOLD_LAUNCH(true, 1, false);
   else if (rows == 4) PLA_FOLD_LAUNCH(true, 4, false);
   else PLA_FOLD_LAUNCH(true, 2, false);
 #undef PLA_FOLD_LAUNCH
+#undef PLA_FOLD_LAUNCH_BV
   return true;
 }
 
@@ -1289,12 +1623,17 @@ void launch_conv_scatter_typed(
     static_cast<const T*>(src), static_cast<T*>(dst), dst_idx, step_idx, src_idx,       \
     dim, src_s0, src_s1, src_s2, src_s3, src_s4, dst_s0, dst_s1,               \
     dst_s2, dst_s3, src_reqs, src_steps, dst_reqs
-  if (packed)
+  if (packed) {
+    const int64_t total_vecs = (static_cast<int64_t>(dim) * KM1) / elements;
+    const int64_t vecs_per_cta = static_cast<int64_t>(kConvBlock) * 4;
+    const dim3 packed_grid(reqs, layers,
+                           static_cast<unsigned>((total_vecs + vecs_per_cta - 1) / vecs_per_cta));
     conv_scatter_kernel<T, KM1, kConvDPerThread, true>
-        <<<grid, kConvBlock, 0, stream>>>(PLA_CONV_SCATTER_ARGS);
-  else
+        <<<packed_grid, kConvBlock, 0, stream>>>(PLA_CONV_SCATTER_ARGS);
+  } else {
     conv_scatter_kernel<T, KM1, kConvDPerThread, false>
         <<<grid, kConvBlock, 0, stream>>>(PLA_CONV_SCATTER_ARGS);
+  }
 #undef PLA_CONV_SCATTER_ARGS
 }
 
@@ -1322,6 +1661,24 @@ void dispatch_conv_window(
 #undef PLA_CONV_LAUNCH
 }
 }  // namespace
+
+bool try_launch_conv_scatter3(
+    const PackedConvPair (&pairs)[3],
+    IndexArg dst_idx, IndexArg step_idx, IndexArg src_idx,
+    int layers, int reqs, int src_reqs, int src_steps, int dst_reqs,
+    hggcStream_t stream) {
+  if (reqs <= 0 || layers <= 0 || layers > 65535) return false;
+  constexpr int64_t kVecsPerTile = 256 * 4;
+  const int64_t t0 = (pairs[0].vectors + kVecsPerTile - 1) / kVecsPerTile;
+  const int64_t t1 = (pairs[1].vectors + kVecsPerTile - 1) / kVecsPerTile;
+  const int64_t t2 = (pairs[2].vectors + kVecsPerTile - 1) / kVecsPerTile;
+  const int64_t total_tiles = t0 + t1 + t2;
+  if (t0 <= 0 || t1 <= 0 || t2 <= 0 || total_tiles > 65535) return false;
+  conv_scatter3_packed_kernel<<<dim3(reqs, layers, static_cast<unsigned>(total_tiles)), 256, 0, stream>>>(
+      pairs[0], pairs[1], pairs[2], static_cast<int>(t0), static_cast<int>(t0 + t1),
+      dst_idx, step_idx, src_idx, src_reqs, src_steps, dst_reqs);
+  return true;
+}
 
 void launch_conv_scatter(
     ConvDType dtype, int km1,
