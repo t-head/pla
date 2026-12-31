@@ -667,7 +667,7 @@ CUTE_DEVICE void publish_w_panel_cpasync(
         stage.a+swizzled(row,key)));
     int valid_bytes=row<rows ? 16 : 0;
     asm volatile(
-        "ppu.cp.async.cg.shared.global [%0 + 0], [%1 + 0], 0x10, %2;\n"
+        "ppu.cp.async.ca.shared.global [%0 + 0], [%1 + 0], 0x10, %2;\n"
         :: "r"(destination),"l"(source),"r"(valid_bytes) : "memory");
   }
   asm volatile("ppu.cp.async.commit_group;\n" ::: "memory");
@@ -866,7 +866,7 @@ CUTE_DEVICE void issue_kg_segment_cpasync(
       stage.a+swizzled(row,key)));
   int valid_bytes=row<rows ? 16 : 0;
   asm volatile(
-      "ppu.cp.async.cg.shared.global [%0 + 0], [%1 + 0], 0x10, %2;\n"
+      "ppu.cp.async.ca.shared.global [%0 + 0], [%1 + 0], 0x10, %2;\n"
       :: "r"(destination),"l"(source),"r"(valid_bytes) : "memory");
 #else
   (void)stage;(void)k;(void)first;(void)rows;(void)head;(void)panel;
@@ -1068,22 +1068,22 @@ CUTE_DEVICE void issue_pipe_tile16_compact(
   uint32_t destination=static_cast<uint32_t>(__cvta_generic_to_shared(
       destination_base+swizzled(row,feature)));
   int valid=row<rows ? 16 : 0;
-  asm volatile("ppu.cp.async.cg.shared.global [%0 + 0], [%1 + 0], 0x10, %2;\n"
+  asm volatile("ppu.cp.async.ca.shared.global [%0 + 0], [%1 + 0], 0x10, %2;\n"
       :: "r"(destination),"l"(source),"r"(valid) : "memory");
   source+=kPipeTokenStride*16;
   destination+=2048;
   valid=row+16<rows ? 16 : 0;
-  asm volatile("ppu.cp.async.cg.shared.global [%0 + 0], [%1 + 0], 0x10, %2;\n"
+  asm volatile("ppu.cp.async.ca.shared.global [%0 + 0], [%1 + 0], 0x10, %2;\n"
       :: "r"(destination),"l"(source),"r"(valid) : "memory");
   source+=kPipeTokenStride*16;
   destination+=2048;
   valid=row+32<rows ? 16 : 0;
-  asm volatile("ppu.cp.async.cg.shared.global [%0 + 0], [%1 + 0], 0x10, %2;\n"
+  asm volatile("ppu.cp.async.ca.shared.global [%0 + 0], [%1 + 0], 0x10, %2;\n"
       :: "r"(destination),"l"(source),"r"(valid) : "memory");
   source+=kPipeTokenStride*16;
   destination+=2048;
   valid=row+48<rows ? 16 : 0;
-  asm volatile("ppu.cp.async.cg.shared.global [%0 + 0], [%1 + 0], 0x10, %2;\n"
+  asm volatile("ppu.cp.async.ca.shared.global [%0 + 0], [%1 + 0], 0x10, %2;\n"
       :: "r"(destination),"l"(source),"r"(valid) : "memory");
   asm volatile("ppu.cp.async.commit_group;\n" ::: "memory");
 #else
@@ -1147,7 +1147,7 @@ CUTE_DEVICE void issue_pipe_tile16_segment(
       destination_base+swizzled(row,feature)));
   int valid_bytes=row<rows ? 16 : 0;
   asm volatile(
-      "ppu.cp.async.cg.shared.global [%0 + 0], [%1 + 0], 0x10, %2;\n"
+      "ppu.cp.async.ca.shared.global [%0 + 0], [%1 + 0], 0x10, %2;\n"
       :: "r"(destination),"l"(source),"r"(valid_bytes) : "memory");
 #else
   (void)destination_base;(void)source_base;(void)first;(void)rows;

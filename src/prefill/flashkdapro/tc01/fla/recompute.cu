@@ -107,7 +107,7 @@ CUTE_DEVICE float split_exp(float x) {
 }
 CUTE_DEVICE void copy16(void* dest,void const* source,bool valid) {
   uint32_t shared=static_cast<uint32_t>(__cvta_generic_to_shared(dest));
-  asm volatile("ppu.cp.async.cg.shared.global [%0], [%1], 16, %2;"
+  asm volatile("ppu.cp.async.ca.shared.global [%0], [%1], 16, %2;"
       :: "r"(shared),"l"(source),"r"(valid ? 16 : 0) : "memory");
 }
 CUTE_DEVICE void commit() { asm volatile("ppu.cp.async.commit_group;" ::: "memory"); }

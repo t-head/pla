@@ -118,7 +118,7 @@ __device__ __forceinline__ void k_last_prefetch_state4(
     if constexpr (std::is_same_v<state_t, float>) {
         asm volatile(
             "{\n .reg .pred p;\n ppu.cmpp.ne.b32 p, %0, 0;\n"
-            " @p ppu.cp.async.cg.shared.global [%1], [%2], 16;\n}\n"
+            " @p ppu.cp.async.ca.shared.global [%1], [%2], 16;\n}\n"
             :: "r"((int)pred), "r"(dst), "l"(src));
     } else {
         // Each lane moves 4 BF16 values on its own, avoiding cross-lane async read dependencies.
@@ -360,7 +360,7 @@ __global__ void fused_sigmoid_gating_delta_kernel(
                     int v_col = v_off % BV;
                     const scalar_t* v_src = v + bos * stride_v + (hv_base + v_row) * 128 + v_base + v_col;
                     uint32_t v_dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem_bv + v_off));
-                    asm volatile("ppu.cp.async.cg.shared.global [%0], [%1], 16;\n"
+                    asm volatile("ppu.cp.async.ca.shared.global [%0], [%1], 16;\n"
                                  :: "r"(v_dst), "l"(v_src), "n"(16));
                 }
                 issue_async_stage(i, i, i < TOTAL_TASKS);
@@ -380,7 +380,7 @@ __global__ void fused_sigmoid_gating_delta_kernel(
                 int v_col = v_off % BV;
                 const scalar_t* v_src = v + bos * stride_v + (hv_base + v_row) * 128 + v_base + v_col;
                 uint32_t v_dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem_bv + v_off));
-                asm volatile("ppu.cp.async.cg.shared.global [%0], [%1], 16;\n"
+                asm volatile("ppu.cp.async.ca.shared.global [%0], [%1], 16;\n"
                              :: "r"(v_dst), "l"(v_src), "n"(16));
             }
             cp_async_commit();
@@ -667,8 +667,8 @@ __global__ void fused_sigmoid_gating_delta_kernel(
                     const scalar_t* k_src = k + (bos + tt) * stride_k + i_h * 128 + lane_id * QK_VEC;
                     uint32_t q_dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem_q_raw + tt * 128 + lane_id * QK_VEC));
                     uint32_t k_dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem_k_raw + tt * 128 + lane_id * QK_VEC));
-                    asm volatile("ppu.cp.async.cg.shared.global [%0], [%1], %2;\n" :: "r"(q_dst), "l"(q_src), "n"(16));
-                    asm volatile("ppu.cp.async.cg.shared.global [%0], [%1], %2;\n" :: "r"(k_dst), "l"(k_src), "n"(16));
+                    asm volatile("ppu.cp.async.ca.shared.global [%0], [%1], %2;\n" :: "r"(q_dst), "l"(q_src), "n"(16));
+                    asm volatile("ppu.cp.async.ca.shared.global [%0], [%1], %2;\n" :: "r"(k_dst), "l"(k_src), "n"(16));
                 }
             }
 #endif
@@ -814,7 +814,7 @@ __global__ void fused_sigmoid_gating_delta_kernel(
                     uint32_t smem_dst = static_cast<uint32_t>(__cvta_generic_to_shared(
                         smem_v_mtp + (tt * HV_PER_CTA + hh) * BV + lane_id * V_VEC_LEN));
                     asm volatile(
-                        "ppu.cp.async.cg.shared.global [%0], [%1], %2;\n" ::
+                        "ppu.cp.async.ca.shared.global [%0], [%1], %2;\n" ::
                         "r"(smem_dst), "l"(v_src), "n"(16));
                 }
             }
@@ -1203,7 +1203,7 @@ template <int N> __device__ __forceinline__ void cp_async_wait_all() {
 }
 __device__ __forceinline__ void copy16(void* shared, const void* global) {
     const uint32_t address = static_cast<uint32_t>(__cvta_generic_to_shared(shared));
-    asm volatile("ppu.cp.async.cg.shared.global.LLC::128B [%0], [%1], 16;"
+    asm volatile("ppu.cp.async.ca.shared.global.LLC::128B [%0], [%1], 16;"
                  :: "r"(address), "l"(global));
 }
 

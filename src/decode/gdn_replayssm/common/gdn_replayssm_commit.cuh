@@ -763,7 +763,7 @@ __device__ __forceinline__ void sglang_prefetch_checkpoint(S* state_tile, const 
     const int sm = (x / K) * Pitch + x % K;
     const auto dst = static_cast<uint32_t>(__cvta_generic_to_shared(state_tile + sm));
     const S* src = source + x;
-    asm volatile("ppu.cp.async.cg.shared.global [%0], [%1], 16;"
+    asm volatile("ppu.cp.async.ca.shared.global [%0], [%1], 16;"
                  :: "r"(dst), "l"(src) : "memory");
   }
   asm volatile("ppu.cp.async.commit_group;" ::: "memory");
@@ -1055,7 +1055,7 @@ __global__ __launch_bounds__(128) void sglang_tensor_commit_kernel(CommitTrackLi
             const int sm = (x / K) * STATE_PITCH + x % K;
             const auto dst = static_cast<uint32_t>(__cvta_generic_to_shared(state_tile + sm));
             const S* src = state_src_base + vbase * K + x;
-            asm volatile("ppu.cp.async.cg.shared.global [%0], [%1], 16;"
+            asm volatile("ppu.cp.async.ca.shared.global [%0], [%1], 16;"
                          :: "r"(dst), "l"(src) : "memory");
             if ((j & 7) == 7 || j + 1 == STATE_VECTORS)
               asm volatile("ppu.cp.async.commit_group;" ::: "memory");

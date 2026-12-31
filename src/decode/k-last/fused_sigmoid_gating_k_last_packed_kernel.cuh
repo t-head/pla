@@ -49,7 +49,7 @@
 // =============================================================================
 template<typename state_t> struct StatePipeline {
     static constexpr int TASKS_PER_STAGE = 1;   // fp32: 1 task × 16B = 16B per thread per stage
-    static constexpr int COPY_BYTES = 16;       // cp.async.cg 16B
+    static constexpr int COPY_BYTES = 16;       // cp.async.ca 16B
 };
 template<> struct StatePipeline<__ppu_bfloat16> {
     static constexpr int TASKS_PER_STAGE = 2;   // bf16: 2 tasks × 8B = 16B per thread per stage
@@ -188,7 +188,7 @@ __global__ void fused_sigmoid_gating_delta_kernel_packed(
         if (warp_id < HV_PER_CTA && lane_id < (BV / V_VEC_LEN)) {
             asm volatile(
                 "{\n  .reg .pred p;\n  ppu.cmpp.ne.b32 p, %0, 0;\n"
-                "  @p ppu.cp.async.cg.shared.global [%1], [%2], %3;\n}\n"
+                "  @p ppu.cp.async.ca.shared.global [%1], [%2], %3;\n}\n"
                 ::"r"(1), "r"(smem_bv_addr), "l"(v_ptr_t), "n"(16));
         }
 #endif
@@ -299,7 +299,7 @@ __global__ void fused_sigmoid_gating_delta_kernel_packed(
 
     if constexpr (sizeof(state_t) == 4) {
         // =================================================================
-        // FP32 STATE: 1 task per stage, 16B cp.async.cg per thread
+        // FP32 STATE: 1 task per stage, 16B cp.async.ca per thread
         // =================================================================
         uint32_t smem_h_ptr_base = static_cast<uint32_t>(
             __cvta_generic_to_shared(&smem_h_typed[warp_id * 128 + k_idx]));
@@ -310,7 +310,7 @@ __global__ void fused_sigmoid_gating_delta_kernel_packed(
             uint32_t dst = smem_h_ptr_base + (stage * WARP_NUM * 128 * sizeof(state_t));
             asm volatile(
                 "{\n  .reg .pred p;\n  ppu.cmpp.ne.b32 p, %0, 0;\n"
-                "  @p ppu.cp.async.cg.shared.global [%1], [%2], %3;\n}\n"
+                "  @p ppu.cp.async.ca.shared.global [%1], [%2], %3;\n}\n"
                 ::"r"((int)pred), "r"(dst), "l"(ptr), "n"(16));
         };
 
@@ -427,7 +427,7 @@ __global__ void fused_sigmoid_gating_delta_kernel_packed(
                 &smem_h_typed[(stage * 2 + half_warp) * WARP_NUM * 128 + warp_id * 128 + half_k_idx]));
             asm volatile(
                 "{\n  .reg .pred p;\n  ppu.cmpp.ne.b32 p, %0, 0;\n"
-                "  @p ppu.cp.async.cg.shared.global [%1], [%2], %3;\n}\n"
+                "  @p ppu.cp.async.ca.shared.global [%1], [%2], %3;\n}\n"
                 ::"r"((int)(task < TOTAL_TASKS)), "r"(dst), "l"(ptr), "n"(16));
         };
 
