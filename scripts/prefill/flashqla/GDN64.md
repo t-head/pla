@@ -33,7 +33,7 @@ The default path for complete 32-row tiles at T >= 64 precomputes the two
 folded coefficients and decay, requiring 196 extra bytes per token per V
 head. Set `PLA_FLASHQLA_TC02_FOLDED=0` to use the lower-memory fused path.
 It also handles partial tiles. Both paths keep recurrent state in FP32
-and round intermediate tensor-core operands to BF16. Within each tile,
+and round intermediate matrix operands to BF16 on regular heads. Within each tile,
 a run of three rows with absolute key dot product above 0.97 against any
 of the preceding four rows selects FP32 for the affected Q/K head and
 its four V heads for the entire call. This heuristic addresses repeated
