@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
-from typing import Optional
+from typing import Optional, Tuple, Union
 import unittest
 from unittest.mock import patch
 
@@ -95,7 +95,7 @@ class ReplaySSMWrapperContractTests(unittest.TestCase):
         tree = ast.parse(path.read_text())
         functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
         self.namespace = dict(torch=SimpleNamespace(Tensor=View), Optional=Optional,
-                              _C=extension, TILE_K=128)
+                              Tuple=Tuple, Union=Union, _C=extension, TILE_K=128)
         exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), self.namespace)
 
     def test_commit_auto_is_view_only_and_forwards_both_source_mappings(self):
