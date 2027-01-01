@@ -18,7 +18,7 @@ import torch.nn.functional as F
 from pla.prefill.flashqla import chunk_gated_delta_rule_fwd, gdn_prefill_packed_qkv_fwd
 from pla.prefill.flashqla.ops import SUPPORTED_HEAD_CONFIGS
 from pla.prefill.flashqla.private.cp_preprocess import CHUNK_SIZE, calc_cp_seqs
-from prefill_utils import ref_gdr, tensor_metrics
+from prefill_utils import REF_COS_MIN, REF_REL_MAX, prefill_metrics, ref_gdr, tensor_metrics
 
 
 D = 128
@@ -1740,6 +1740,58 @@ def test_folded_gva_dispatch(folded_precision, heads, lengths, padding, folded):
             raw_cu_seqlens=offsets, auto_cp=True, is_inference=True,
         )
     assert coeff.called == folded
+
+
+@pytest.mark.parametrize("heads", [8, 16])
+@pytest.mark.parametrize("lengths,split_cp", [
+    pytest.param((97, 131, 193), False, id="serial"),
+    pytest.param((129, 1025, 5377), True, id="split-cp"),
+])
+@torch.inference_mode()
+def test_folded_gva_inference_reference(folded_precision, heads, lengths, split_cp):
+    from pla.prefill.flashqla import _C
+
+    torch.manual_seed(20261231)
+    tokens, qk_heads = sum(lengths), heads // 8
+    offsets = (0, *torch.tensor(lengths).cumsum(0).tolist())
+    cu = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+    slots = torch.tensor([5, 1, 3], device="cuda", dtype=torch.int32)
+    initial = torch.randn(6, heads, D, D, device="cuda", dtype=torch.float32) * 0.01
+    pool = initial.clone()
+
+    # Each group of eight heads shares Q/K but has distinct values and gates.
+    q = torch.randn(1, tokens, qk_heads, D, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn(1, tokens, heads, D, device="cuda", dtype=q.dtype) * 0.1
+    qkv = torch.cat((q, k, v), dim=2).view(tokens, -1)
+    raw_a = torch.randn(tokens, heads, device="cuda", dtype=q.dtype)
+    raw_b = torch.randn_like(raw_a)
+    alog = torch.linspace(-7, -3, heads, device="cuda", dtype=torch.float32)
+    bias = torch.linspace(-0.5, 0.5, heads, device="cuda", dtype=torch.float32)
+    g = (-alog.exp() * F.softplus(raw_a.float() + bias))[None]
+    beta = raw_b.float().sigmoid()[None]
+    expected, state = folded_prefill_reference(
+        q, k, v, g, beta, offsets, initial[slots].transpose(-1, -2).contiguous(),
+    )
+
+    # Keep auto-CP enabled for both paths so the real inference planner decides.
+    with patch.object(_C, "folded_coefficients", wraps=_C.folded_coefficients) as coeff, \
+         patch.object(_C, "prepare_h", wraps=_C.prepare_h) as prepare:
+        output = gdn_prefill_packed_qkv_fwd(
+            qkv, raw_a, raw_b, alog, bias, cu,
+            num_qk_heads=qk_heads, num_v_heads=heads,
+            initial_state=pool, initial_state_indices=slots,
+            raw_cu_seqlens=offsets, auto_cp=True, is_inference=True,
+        )[2]
+    assert coeff.call_count == 1
+    assert prepare.called == split_cp
+    if split_cp:
+        assert prepare.call_args.kwargs["precise"]
+
+    metrics = prefill_metrics(output, expected, pool[slots], state.transpose(-1, -2), lengths)
+    for name, (cosine, relative, finite) in zip(("output", "state"), metrics):
+        assert finite and cosine > REF_COS_MIN and relative < REF_REL_MAX, (name, cosine, relative)
+    assert torch.equal(pool[::2], initial[::2])
 
 
 @pytest.mark.parametrize("heads,lengths,gate", [
