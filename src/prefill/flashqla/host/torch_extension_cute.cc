@@ -106,6 +106,13 @@ void launch_prepare_h_cp_cute(
     const int* raw_to_cp, const int* raw_cu_seqlens, int raw_batch_size,
     hggcStream_t stream);
 
+int64_t gdn_small_scratch_bytes(int T, int H);
+void launch_gdn_small_tc01(
+    void* o, const void* q, const void* k, const void* v, const void* a,
+    const float* beta, const float* g, void* pool, const int* ids, bool bf16,
+    const int* cu, int64_t slots, int T, int H, int Hg, float scale, const int* flags,
+    void* scratch, hggcStream_t stream);
+
 void launch_fused_fwd_cp_cute(
     void* o, const void* q, const void* k, const void* v,
     const void* a, const float* beta, const float* g,
@@ -1900,6 +1907,24 @@ std::vector<torch::Tensor> fused_fwd(
             raw_batch, device.index, (int)H, (int)Hg, v.stride(1), (float)scale,
             repair_mode ? precision_flags_ptr : nullptr, repair_mode,
             repair_g_ptr, repair_beta_ptr, repair_h0_ptr, stream);
+    } else if (device.compute_capability == 80 && device.num_cu == 64 &&
+               q.scalar_type() == torch::kBFloat16 && raw_state_ptr && !h0_ptr &&
+               !raw_state_input_ptr && !cp_seq_map_ptr && !num_warmup_ptr &&
+               !fallback_mask_ptr && cp_batch == 1 && raw_batch == 1 &&
+               ((H == 12 && Hg == 4) || (H == 6 && Hg == 2)) &&
+               T == valid_num_tokens && T >= 512 && T <= 131072 && T % 32 == 0 &&
+               q.is_contiguous() && k.is_contiguous() && v.is_contiguous() &&
+               ((reinterpret_cast<uintptr_t>(q.data_ptr()) |
+                 reinterpret_cast<uintptr_t>(k.data_ptr()) |
+                 reinterpret_cast<uintptr_t>(v.data_ptr())) & 15u) == 0) {
+        // Per token and V head: shared Q/K/Kt (256 bytes), two triangular
+        // factors (128 bytes), and two FP32 gate factors (8 bytes).
+        auto scratch = torch::empty({gdn_small_scratch_bytes(T, H)}, q.options().dtype(torch::kUInt8));
+        launch_gdn_small_tc01(o.data_ptr(), q.data_ptr(), k.data_ptr(), v.data_ptr(),
+            a.data_ptr(), beta.data_ptr<float>(), g.data_ptr<float>(), raw_state_ptr,
+            raw_state_indices_ptr, final_state_bf16, cu_seqlens.data_ptr<int>(),
+            raw_state.size(0), T, H, Hg, static_cast<float>(scale), precision_flags_ptr,
+            scratch.data_ptr(), stream);
     } else {
     launch_fused_fwd_cp_cute(
         data_ptr_b16(o), data_ptr_b16(q), data_ptr_b16(k), data_ptr_b16(v), data_ptr_b16(a),
@@ -1995,10 +2020,15 @@ torch::Tensor precision_guard(torch::Tensor k, torch::Tensor cu, bool include_em
         t >= n * 512;
     const bool tc01_long_windows = hg <= 16 && t >= 2048 && t >= n * 256 && t <= 32831 &&
         (guard_tasks <= device.num_cu || tc01_two_guard_waves || (hg <= 4 && n <= 64 && t >= 8192));
+    // A single long GVA3 request otherwise launches just two or four
+    // guard CTAs. Reuse the exact same predicate over 32-token windows.
+    const bool tc01_gva3_windows = n == 1 && t >= 512 && t <= 131072 &&
+        k.scalar_type() == torch::kBFloat16 &&
+        ((heads == 6 && hg == 2) || (heads == 12 && hg == 4));
     // The window grid spans T. The host plan knows whether T includes padding.
     const bool tc01_windows = complete_layout &&
         device.compute_capability == 80 && device.num_cu == 64 &&
-        (tc01_short_windows || tc01_long_windows);
+        (tc01_short_windows || tc01_long_windows || tc01_gva3_windows);
     // One CTA per sequence and key head can underfill M890P on a long packed batch.
     const bool tc02_underfilled_packed = k.scalar_type() == torch::kBFloat16 && beta &&
         n > 3 && t >= 8192 &&
