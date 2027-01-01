@@ -1,5 +1,9 @@
 """Compare the 64-CU small GDN kernels with the padded dispatch on identical tokens."""
 
+import os
+import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -105,19 +109,80 @@ def test_tc01_gva3_guard_last_window(key_heads, tokens):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a PPU device")
 @pytest.mark.parametrize("key_heads", [2, 4])
-def test_tc01_gva3_kkt_overflow(key_heads):
+@pytest.mark.parametrize("pivot,row", [(0, 2), (0, 17), (16, 18)])
+def test_tc01_gva3_kkt_overflow(key_heads, pivot, row):
     device = torch.cuda.get_device_properties(0)
     if (device.major, device.minor, device.multi_processor_count) != (8, 0, 64):
         pytest.skip("requires 64-CU tc01")
     from pla.prefill.flashqla import _C
 
-    # KKT also accepts unnormalized keys. Gram[17, 0] overflows in FP32,
-    # so multiplying by the structural zero at A[0, 16] must propagate NaN.
+    # Exercise each diagonal block and the lower-left block independently.
+    # Gram[row, pivot] overflows even though every unnormalized key is finite.
     k = torch.zeros(1, 512, key_heads, 128, dtype=torch.bfloat16, device="cuda")
-    k[0, 0, 0, 0] = 2.0 ** 65
-    k[0, 17, 0, 0] = 2.0 ** 65
+    k[0, pivot, 0, 0] = 2.0 ** 65
+    k[0, row, 0, 0] = 2.0 ** 65
     beta = torch.full((1, 512, 3 * key_heads), 0.5, device="cuda")
     cu = torch.tensor([0, 512], dtype=torch.int32, device="cuda")
+    # An explicit chunk map forces the original column-based solve.
+    chunks = torch.tensor([[0, i] for i in range(16)], dtype=torch.int32, device="cuda")
+    ref = _C.kkt_solve(k, beta, cu, 3 * key_heads, chunks)
     a = _C.kkt_solve(k, beta, cu, 3 * key_heads)
-    assert torch.isnan(a[0, 17, :3, 16]).all()
-    assert torch.isfinite(a[:, :, 3:]).all()
+    assert torch.isinf(ref[0, row, :3, pivot]).all()
+    assert (a[0, row, :3, row - 1] == 0).all()
+    torch.testing.assert_close(a, ref, rtol=0, atol=0, equal_nan=True)
+
+
+def _check_negative_slot_replay():
+    from pla.prefill.flashqla import _C
+
+    # Call the native forward directly, with no repair or snapshot kernel
+    # that could reject the slot before the small forward sees it.
+    q = torch.zeros(1, 512, 2, 128, dtype=torch.bfloat16, device="cuda")
+    v = torch.zeros(1, 512, 6, 128, dtype=q.dtype, device="cuda")
+    a = torch.zeros(1, 512, 6, 32, dtype=q.dtype, device="cuda")
+    beta = torch.full((1, 512, 6), 0.5, device="cuda")
+    g = torch.full_like(beta, -1.)
+    cu = torch.tensor([0, 512], dtype=torch.int32, device="cuda")
+    slot = torch.tensor([0], dtype=torch.int32, device="cuda")
+    pool = torch.ones(2, 6, 128, 128, device="cuda")
+
+    def run():
+        return _C.fused_fwd(q, q, v, a, beta, g, cu, None, cu, 512, 6, 2, 1.,
+                            raw_state=pool, raw_state_indices=slot, output_final_state=False)
+
+    run()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for i in (0, 1):
+        pool.fill_(1)
+        slot.fill_(i)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert (pool[i] < 1).all() and (pool[1 - i] == 1).all()
+
+    slot.fill_(-1)
+    torch.cuda.synchronize()
+    with pytest.raises(RuntimeError, match="launch failure|device-side assert|illegal instruction|trap"):
+        graph.replay()
+        torch.cuda.synchronize()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a PPU device")
+def test_tc01_small_gdn_rejects_negative_slot_on_replay():
+    device = torch.cuda.get_device_properties(0)
+    if (device.major, device.minor, device.multi_processor_count) != (8, 0, 64):
+        pytest.skip("requires 64-CU tc01")
+    # A device trap invalidates the context. Keep it out of the pytest worker.
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(p for p in sys.path if p)
+    child = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--negative-slot"],
+                           env=env, capture_output=True, text=True, timeout=180)
+    assert child.returncode == 0 and "negative slot rejected" in child.stdout, (
+        child.stdout + child.stderr)[-2000:]
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--negative-slot"]:
+    _check_negative_slot_replay()
+    print("negative slot rejected")

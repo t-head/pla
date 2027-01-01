@@ -46,31 +46,6 @@ constexpr int triple_smem_bytes = triple_beta_offset + 3 * 32 * 4;
 static_assert(triple_smem_bytes == 12800);
 
 #if defined(FLASHQLA_ARCH_100)
-// One thread owns a column of the triangular inverse, with compile-time
-// indices so the compiler can scalarize all its live FP32 entries. Each
-// residue chain uses the same k order as a four-lane baseline subgroup.
-// Starting at zero instead of col rotates the four partials. Opposite
-// residues still meet first in the reduction tree.
-template <int Row, typename E>
-__device__ __forceinline__ void solve_three_row(
-    E* out, int pitch, int col, float (&a)[32],
-    const float* gram, const float* b, int actual) {
-    float p0 = 0.f, p1 = 0.f, p2 = 0.f, p3 = 0.f;
-    CUTE_UNROLL
-    for (int k = 0; k < Row; k += 4) {
-        p0 = fmaf(gram[Row * 33 + k], a[k], p0);
-        if (k + 1 < Row) p1 = fmaf(gram[Row * 33 + k + 1], a[k + 1], p1);
-        if (k + 2 < Row) p2 = fmaf(gram[Row * 33 + k + 2], a[k + 2], p2);
-        if (k + 3 < Row) p3 = fmaf(gram[Row * 33 + k + 3], a[k + 3], p3);
-    }
-    const float x = -(((p0 + p2) + (p1 + p3)) * b[Row]);
-    a[Row] = col < Row ? x : (col == Row ? 1.f : 0.f);
-    if (Row < actual)
-        out[Row * pitch + col] = fq::float_to_element<E>(a[Row]);
-    if constexpr (Row < 31)
-        solve_three_row<Row + 1>(out, pitch, col, a, gram, b, actual);
-}
-
 // The half-warps independently solve the two diagonal 16x16 systems.
 // For rows 16..31, columns 16..31, all contributions from k<16 are
 // identically zero. Preserve four FP32 FMA chains and the reduction tree.
@@ -131,22 +106,6 @@ __device__ __forceinline__ void corner_row(
 template <typename E>
 __device__ __forceinline__ void solve_half_pair(
     E* out, int pitch, int lane, const float* gram, const float* b, int actual) {
-    // Skipping structural zeros in the second diagonal block is valid
-    // only for finite multipliers. Keep the original Inf * 0 / NaN * 0
-    // propagation if the lower-left Gram block overflows.
-    unsigned nonfinite = 0;
-    CUTE_UNROLL
-    for (int i = 0; i < 8; ++i) {
-        int row = 16 + (lane & 15), col = (lane >> 4) * 8 + i;
-        unsigned bits = __float_as_uint(gram[row * 33 + col]);
-        nonfinite |= (bits & 0x7f800000u) == 0x7f800000u;
-    }
-    if (__any_sync(0xffffffff, nonfinite)) {
-        float full[32];
-        solve_three_row<0>(out, pitch, lane, full, gram, b, actual);
-        return;
-    }
-
     float d[16], a[16];
     diag_pair<0>(out, pitch, lane, d, gram, b, actual);
     CUTE_UNROLL
@@ -186,6 +145,29 @@ __global__ void __launch_bounds__(128, 6) kkt_solve_three_tc01_kernel(
     // All four warps produce the Gram tile. kkt_compute_head contains the
     // publication barrier and does not touch either inverse pointer on tc01.
     kkt_compute_head<E>(tile, b, gram, nullptr, nullptr, actual, tx, warp, lane);
+
+    // The parallel solve folds in structural zeros at k < col. If any
+    // Gram entry overflows, even Inf * 0 would contaminate other columns.
+    // All four warps must agree before entering the original CTA solver,
+    // which starts each reduction at col and skips those products.
+    unsigned nonfinite = 0;
+    CUTE_UNROLL
+    for (int i = 0; i < KKT_CS / 4; ++i) {
+        const int row = warp + 4 * i;
+        const unsigned bits = __float_as_uint(gram[row * KKT_FP32_LD + lane]);
+        nonfinite |= (bits & 0x7f800000u) == 0x7f800000u;
+    }
+    if (__syncthreads_or(nonfinite)) {
+        // The K tile is dead after Gram publication. Reuse it for the
+        // padded FP32 inverse. Each call ends with a block barrier.
+        static_assert(KKT_CS * KKT_FP32_LD * sizeof(float) <= triple_gram_offset);
+        auto* inverse = reinterpret_cast<float*>(tile);
+#pragma unroll 1
+        for (int h = 0; h < 3; ++h)
+            kkt_compute_tri_tc01<E>(A, gram, b + h * KKT_CS, inverse, start, actual,
+                                    kh * 3 + h, tokens, H, tx, warp, lane);
+        return;
+    }
     if (warp < 3) {
         E* out = A + (int64_t(start) * H + head) * 32;
         solve_half_pair(out, H * 32, lane, gram, b + warp * 32, actual);

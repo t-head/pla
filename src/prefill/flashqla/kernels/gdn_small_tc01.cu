@@ -303,19 +303,22 @@ __global__ void fused_fwd_small(E *o, const E *v, const Chunk *chunks, void *poo
     const int shard = SplitK ? warp / 2 : warp;
     const int h = shard / 8, kh = h / 3, dv = shard % 8 * 16 + 2 * (l / 4);
     const int split = SplitK ? warp & 1 : 0, base = split * 4;
-    if (flags && flags[kh])
-        return;
-    // This path only accepts complete sequences. Never use stale plan
-    // metadata or a slot outside the pool on graph replay.
+    // Every sequence here is nonempty. Check the live slot on every
+    // replay, including when all heads are routed to precision repair.
     const int id = ids[0];
-    if (cu[0] != 0 || cu[1] != full_length || id >= slots) {
+    if (cu[0] != 0 || cu[1] != full_length || id < 0 || id >= slots) {
         __trap();
         return;
     }
+    if (flags && flags[kh])
+        return;
     using S = fq::StatePool<BF>;
-    S *state = static_cast<S *>(pool) + ((int64_t(max(0, id)) * H + h) * 128 + dv) * 128;
+    // p((l & 3) + 4*s) = 2*(l & 3) + p(4*s). Fold the lane and K
+    // split into the pointers so all per-fragment offsets are constant.
+    const int col = base * 16 + 2 * (l & 3);
+    S *state = static_cast<S *>(pool) + ((int64_t(id) * H + h) * 128 + dv) * 128 + col;
     if constexpr (Windowed)
-        carry += (h * 128 + dv) * 128;
+        carry += (h * 128 + dv) * 128 + col;
     extern __shared__ __align__(128) unsigned char sm[];
     auto *stages = reinterpret_cast<Stage<Width> *>(sm);
     const E *src = v + h * 128 + (dv & ~(Width - 1));
@@ -334,10 +337,8 @@ __global__ void fused_fwd_small(E *o, const E *v, const Chunk *chunks, void *poo
     for (int j = 0; j < Tiles; ++j) {
         CUTE_UNROLL
         for (int i = 0; i < 8; ++i) {
-            int index = (i / 4) * 128 + (j + base) * 16 + p((l & 3) + 4 * (i & 3));
-            st[j].x[i] = Windowed && begin != 0 ? carry[index]
-                         : id < 0               ? 0.f
-                                                : fq::state_to_f32(state[index]);
+            int index = (i / 4) * 128 + j * 16 + p(4 * (i & 3));
+            st[j].x[i] = Windowed && begin != 0 ? carry[index] : fq::state_to_f32(state[index]);
         }
     }
 #pragma unroll 1
@@ -454,17 +455,15 @@ __global__ void fused_fwd_small(E *o, const E *v, const Chunk *chunks, void *poo
     }
     if constexpr (SplitK)
         asm volatile("ppu.bar.sync 1, 128;\n" ::: "memory");
-    if (id >= 0 || (Windowed && begin + T < full_length)) {
+    CUTE_UNROLL
+    for (int j = 0; j < Tiles; ++j) {
         CUTE_UNROLL
-        for (int j = 0; j < Tiles; ++j) {
-            CUTE_UNROLL
-            for (int i = 0; i < 8; ++i) {
-                int index = (i / 4) * 128 + (j + base) * 16 + p((l & 3) + 4 * (i & 3));
-                if (Windowed && begin + T < full_length)
-                    carry[index] = st[j].x[i];
-                else
-                    fq::state_from_f32(state[index], st[j].x[i]);
-            }
+        for (int i = 0; i < 8; ++i) {
+            int index = (i / 4) * 128 + j * 16 + p(4 * (i & 3));
+            if (Windowed && begin + T < full_length)
+                carry[index] = st[j].x[i];
+            else
+                fq::state_from_f32(state[index], st[j].x[i]);
         }
     }
 #endif
