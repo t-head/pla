@@ -312,18 +312,24 @@ DEV void save_window(const Verify& in, int H, int record, int scratch, int bos) 
   const int pitch = H * (2 * K + V);
   const int p = threadIdx.x - 64, h = blockIdx.x;
   const auto* conv = static_cast<const BF*>(in.conv) + (long)record * 3 * pitch;
-  const auto* input = static_cast<const BF*>(in.x) + (long)bos * in.xs;
+  const auto* input_qk = static_cast<const BF*>(in.x) + (long)bos * in.xs;
+  const auto* input_v = static_cast<const BF*>(in.xv) + (long)bos * in.xvs;
   auto* window = static_cast<BF*>(in.win) + (long)scratch * in.ws;
-  const int offset[2] = {(p / 32) * H * K + h * K + (p % 32) * 2,
-                         2 * H * K + h * V + p * 2};
+  const int qk_ch = (p / 32) * H * K + h * K + (p % 32) * 2;
+  const int v_ch = h * V + p * 2;
+  const int offset[2] = {qk_ch, 2 * H * K + v_ch};
+  const BF* src_ptr[2] = {input_qk + qk_ch, input_v + v_ch};
+  const long src_stride[2] = {in.xs, in.xvs};
 #pragma unroll
   for (int i = 0; i < 2; ++i) {
     const int ch = offset[i];
+    const BF* in_p = src_ptr[i];
+    const long in_s = src_stride[i];
     uint32_t x0 = *reinterpret_cast<const uint32_t*>(conv + pitch + ch);
     uint32_t x1 = *reinterpret_cast<const uint32_t*>(conv + 2 * pitch + ch);
 #pragma unroll
     for (int t = 0; t < S; ++t) {
-      const uint32_t x2 = *reinterpret_cast<const uint32_t*>(input + t * in.xs + ch);
+      const uint32_t x2 = *reinterpret_cast<const uint32_t*>(in_p + t * in_s);
       auto* dst = window + t * in.wt + ch;
       // Sliding windows overlap by two rows. Write those rows only once.
       if (t == 0 || in.wt != pitch) {
@@ -386,7 +392,7 @@ DEV int front(const Verify& in, int H, int L, int record, int scratch, int bos,
               StateT* state, int& repair) {
   using Layout = VerifySteps<S>;
   const long z=H*64L;
-  const BF *x_q=static_cast<const BF*>(in.x), *x_k=x_q+z, *x_v=x_q+2*z;
+  const BF *x_q=static_cast<const BF*>(in.x), *x_k=x_q+z, *x_v=static_cast<const BF*>(in.xv);
   const auto w_q=in.w, w_k=in.w+z*4, w_v=in.w+z*8;
   const BF *cs_q=static_cast<const BF*>(in.conv), *cs_k=cs_q+z, *cs_v=cs_q+2*z;
   const BF *g_in=static_cast<const BF*>(in.gate), *beta_in=static_cast<const BF*>(in.beta);
@@ -433,7 +439,7 @@ DEV int front(const Verify& in, int H, int L, int record, int scratch, int bos,
     };
     x_q = input(x_q, stripe);
     x_k = input(x_k, stripe);
-    x_v = input(x_v, stripe);
+    x_v = input(x_v, in.xvs);
     g_in = input(g_in, in.gs);
     const long history = (long)record * 3 * pitch;
     float cq[3], ck[3];
@@ -455,7 +461,7 @@ DEV int front(const Verify& in, int H, int L, int record, int scratch, int bos,
     for (int t = 0; t < S; ++t) {
       const float qa = PLA_BF162FLOAT(x_q[t * stripe + kc]);
       const float ka = PLA_BF162FLOAT(x_k[t * stripe + kc]);
-      const float2 va = load_pair(x_v + t * stripe + vc);
+      const float2 va = load_pair(x_v + t * in.xvs + vc);
       const float g = PLA_BF162FLOAT(g_in[t * in.gs + kc]);
       float product = gate_product(alpha, g + bias);
       if constexpr (kNativeNumericalProtection) {
@@ -649,7 +655,8 @@ DEV void precise_verify(const Verify& in, int bos, int record, long base, const 
   auto& raw = work.coeff.qw;
   const int head = blockIdx.x;
   const int channels = in.state.heads * (2*K + V);
-  const auto* x = static_cast<const BF*>(in.x) + long(bos) * in.xs;
+  const auto* x_qk = static_cast<const BF*>(in.x) + long(bos) * in.xs;
+  const auto* x_v = static_cast<const BF*>(in.xv) + long(bos) * in.xvs;
   const auto* conv = static_cast<const BF*>(in.conv) + long(record) * 3 * channels;
   // Re-read only on the exceptional path. Solving and projecting may already
   // have overwritten every working copy of Q/K/V.
@@ -662,7 +669,9 @@ DEV void precise_verify(const Verify& in, int bos, int record, long base, const 
     float u2 = PLA_BF162FLOAT(conv[2 * channels + ch]);
 #pragma unroll 1
     for (int t = 0; t < S; ++t) {
-      const float u3 = PLA_BF162FLOAT(x[t * in.xs + ch]);
+      const float u3 = c < 2*K
+          ? PLA_BF162FLOAT(x_qk[t * in.xs + ch])
+          : PLA_BF162FLOAT(x_v[t * in.xvs + head * V + c - 2*K]);
       const float y = ppu_silu(u3*w.w + u0*w.x + u1*w.y + u2*w.z);
       if (c < 2*K) raw[(c / K) * S + t][c % K] = y;
       else work.sol.U[t][c - 2*K] = y;
@@ -1105,6 +1114,7 @@ __global__ void publish(State s, IndexArg commit_indices, IndexArg lens, int max
 // pairs, even when a source is exported to several different checkpoints.
 __global__ void select_destinations(State s, IndexArg slots, IndexArg records,
                                     int n, int* owners) {
+  if (blockIdx.x == 0 && threadIdx.x == 0) owners[s.h_slots] = 0;
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   const int slot = checked_index(slots, i), rec = checked_index(records, i);
@@ -1112,30 +1122,45 @@ __global__ void select_destinations(State s, IndexArg slots, IndexArg records,
     atomicExch(owners + slot, i);
 }
 
+__global__ void collect_active(State s, IndexArg slots, IndexArg records,
+                               int n, int* owners) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const int slot = checked_index(slots, i), rec = checked_index(records, i);
+  if (unsigned(slot) < s.h_slots && unsigned(rec) < s.slots && owners[slot] == i) {
+    const int pos = atomicAdd(owners + s.h_slots, 1);
+    owners[s.h_slots + 1 + pos] = i;
+  }
+}
+
 // All destinations read the original pending count on the same stream.
 template<class StateT>
 __global__ __launch_bounds__(128) void materialize(State s, IndexArg slots, IndexArg records,
                                                    const int* owners) {
-  const int n = blockIdx.y, head = blockIdx.x, layer = blockIdx.z;
-  const int slot = checked_index(slots, n);
-  const int record = checked_index(records, n);
-  if (unsigned(slot) >= s.h_slots || unsigned(record) >= s.slots) return;
-  if (owners[slot] != n) return;
-  const long rec_row = (long(layer) * s.slots + record) * s.heads + head;
+  const int count = owners[s.h_slots];
+  if (count <= 0) return;
+  const int head = blockIdx.x, layer = blockIdx.z;
   const int tid = threadIdx.x;
-  const int a = s.pending[rec_row];
-  if (a <= 0 || a > 8 || a > s.length / 2) return;
   __shared__ FoldFP32 hist;
-  auto* state = static_cast<StateT*>(s.h) + long(layer)*s.h_layer_stride
-                + long(slot)*s.h_slot_stride + long(head)*V*K;
-  if (kNativeNumericalProtection && s.log_g[repair_tag(s, rec_row * s.length)] == 1.f) {
-    fold_precise(s, state, rec_row * s.length, a, tid, blockDim.x);
-    return;
+  for (int k = blockIdx.y; k < count; k += gridDim.y) {
+    const int n = owners[s.h_slots + 1 + k];
+    const int slot = checked_index(slots, n);
+    const int record = checked_index(records, n);
+    const long rec_row = (long(layer) * s.slots + record) * s.heads + head;
+    const int a = s.pending[rec_row];
+    if (a <= 0 || a > 8 || a > s.length / 2) continue;
+    auto* state = static_cast<StateT*>(s.h) + long(layer)*s.h_layer_stride
+                  + long(slot)*s.h_slot_stride + long(head)*V*K;
+    if (kNativeNumericalProtection && s.log_g[repair_tag(s, rec_row * s.length)] == 1.f) {
+      fold_precise(s, state, rec_row * s.length, a, tid, blockDim.x);
+    } else {
+      if (tid < 64) prep(hist, s, rec_row * s.length, a, tid);
+      __syncthreads();
+      StateRows<StateT> rows;
+      rows.load_and_fold(state, hist, a);
+    }
+    __syncthreads();
   }
-  if (tid < 64) prep(hist, s, rec_row * s.length, a, tid);
-  __syncthreads();
-  StateRows<StateT> rows;
-  rows.load_and_fold(state, hist, a);
 }
 
 // Stream ordering guarantees all readers have completed before clearing.
@@ -1169,8 +1194,11 @@ void commit(State s, IndexArg slots, IndexArg lens, int n, hggcStream_t stream) 
   if (n) publish<<<n,128,0,stream>>>(s, slots, lens, s.length);
 }
 void flush(State s, IndexArg slots, IndexArg records, int n, int* owners, hggcStream_t stream) {
-  select_destinations<<<(n + 127) / 128, 128, 0, stream>>>(s, slots, records, n, owners);
-  const dim3 grid(s.heads, n, s.layers);
+  const int idx_blocks = (n + 127) / 128;
+  select_destinations<<<idx_blocks, 128, 0, stream>>>(s, slots, records, n, owners);
+  collect_active<<<idx_blocks, 128, 0, stream>>>(s, slots, records, n, owners);
+  const int row_blocks = (s.heads * s.layers >= 256) ? 1 : (n < 32 ? n : 32);
+  const dim3 grid(s.heads, row_blocks, s.layers);
   if (s.dtype == StateDType::kFloat32)
     materialize<float><<<grid, 128, 0, stream>>>(s, slots, records, owners);
   else

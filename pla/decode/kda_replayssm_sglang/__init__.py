@@ -285,6 +285,7 @@ def kda_step_fold_verify(
     onorm_eps: Optional[float] = None,
     out: Optional[torch.Tensor] = None,
     commit_indices: Optional[torch.Tensor] = None,
+    mixed_v: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Consume the previous accepted prefix and verify a dense window on TC02.
 
@@ -317,11 +318,20 @@ def kda_step_fold_verify(
     This updates H only for the previous prefix and overwrites the records.
     Never feed the resulting records to the raw K/V replay API.
     """
+    if isinstance(mixed_qkv, tuple):
+        if mixed_v is not None or len(mixed_qkv) != 2:
+            raise ValueError("mixed_qkv tuple must be (qk, v) with mixed_v=None")
+        mixed_qkv, mixed_v = mixed_qkv
     if mixed_qkv.ndim != 2 or recurrent_state.ndim != 4 or not mixed_qkv.shape[0]:
         raise ValueError("expected a non-empty dense window and rank-4 state")
     # The V projection is read in BF16 pairs.
     if mixed_qkv.storage_offset() % 2 or mixed_qkv.stride(0) % 2:
         raise ValueError("mixed_qkv needs a pair-aligned base and row stride")
+    if mixed_v is not None:
+        if mixed_v.ndim != 2 or mixed_v.shape[0] != mixed_qkv.shape[0]:
+            raise ValueError("mixed_v must be [rows, H*128] matching mixed_qkv")
+        if mixed_v.storage_offset() % 2 or mixed_v.stride(0) % 2:
+            raise ValueError("mixed_v needs a pair-aligned base and row stride")
     rows = mixed_qkv.shape[0]
     heads = recurrent_state.shape[1]
     if out is None:
@@ -334,6 +344,7 @@ def kda_step_fold_verify(
         d_cache, k_cache, g_cache, pending_lens, intermediate_conv_window,
         ssm_state_indices, record_indices, intermediate_state_indices, cu_seqlens, out,
         float(lower_bound), onorm_gate, onorm_weight, onorm_eps, commit_indices,
+        mixed_v,
     )
     return out
 
