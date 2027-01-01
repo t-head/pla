@@ -239,7 +239,8 @@ void verify(const Tensor& x, const Tensor& g, const Tensor& beta, const Tensor& 
             const Tensor& win, const Tensor& slots, const Tensor& record, const Tensor& scratch, const Tensor& cu,
             const Tensor& out, double bound, const std::optional<Tensor>& gate,
             const std::optional<Tensor>& nw, std::optional<double> eps,
-            const std::optional<Tensor>& commit_indices) {
+            const std::optional<Tensor>& commit_indices,
+            const std::optional<Tensor>& mixed_v = std::nullopt) {
   if (pla::bypass::enabled()) return;
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && pending.dim() == 2, "expected single-layer KDA inputs");
   c10::cuda::CUDAGuard guard(x.device());
@@ -259,9 +260,19 @@ void verify(const Tensor& x, const Tensor& g, const Tensor& beta, const Tensor& 
     TORCH_CHECK(v.stride(1) == 1 && v.stride(0) >= cols, "invalid token strides");
     return v.stride(0);
   };
-  p.xs = rows(x,width,"mixed_qkv");
-  aligned(x,4);
-  TORCH_CHECK(p.xs % 2 == 0, "mixed_qkv needs a pair-aligned row stride");
+  if (mixed_v) {
+    p.xs = rows(x, heads * 128, "mixed_qkv");
+    p.xvs = rows(*mixed_v, heads * 128, "mixed_v");
+    aligned(x, 4);
+    aligned(*mixed_v, 4);
+    TORCH_CHECK(p.xs % 2 == 0 && p.xvs % 2 == 0,
+                "mixed_qkv and mixed_v need pair-aligned row strides");
+  } else {
+    p.xs = rows(x, width, "mixed_qkv");
+    p.xvs = p.xs;
+    aligned(x, 4);
+    TORCH_CHECK(p.xs % 2 == 0, "mixed_qkv needs a pair-aligned row stride");
+  }
   p.gs = rows(g,heads*64,"g");
   p.bs = rows(beta,heads,"beta");
   check(w,x,at::kFloat,{width,4},"conv_weight");
@@ -289,7 +300,10 @@ void verify(const Tensor& x, const Tensor& g, const Tensor& beta, const Tensor& 
   p.batch = int(n);
   p.scratch_rows = int(win.size(0));
   p.lower_bound = float(bound);
-  p.x=x.data_ptr(); p.gate=g.data_ptr(); p.beta=beta.data_ptr();
+  p.x = x.data_ptr();
+  p.xv = mixed_v ? mixed_v->data_ptr()
+                 : static_cast<const uint16_t*>(p.x) + heads * 128;
+  p.gate=g.data_ptr(); p.beta=beta.data_ptr();
   p.w=w.data_ptr<float>(); p.al=al.data_ptr<float>(); p.dt=dt.data_ptr<float>();
   p.conv=conv.data_ptr(); p.win=win.data_ptr(); p.o=out.data_ptr();
   TORCH_CHECK(gate.has_value() == nw.has_value() && gate.has_value() == eps.has_value(),
@@ -307,7 +321,7 @@ void verify(const Tensor& x, const Tensor& g, const Tensor& beta, const Tensor& 
   // Validate before any head can write the window, records or commit mapping.
   check_buffers({{"H", h}, {"D", d}, {"K", k}, {"log_g", log_g}, {"pending", pending},
                  {"out", out}, {"window", win}, {"commit_indices", commit_indices}},
-                {{"conv_state", conv}, {"mixed_qkv", x}, {"g", g}, {"beta", beta},
+                {{"conv_state", conv}, {"mixed_qkv", x}, {"mixed_v", mixed_v}, {"g", g}, {"beta", beta},
                  {"weight", w}, {"A_log", al}, {"dt_bias", dt}, {"onorm_gate", gate},
                  {"onorm_weight", nw}, {"slots", slots}, {"record", record},
                  {"scratch", scratch}, {"cu_seqlens", cu}});
@@ -381,8 +395,11 @@ void materialize(const Tensor& h,const Tensor& d,const Tensor& k,const Tensor& g
   check_buffers({{"H", h}, {"D", d}, {"K", k}, {"log_g", g}, {"pending", pending}},
                 {{"slots", slots}, {"record", record}});
   if (!n) return;
-  // One int per H slot regardless of the layer and head counts.
-  auto owners = at::empty({s.h_slots}, pending.options());
+  // Direct flush needs one owner int per H slot; compacted flush appends the
+  // active counter and up to n compacted row indices.
+  const int64_t owner_elems =
+      step::use_compact_flush(s.heads, s.layers, int(n)) ? s.h_slots + 1 + n : s.h_slots;
+  auto owners = at::empty({owner_elems}, pending.options());
   step::flush(s, slot_arg, record_arg, int(n), owners.data_ptr<int>(), pla::current_stream());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -390,7 +407,18 @@ void materialize(const Tensor& h,const Tensor& d,const Tensor& k,const Tensor& g
 
 void register_kda_step_fold(pybind11::module_& m) {
   m.attr("_kda_step_fold_fp64_repair") = pybind11::bool_(pla::kda_mtp::kNativeNumericalProtection);
-  m.def("kda_step_fold_verify", &verify);
+  m.def("kda_step_fold_verify", &verify,
+        pybind11::arg("mixed_qkv"), pybind11::arg("g"), pybind11::arg("beta"),
+        pybind11::arg("conv_weight"), pybind11::arg("A_log"), pybind11::arg("dt_bias"),
+        pybind11::arg("conv_state"), pybind11::arg("recurrent_state"),
+        pybind11::arg("d_cache"), pybind11::arg("k_cache"), pybind11::arg("g_cache"),
+        pybind11::arg("pending_lens"), pybind11::arg("intermediate_conv_window"),
+        pybind11::arg("ssm_state_indices"), pybind11::arg("record_indices"),
+        pybind11::arg("intermediate_state_indices"), pybind11::arg("cu_seqlens"),
+        pybind11::arg("out"), pybind11::arg("lower_bound"),
+        pybind11::arg("onorm_gate"), pybind11::arg("onorm_weight"),
+        pybind11::arg("onorm_eps"), pybind11::arg("commit_indices"),
+        pybind11::arg("mixed_v") = std::nullopt);
   m.def("_validate_kda_step_fold_commit", &validate_rollback);
   m.def("kda_step_fold_commit", &commit<true>);
   m.def("kda_step_fold_materialize", &materialize);

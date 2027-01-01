@@ -52,7 +52,7 @@ The host bindings live in ``src/decode/kda_replayssm_sglang/`` and use the
 shared device kernels in ``src/decode/kda_replayssm/``.
 """
 
-from typing import Optional
+from typing import Optional, Tuple, Union
 
 # MUST come before importing the extension: it links against libtorch/libc10
 # with no RPATH, so those libraries have to be loaded into the process first.
@@ -262,7 +262,7 @@ def commit_kda_replayssm_after_verify(
 
 def kda_step_fold_verify(
     *,
-    mixed_qkv: torch.Tensor,
+    mixed_qkv: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
     g: torch.Tensor,
     beta: torch.Tensor,
     conv_weight: torch.Tensor,
@@ -285,11 +285,18 @@ def kda_step_fold_verify(
     onorm_eps: Optional[float] = None,
     out: Optional[torch.Tensor] = None,
     commit_indices: Optional[torch.Tensor] = None,
+    mixed_v: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Consume the previous accepted prefix and verify a dense window on TC02.
 
-    One layer, K=64, V=128, T=2..8. mixed_qkv is [B*T, H*256] in Q|K|V
-    order. Conv state is [slots, 3, H*256], window [scratch, T, 3, H*256].
+    One layer, K=64, V=128, T=2..8. In unified mode, ``mixed_qkv`` is
+    ``[B*T, H*256]`` in ``Q|K|V`` order with ``mixed_v=None``. In split mode,
+    pass either ``mixed_qkv=(qk, v)`` (with ``mixed_v=None``) or
+    ``mixed_qkv=qk, mixed_v=v``, where ``qk`` is ``[B*T, H*128]`` in ``Q|K``
+    order and ``v`` is ``[B*T, H*128]``; both tensors may be independently
+    strided with pair-aligned storage offsets and row strides. Combining a
+    tuple ``mixed_qkv`` with a non-None ``mixed_v`` raises ``ValueError``.
+    Conv state is [slots, 3, H*256], window [scratch, T, 3, H*256].
     Dense and overlapping sliding windows are supported. recurrent_state
     selects BF16 or FP32 H [state_slots,H,128,64]. Both use FP32 projections
     and BF16 activations and output. D, normalized K and log-gate are separate
@@ -317,11 +324,20 @@ def kda_step_fold_verify(
     This updates H only for the previous prefix and overwrites the records.
     Never feed the resulting records to the raw K/V replay API.
     """
+    if isinstance(mixed_qkv, tuple):
+        if mixed_v is not None or len(mixed_qkv) != 2:
+            raise ValueError("mixed_qkv tuple must be (qk, v) with mixed_v=None")
+        mixed_qkv, mixed_v = mixed_qkv
     if mixed_qkv.ndim != 2 or recurrent_state.ndim != 4 or not mixed_qkv.shape[0]:
         raise ValueError("expected a non-empty dense window and rank-4 state")
     # The V projection is read in BF16 pairs.
     if mixed_qkv.storage_offset() % 2 or mixed_qkv.stride(0) % 2:
         raise ValueError("mixed_qkv needs a pair-aligned base and row stride")
+    if mixed_v is not None:
+        if mixed_v.ndim != 2 or mixed_v.shape[0] != mixed_qkv.shape[0]:
+            raise ValueError("mixed_v must be [rows, H*128] matching mixed_qkv")
+        if mixed_v.storage_offset() % 2 or mixed_v.stride(0) % 2:
+            raise ValueError("mixed_v needs a pair-aligned base and row stride")
     rows = mixed_qkv.shape[0]
     heads = recurrent_state.shape[1]
     if out is None:
@@ -334,6 +350,7 @@ def kda_step_fold_verify(
         d_cache, k_cache, g_cache, pending_lens, intermediate_conv_window,
         ssm_state_indices, record_indices, intermediate_state_indices, cu_seqlens, out,
         float(lower_bound), onorm_gate, onorm_weight, onorm_eps, commit_indices,
+        mixed_v,
     )
     return out
 
