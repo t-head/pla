@@ -395,8 +395,11 @@ void materialize(const Tensor& h,const Tensor& d,const Tensor& k,const Tensor& g
   check_buffers({{"H", h}, {"D", d}, {"K", k}, {"log_g", g}, {"pending", pending}},
                 {{"slots", slots}, {"record", record}});
   if (!n) return;
-  // One int per H slot regardless of the layer and head counts.
-  auto owners = at::empty({s.h_slots + 1 + n}, pending.options());
+  // Direct flush needs one owner int per H slot; compacted flush appends the
+  // active counter and up to n compacted row indices.
+  const int64_t owner_elems =
+      step::use_compact_flush(s.heads, s.layers, int(n)) ? s.h_slots + 1 + n : s.h_slots;
+  auto owners = at::empty({owner_elems}, pending.options());
   step::flush(s, slot_arg, record_arg, int(n), owners.data_ptr<int>(), pla::current_stream());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

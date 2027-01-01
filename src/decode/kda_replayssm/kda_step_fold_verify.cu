@@ -1112,9 +1112,12 @@ __global__ void publish(State s, IndexArg commit_indices, IndexArg lens, int max
 
 // Each destination has one source record. Elect one writer for identical
 // pairs, even when a source is exported to several different checkpoints.
+template<bool InitCounter>
 __global__ void select_destinations(State s, IndexArg slots, IndexArg records,
                                     int n, int* owners) {
-  if (blockIdx.x == 0 && threadIdx.x == 0) owners[s.h_slots] = 0;
+  if constexpr (InitCounter) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) owners[s.h_slots] = 0;
+  }
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   const int slot = checked_index(slots, i), rec = checked_index(records, i);
@@ -1133,7 +1136,37 @@ __global__ void collect_active(State s, IndexArg slots, IndexArg records,
   }
 }
 
+template<class StateT>
+DEV void fold_one_destination(const State& s, int layer, int head, int slot, int record,
+                              int tid, FoldFP32& hist) {
+  const long rec_row = (long(layer) * s.slots + record) * s.heads + head;
+  const int a = s.pending[rec_row];
+  if (a <= 0 || a > 8 || a > s.length / 2) return;
+  auto* state = static_cast<StateT*>(s.h) + long(layer)*s.h_layer_stride
+                + long(slot)*s.h_slot_stride + long(head)*V*K;
+  if (kNativeNumericalProtection && s.log_g[repair_tag(s, rec_row * s.length)] == 1.f) {
+    fold_precise(s, state, rec_row * s.length, a, tid, blockDim.x);
+    return;
+  }
+  if (tid < 64) prep(hist, s, rec_row * s.length, a, tid);
+  __syncthreads();
+  StateRows<StateT> rows;
+  rows.load_and_fold(state, hist, a);
+}
+
 // All destinations read the original pending count on the same stream.
+template<class StateT>
+__global__ __launch_bounds__(128) void materialize_direct(State s, IndexArg slots, IndexArg records,
+                                                          const int* owners) {
+  const int n = blockIdx.y, head = blockIdx.x, layer = blockIdx.z;
+  const int slot = checked_index(slots, n);
+  const int record = checked_index(records, n);
+  if (unsigned(slot) >= s.h_slots || unsigned(record) >= s.slots) return;
+  if (owners[slot] != n) return;
+  __shared__ FoldFP32 hist;
+  fold_one_destination<StateT>(s, layer, head, slot, record, threadIdx.x, hist);
+}
+
 template<class StateT>
 __global__ __launch_bounds__(128) void materialize(State s, IndexArg slots, IndexArg records,
                                                    const int* owners) {
@@ -1146,19 +1179,7 @@ __global__ __launch_bounds__(128) void materialize(State s, IndexArg slots, Inde
     const int n = owners[s.h_slots + 1 + k];
     const int slot = checked_index(slots, n);
     const int record = checked_index(records, n);
-    const long rec_row = (long(layer) * s.slots + record) * s.heads + head;
-    const int a = s.pending[rec_row];
-    if (a <= 0 || a > 8 || a > s.length / 2) continue;
-    auto* state = static_cast<StateT*>(s.h) + long(layer)*s.h_layer_stride
-                  + long(slot)*s.h_slot_stride + long(head)*V*K;
-    if (kNativeNumericalProtection && s.log_g[repair_tag(s, rec_row * s.length)] == 1.f) {
-      fold_precise(s, state, rec_row * s.length, a, tid, blockDim.x);
-    } else {
-      if (tid < 64) prep(hist, s, rec_row * s.length, a, tid);
-      __syncthreads();
-      StateRows<StateT> rows;
-      rows.load_and_fold(state, hist, a);
-    }
+    fold_one_destination<StateT>(s, layer, head, slot, record, tid, hist);
     __syncthreads();
   }
 }
@@ -1195,9 +1216,19 @@ void commit(State s, IndexArg slots, IndexArg lens, int n, hggcStream_t stream) 
 }
 void flush(State s, IndexArg slots, IndexArg records, int n, int* owners, hggcStream_t stream) {
   const int idx_blocks = (n + 127) / 128;
-  select_destinations<<<idx_blocks, 128, 0, stream>>>(s, slots, records, n, owners);
+  if (!use_compact_flush(s.heads, s.layers, n)) {
+    select_destinations<false><<<idx_blocks, 128, 0, stream>>>(s, slots, records, n, owners);
+    const dim3 grid(s.heads, n, s.layers);
+    if (s.dtype == StateDType::kFloat32)
+      materialize_direct<float><<<grid, 128, 0, stream>>>(s, slots, records, owners);
+    else
+      materialize_direct<BF><<<grid, 128, 0, stream>>>(s, slots, records, owners);
+    clear_exported<<<n, 128, 0, stream>>>(s, slots, records, owners);
+    return;
+  }
+  select_destinations<true><<<idx_blocks, 128, 0, stream>>>(s, slots, records, n, owners);
   collect_active<<<idx_blocks, 128, 0, stream>>>(s, slots, records, n, owners);
-  const int row_blocks = (s.heads * s.layers >= 256) ? 1 : (n < 32 ? n : 32);
+  const int row_blocks = compact_flush_row_blocks(s.heads, s.layers, n);
   const dim3 grid(s.heads, row_blocks, s.layers);
   if (s.dtype == StateDType::kFloat32)
     materialize<float><<<grid, 128, 0, stream>>>(s, slots, records, owners);

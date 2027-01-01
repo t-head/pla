@@ -52,7 +52,7 @@ The host bindings live in ``src/decode/kda_replayssm_sglang/`` and use the
 shared device kernels in ``src/decode/kda_replayssm/``.
 """
 
-from typing import Optional
+from typing import Optional, Tuple, Union
 
 # MUST come before importing the extension: it links against libtorch/libc10
 # with no RPATH, so those libraries have to be loaded into the process first.
@@ -262,7 +262,7 @@ def commit_kda_replayssm_after_verify(
 
 def kda_step_fold_verify(
     *,
-    mixed_qkv: torch.Tensor,
+    mixed_qkv: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
     g: torch.Tensor,
     beta: torch.Tensor,
     conv_weight: torch.Tensor,
@@ -289,8 +289,14 @@ def kda_step_fold_verify(
 ) -> torch.Tensor:
     """Consume the previous accepted prefix and verify a dense window on TC02.
 
-    One layer, K=64, V=128, T=2..8. mixed_qkv is [B*T, H*256] in Q|K|V
-    order. Conv state is [slots, 3, H*256], window [scratch, T, 3, H*256].
+    One layer, K=64, V=128, T=2..8. In unified mode, ``mixed_qkv`` is
+    ``[B*T, H*256]`` in ``Q|K|V`` order with ``mixed_v=None``. In split mode,
+    pass either ``mixed_qkv=(qk, v)`` (with ``mixed_v=None``) or
+    ``mixed_qkv=qk, mixed_v=v``, where ``qk`` is ``[B*T, H*128]`` in ``Q|K``
+    order and ``v`` is ``[B*T, H*128]``; both tensors may be independently
+    strided with pair-aligned storage offsets and row strides. Combining a
+    tuple ``mixed_qkv`` with a non-None ``mixed_v`` raises ``ValueError``.
+    Conv state is [slots, 3, H*256], window [scratch, T, 3, H*256].
     Dense and overlapping sliding windows are supported. recurrent_state
     selects BF16 or FP32 H [state_slots,H,128,64]. Both use FP32 projections
     and BF16 activations and output. D, normalized K and log-gate are separate

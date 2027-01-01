@@ -1102,3 +1102,248 @@ class TestKdaStepFold(unittest.TestCase):
             )
         self.assertTrue(torch.equal(before, conv))
         self.assertFalse(state["pending_lens"].count_nonzero())
+
+    def test_split_qkv_matches_unified(self):
+        from pla.decode import kda_replayssm_sglang as api
+
+        t, heads, batch = 5, 4, 4
+        rows = batch * t
+        qk_w = heads * 128
+        for dtype in _STATE_DTYPES:
+            for form in ("tuple", "kwarg"):
+                with self.subTest(dtype=dtype, form=form):
+                    state_u, (x_u,), conv_u, win_u = _case(
+                        t, sliding=False, norm=True, heads=heads, batch=batch, layers=1, dtype=dtype
+                    )
+                    state_s = {k: v.clone() for k, v in state_u.items()}
+                    conv_s, win_s = conv_u.clone(), win_u.clone()
+                    x_s = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in x_u.items()}
+                    for k in state_s:
+                        x_s[k] = state_s[k][0]
+                    x_s["conv_state"] = conv_s[0]
+                    x_s["intermediate_conv_window"] = win_s[0]
+
+                    # Build independently strided, non-contiguous Q|K and V views
+                    # with distinct pair-aligned storage offsets and row strides.
+                    qk_buf = torch.randn(rows, qk_w + 16, device="cuda", dtype=torch.bfloat16)
+                    v_buf = torch.randn(rows, qk_w + 24, device="cuda", dtype=torch.bfloat16)
+                    qk_view = qk_buf[:, 4 : 4 + qk_w]
+                    v_view = v_buf[:, 6 : 6 + qk_w]
+                    unified = torch.cat((qk_view, v_view), dim=-1)
+                    x_u["mixed_qkv"] = unified
+                    if form == "tuple":
+                        x_s["mixed_qkv"] = (qk_view, v_view)
+                    else:
+                        x_s["mixed_qkv"] = qk_view
+                        x_s["mixed_v"] = v_view
+
+                    cidx_u = torch.empty(batch, device="cuda", dtype=torch.int32)
+                    cidx_s = torch.empty(batch, device="cuda", dtype=torch.int32)
+                    for step in range(2):
+                        out_u = api.kda_step_fold_verify(**x_u, commit_indices=cidx_u)
+                        out_s = api.kda_step_fold_verify(**x_s, commit_indices=cidx_s)
+                        self.assertTrue(torch.equal(out_u, out_s))
+                        self.assertTrue(torch.equal(win_u, win_s))
+                        self.assertTrue(torch.equal(cidx_u, cidx_s))
+                        rec = x_u["record_indices"]
+                        for key in ("d_cache", "k_cache", "g_cache"):
+                            self.assertTrue(torch.equal(state_u[key][0, rec, :, :t], state_s[key][0, rec, :, :t]))
+                            self.assertTrue(
+                                torch.equal(state_u[key].view(torch.int32), state_s[key].view(torch.int32))
+                            )
+                        self.assertTrue(torch.equal(state_u["recurrent_state"], state_s["recurrent_state"]))
+                        if step == 0:
+                            acc = torch.tensor([1, 2, t - 1, t], device="cuda", dtype=torch.int32)
+                            api.kda_step_fold_commit(
+                                pending_lens=state_u["pending_lens"], commit_indices=cidx_u,
+                                accept_lens=acc, spec_len=t, conv_state=conv_u,
+                                intermediate_conv_window=win_u, last_correct_step_indices=acc - 1,
+                                intermediate_state_indices=x_u["intermediate_state_indices"],
+                            )
+                            api.kda_step_fold_commit(
+                                pending_lens=state_s["pending_lens"], commit_indices=cidx_s,
+                                accept_lens=acc, spec_len=t, conv_state=conv_s,
+                                intermediate_conv_window=win_s, last_correct_step_indices=acc - 1,
+                                intermediate_state_indices=x_s["intermediate_state_indices"],
+                            )
+
+    def test_split_qkv_validation_errors(self):
+        from pla.decode import kda_replayssm_sglang as api
+
+        state, (x,), conv, win = _case(4, heads=3, batch=4, layers=1)
+        rows, h = x["mixed_qkv"].shape[0], 3
+        qk_w = h * 128
+        qk = x["mixed_qkv"][:, :qk_w]
+        v = x["mixed_qkv"][:, qk_w:]
+        before_conv, before_h = conv.clone(), state["recurrent_state"].clone()
+
+        # Bad tuple lengths and combining tuple mixed_qkv with mixed_v.
+        with self.assertRaises(ValueError):
+            api.kda_step_fold_verify(**{**x, "mixed_qkv": (qk,)})
+        with self.assertRaises(ValueError):
+            api.kda_step_fold_verify(**{**x, "mixed_qkv": (qk, v, v)})
+        with self.assertRaises(ValueError):
+            api.kda_step_fold_verify(**{**x, "mixed_qkv": (qk, v), "mixed_v": v})
+        # Row-count mismatch.
+        with self.assertRaises(ValueError):
+            api.kda_step_fold_verify(**{**x, "mixed_qkv": qk, "mixed_v": v[:-1]})
+        # Odd storage offset and odd row stride on mixed_v.
+        v_odd_off = torch.empty(rows, qk_w + 4, dtype=torch.bfloat16, device="cuda")[:, 1 : 1 + qk_w]
+        with self.assertRaises(ValueError):
+            api.kda_step_fold_verify(**{**x, "mixed_qkv": qk, "mixed_v": v_odd_off})
+        v_odd_stride = torch.empty(rows, qk_w + 1, dtype=torch.bfloat16, device="cuda")[:, :qk_w]
+        with self.assertRaises(ValueError):
+            api.kda_step_fold_verify(**{**x, "mixed_qkv": qk, "mixed_v": v_odd_stride})
+        # Wrong column width on mixed_v.
+        with self.assertRaises(RuntimeError):
+            api.kda_step_fold_verify(**{**x, "mixed_qkv": qk, "mixed_v": v[:, : h * 64]})
+        # Physical aliasing between mixed_v and out must be rejected before writes.
+        out_alias = torch.empty(1, rows, h, 128, dtype=torch.bfloat16, device="cuda")
+        with self.assertRaises(RuntimeError):
+            api.kda_step_fold_verify(
+                **{**x, "mixed_qkv": qk, "mixed_v": out_alias.view(rows, qk_w), "out": out_alias}
+            )
+        self.assertTrue(torch.equal(before_conv, conv))
+        self.assertTrue(torch.equal(before_h, state["recurrent_state"]))
+
+    def test_split_qkv_fp64_repair(self):
+        self._require_fp64_repair()
+        from pla.decode import kda_replayssm_sglang as api
+
+        t, batch = 4, 4
+        for dtype in _STATE_DTYPES:
+            with self.subTest(dtype=dtype):
+                state_u, x_u, (q, k, v) = self._undamped_window(dtype, t, batch)
+                slots, rec = x_u["ssm_state_indices"], x_u["record_indices"]
+                x_u["recurrent_state"][slots, 0, :, 0] = -(2.0**26) + 192
+                k[:, 0, 0] = 1.0
+                v[:, 0].fill_(2.0**26)
+                q[:, 0, 0] = 1.0
+
+                rows, qk_w = x_u["mixed_qkv"].shape[0], 128
+                qk_buf = torch.zeros(rows, qk_w + 8, dtype=torch.bfloat16, device="cuda")
+                v_buf = torch.zeros(rows, qk_w + 12, dtype=torch.bfloat16, device="cuda")
+                qk_buf[:, 2 : 2 + qk_w].copy_(x_u["mixed_qkv"][:, :qk_w])
+                v_buf[:, 4 : 4 + qk_w].copy_(x_u["mixed_qkv"][:, qk_w:])
+                qk_view = qk_buf[:, 2 : 2 + qk_w]
+                v_view = v_buf[:, 4 : 4 + qk_w]
+
+                state_s = {name: buf.clone() for name, buf in state_u.items()}
+                x_s = {name: (val.clone() if isinstance(val, torch.Tensor) else val) for name, val in x_u.items()}
+                for name in state_s:
+                    x_s[name] = state_s[name][0]
+                x_s["mixed_qkv"] = (qk_view, v_view)
+
+                out_u = api.kda_step_fold_verify(**x_u)
+                out_s = api.kda_step_fold_verify(**x_s)
+                self.assertTrue(torch.equal(out_u, out_s))
+                for name in ("d_cache", "k_cache", "g_cache"):
+                    self.assertTrue(torch.equal(state_u[name][0, rec, :, :t], state_s[name][0, rec, :, :t]))
+                    self.assertTrue(
+                        torch.equal(state_u[name].view(torch.int32), state_s[name].view(torch.int32))
+                    )
+                self.assertTrue(torch.equal(state_u["recurrent_state"], state_s["recurrent_state"]))
+
+    def test_materialize_compacted_multi_row_and_replay(self):
+        from pla.decode import kda_replayssm_sglang as api
+
+        # Exercise heads * layers >= 256 AND active owners > compact_row_blocks
+        # (heads=16, layers=20 -> hl=320, row_blocks=38, active=48;
+        #  heads=64, layers=16 -> hl=1024, row_blocks=12, active=40)
+        # so blocks process multiple rows per block, mixing pending=0 and >0,
+        # duplicate destinations, masked (-1) entries, and active -> empty -> active replay.
+        configs = (
+            (16, 20, 48, torch.float32),
+            (64, 16, 40, torch.bfloat16),
+        )
+        for heads, layers, active_n, dtype in configs:
+            with self.subTest(heads=heads, layers=layers, active_n=active_n, dtype=dtype):
+                torch.manual_seed(9100 + heads + layers)
+                slots_total = active_n + 12
+                rec_total = active_n + 10
+                rec_len = 16
+                h = torch.randn(layers, slots_total, heads, 128, 64, device="cuda", dtype=dtype) * 0.1
+                d = torch.randn(layers, rec_total, heads, rec_len, 128, device="cuda", dtype=torch.float32) * 0.05
+                k = torch.randn(layers, rec_total, heads, rec_len, 64, device="cuda", dtype=torch.float32) * 0.1
+                g = -torch.rand(layers, rec_total, heads, rec_len, 64, device="cuda", dtype=torch.float32) * 0.2
+                pending = torch.zeros(layers, rec_total, heads, device="cuda", dtype=torch.int32)
+
+                # Fill mix of zero and nonzero pending counts (1..4) for first active_n records.
+                for r in range(active_n):
+                    count = 0 if (r % 5 == 0) else (r % 4) + 1
+                    pending[:, r, :] = count
+                # Mix in a repaired record when native FP64 repair is compiled in.
+                repaired_rec = 3
+                if api._C._kda_step_fold_fp64_repair:
+                    pending[:, repaired_rec, 0] = 2
+                    d[:, repaired_rec, 0, rec_len // 2 : rec_len // 2 + 2].zero_()
+                    k[:, repaired_rec, 0, rec_len // 2 : rec_len // 2 + 2].zero_()
+                    g[:, repaired_rec, 0, rec_len // 2, 0] = 1.0
+
+                def fold_ref(h_cpu, d_cpu, k_cpu, g_cpu, p_cpu, dst_list, rec_list):
+                    # Last valid owner wins for duplicate destination slots.
+                    owner = {}
+                    for i, (s_id, r_id) in enumerate(zip(dst_list, rec_list)):
+                        if 0 <= s_id < slots_total and 0 <= r_id < rec_total:
+                            owner[s_id] = (i, r_id)
+                    out_h = h_cpu.clone()
+                    out_p = p_cpu.clone()
+                    cleared_recs = set()
+                    for s_id, (_, r_id) in owner.items():
+                        cleared_recs.add(r_id)
+                        for l_idx in range(layers):
+                            for h_idx in range(heads):
+                                a = int(p_cpu[l_idx, r_id, h_idx].item())
+                                if a <= 0:
+                                    continue
+                                st = out_h[l_idx, s_id, h_idx]
+                                for step in range(a):
+                                    st = st * g_cpu[l_idx, r_id, h_idx, step].exp().unsqueeze(0)
+                                    st = st + d_cpu[l_idx, r_id, h_idx, step].unsqueeze(1) * k_cpu[l_idx, r_id, h_idx, step].unsqueeze(0)
+                                out_h[l_idx, s_id, h_idx] = st.to(dtype).double()
+                    for r_id in cleared_recs:
+                        out_p[:, r_id, :] = 0
+                    return out_h, out_p
+
+                # Phase 1 (active, with duplicate destination and masked rows).
+                dst_1 = list(range(active_n)) + [0, -1, -1]
+                rec_1 = list(range(active_n)) + [0, -1, 1]
+                h_ref, p_ref = fold_ref(
+                    h.cpu().double(), d.cpu().double(), k.cpu().double(), g.cpu().double(),
+                    pending.cpu(), dst_1, rec_1,
+                )
+                state = dict(recurrent_state=h, d_cache=d, k_cache=k, g_cache=g, pending_lens=pending)
+                api.kda_step_fold_materialize(
+                    **state,
+                    state_batch_indices=torch.tensor(dst_1, device="cuda", dtype=torch.int32),
+                    export_record_indices=torch.tensor(rec_1, device="cuda", dtype=torch.int32),
+                )
+                tol = 1e-4 if dtype == torch.float32 else 5e-3
+                torch.testing.assert_close(h.cpu().double(), h_ref, rtol=tol, atol=tol)
+                self.assertTrue(torch.equal(pending.cpu(), p_ref))
+
+                # Phase 2 (fully masked -> empty active list; state must stay bit-exact).
+                h_snap, p_snap = h.clone(), pending.clone()
+                masked = torch.full((active_n + 8,), -1, device="cuda", dtype=torch.int32)
+                api.kda_step_fold_materialize(
+                    **state, state_batch_indices=masked, export_record_indices=masked,
+                )
+                self.assertTrue(torch.equal(h, h_snap))
+                self.assertTrue(torch.equal(pending, p_snap))
+
+                # Phase 3 (active again on new slots -> verifies compact list & counter rebuild).
+                dst_3 = list(range(active_n, active_n + 8)) + list(range(0, active_n - 8))
+                rec_3 = list(range(active_n))
+                for r in rec_3:
+                    pending[:, r, :] = 1 if (r % 2 == 0) else 2
+                h_ref3, p_ref3 = fold_ref(
+                    h.cpu().double(), d.cpu().double(), k.cpu().double(), g.cpu().double(),
+                    pending.cpu(), dst_3, rec_3,
+                )
+                api.kda_step_fold_materialize(
+                    **state,
+                    state_batch_indices=torch.tensor(dst_3, device="cuda", dtype=torch.int32),
+                    export_record_indices=torch.tensor(rec_3, device="cuda", dtype=torch.int32),
+                )
+                torch.testing.assert_close(h.cpu().double(), h_ref3, rtol=tol, atol=tol)
+                self.assertTrue(torch.equal(pending.cpu(), p_ref3))
