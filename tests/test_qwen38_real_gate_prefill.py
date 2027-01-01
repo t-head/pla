@@ -18,7 +18,7 @@ import torch.nn.functional as F
 from pla.prefill.flashqla import chunk_gated_delta_rule_fwd, gdn_prefill_packed_qkv_fwd
 from pla.prefill.flashqla.ops import SUPPORTED_HEAD_CONFIGS
 from pla.prefill.flashqla.private.cp_preprocess import CHUNK_SIZE, calc_cp_seqs
-from prefill_utils import ref_gdr, tensor_metrics
+from prefill_utils import REF_COS_MIN, REF_REL_MAX, prefill_metrics, ref_gdr, tensor_metrics
 
 
 D = 128
@@ -1707,6 +1707,145 @@ def test_folded_packed_weak_gate_decay(folded_precision, heads, qk_heads):
         pool[1], torch.full_like(pool[1], math.exp(tokens * gate)), rtol=5e-4, atol=2e-5,
     )
     assert torch.all(pool[[0, 2]] == 1)
+
+
+@pytest.mark.parametrize("heads,lengths,padding,folded", [
+    (8, (127,), 0, False),
+    (8, (128,), 0, True),
+    (8, (128,), 1, False),
+    (8, (95, 128), 0, False),
+    (8, (96,) * 5, 0, True),
+    (8, (96,) * 6, 0, False),
+    (16, (96,) * 3, 0, True),
+    (16, (96,) * 4, 0, False),
+    (8, (32769,), 0, False),
+])
+@torch.inference_mode()
+def test_folded_gva_dispatch(folded_precision, heads, lengths, padding, folded):
+    from pla.prefill.flashqla import _C
+
+    tokens, qk_heads = sum(lengths) + padding, heads // 8
+    offsets = (0, *torch.tensor(lengths).cumsum(0).tolist())
+    cu = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+    slots = torch.arange(len(lengths), device="cuda", dtype=torch.int32)
+    pool = torch.zeros(len(lengths), heads, D, D, device="cuda", dtype=torch.float32)
+    qkv = torch.zeros(tokens, (2 * qk_heads + heads) * D, device="cuda", dtype=torch.bfloat16)
+    gates = torch.zeros(tokens, heads, device="cuda", dtype=qkv.dtype)
+    params = torch.zeros(heads, device="cuda", dtype=torch.float32)
+    with patch.object(_C, "folded_coefficients", wraps=_C.folded_coefficients) as coeff:
+        gdn_prefill_packed_qkv_fwd(
+            qkv, gates, gates, params, params, cu,
+            num_qk_heads=qk_heads, num_v_heads=heads,
+            initial_state=pool, initial_state_indices=slots,
+            raw_cu_seqlens=offsets, auto_cp=True, is_inference=True,
+        )
+    assert coeff.called == folded
+
+
+@pytest.mark.parametrize("heads", [8, 16])
+@pytest.mark.parametrize("lengths,split_cp", [
+    pytest.param((97, 131, 193), False, id="serial"),
+    pytest.param((129, 1025, 5377), True, id="split-cp"),
+])
+@torch.inference_mode()
+def test_folded_gva_inference_reference(folded_precision, heads, lengths, split_cp):
+    from pla.prefill.flashqla import _C
+
+    torch.manual_seed(20261231)
+    tokens, qk_heads = sum(lengths), heads // 8
+    offsets = (0, *torch.tensor(lengths).cumsum(0).tolist())
+    cu = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+    slots = torch.tensor([5, 1, 3], device="cuda", dtype=torch.int32)
+    initial = torch.randn(6, heads, D, D, device="cuda", dtype=torch.float32) * 0.01
+    pool = initial.clone()
+
+    # Each group of eight heads shares Q/K but has distinct values and gates.
+    q = torch.randn(1, tokens, qk_heads, D, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn(1, tokens, heads, D, device="cuda", dtype=q.dtype) * 0.1
+    qkv = torch.cat((q, k, v), dim=2).view(tokens, -1)
+    raw_a = torch.randn(tokens, heads, device="cuda", dtype=q.dtype)
+    raw_b = torch.randn_like(raw_a)
+    alog = torch.linspace(-7, -3, heads, device="cuda", dtype=torch.float32)
+    bias = torch.linspace(-0.5, 0.5, heads, device="cuda", dtype=torch.float32)
+    g = (-alog.exp() * F.softplus(raw_a.float() + bias))[None]
+    beta = raw_b.float().sigmoid()[None]
+    expected, state = folded_prefill_reference(
+        q, k, v, g, beta, offsets, initial[slots].transpose(-1, -2).contiguous(),
+    )
+
+    # Keep auto-CP enabled for both paths so the real inference planner decides.
+    with patch.object(_C, "folded_coefficients", wraps=_C.folded_coefficients) as coeff, \
+         patch.object(_C, "prepare_h", wraps=_C.prepare_h) as prepare:
+        output = gdn_prefill_packed_qkv_fwd(
+            qkv, raw_a, raw_b, alog, bias, cu,
+            num_qk_heads=qk_heads, num_v_heads=heads,
+            initial_state=pool, initial_state_indices=slots,
+            raw_cu_seqlens=offsets, auto_cp=True, is_inference=True,
+        )[2]
+    assert coeff.call_count == 1
+    assert prepare.called == split_cp
+    if split_cp:
+        assert prepare.call_args.kwargs["precise"]
+
+    metrics = prefill_metrics(output, expected, pool[slots], state.transpose(-1, -2), lengths)
+    for name, (cosine, relative, finite) in zip(("output", "state"), metrics):
+        assert finite and cosine > REF_COS_MIN and relative < REF_REL_MAX, (name, cosine, relative)
+    assert torch.equal(pool[::2], initial[::2])
+
+
+@pytest.mark.parametrize("heads,lengths,gate", [
+    (8, (32000, 768), -13.25),
+    (8, (32768,), -14.625),
+    (16, (8744, 7208), -13.875),
+])
+@torch.inference_mode()
+def test_folded_gva_weak_decay(folded_precision, heads, lengths, gate):
+    from pla.prefill.flashqla import _C
+
+    tokens, qk_heads = sum(lengths), heads // 8
+    offsets = (0, *torch.tensor(lengths).cumsum(0).tolist())
+    cu = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+    slots = torch.tensor([3, 1][:len(lengths)], device="cuda", dtype=torch.int32)
+    pool = torch.zeros(4, heads, D, D, device="cuda", dtype=torch.float32)
+    pool[0].fill_(17)
+    pool[3, :, :, 2] = 1
+    qkv = torch.zeros(tokens, (2 * qk_heads + heads) * D, device="cuda", dtype=torch.bfloat16)
+    # Q reads coordinate 2. V is zero and K has no component on that
+    # coordinate. Alternate overlapping keys to avoid a degenerate K pair.
+    for h in range(qk_heads):
+        qkv[:, h * D + 2] = 1
+        qkv[:, (qk_heads + h) * D] = 1
+        qkv[1::2, (qk_heads + h) * D + 1] = 1
+    raw_a = torch.full((tokens, heads), gate, device="cuda", dtype=qkv.dtype)
+    raw_b = torch.zeros_like(raw_a)
+    alog = torch.zeros(heads, device="cuda", dtype=torch.float32)
+    bias = torch.zeros_like(alog)
+
+    with patch.object(_C, "prepare_h", wraps=_C.prepare_h) as prepare:
+        output = gdn_prefill_packed_qkv_fwd(
+            qkv, raw_a, raw_b, alog, bias, cu,
+            num_qk_heads=qk_heads, num_v_heads=heads, scale=D ** -0.5,
+            initial_state=pool, initial_state_indices=slots,
+            raw_cu_seqlens=offsets, auto_cp=True, is_inference=True,
+        )[2].view(tokens, heads, D)
+
+    # Only the scalar decay acts on this state. Rounding each 1K-token
+    # transition to BF16 can lose almost all the decay over 32 segments.
+    length = lengths[0]
+    decay = -math.log1p(math.exp(gate))
+    expected = torch.zeros_like(pool[3])
+    expected[:, :, 2] = math.exp(length * decay)
+    torch.testing.assert_close(pool[3], expected, rtol=5e-4, atol=2e-5)
+    time = torch.arange(1, length + 1, device="cuda", dtype=torch.float32)
+    curve = (time * decay).exp() * D ** -0.5
+    torch.testing.assert_close(output[:length].float(), curve[:, None, None].expand_as(output[:length]),
+                               rtol=6e-3, atol=2e-5)
+    assert torch.all(pool[0] == 17) and torch.all(pool[1:3] == 0)
+    assert torch.all(output[length:] == 0)
+    assert prepare.call_count == 1
+    assert prepare.call_args.kwargs["coefficients"] is not None
+    assert prepare.call_args.kwargs["precise"]
 
 
 @torch.inference_mode()
