@@ -70,12 +70,101 @@ __device__ __forceinline__ void solve_three_row(
     if constexpr (Row < 31)
         solve_three_row<Row + 1>(out, pitch, col, a, gram, b, actual);
 }
-#endif
+
+// The half-warps independently solve the two diagonal 16x16 systems.
+// For rows 16..31, columns 16..31, all contributions from k<16 are
+// identically zero. Preserve four FP32 FMA chains and the reduction tree.
+template <int R, typename E>
+__device__ __forceinline__ void diag_pair(
+    E* out, int pitch, int lane, float (&d)[16],
+    const float* gram, const float* b, int actual) {
+    const int off = lane & 16, col = lane & 15;
+    const float* g = gram + (off + R) * 33 + off;
+    float p0 = 0.f, p1 = 0.f, p2 = 0.f, p3 = 0.f;
+    CUTE_UNROLL
+    for (int k = 0; k < R; k += 4) {
+        p0 = fmaf(g[k], d[k], p0);
+        if (k + 1 < R) p1 = fmaf(g[k + 1], d[k + 1], p1);
+        if (k + 2 < R) p2 = fmaf(g[k + 2], d[k + 2], p2);
+        if (k + 3 < R) p3 = fmaf(g[k + 3], d[k + 3], p3);
+    }
+    const float z = -(((p0 + p2) + (p1 + p3)) * b[off + R]);
+    d[R] = col < R ? z : (col == R ? 1.f : 0.f);
+    if (R < actual)
+        out[R * pitch + lane] = fq::float_to_element<E>(off ? 0.f : d[R]);
+    if constexpr (R < 15)
+        diag_pair<R + 1>(out, pitch, lane, d, gram, b, actual);
+}
+
+// For the lower left corner, lane c holds even-indexed pivots and c+16
+// holds odd-indexed pivots of the same column c. One shuffle
+// preserves the original reduction order by merging (p0+p2) and (p1+p3) at each row.
+template <int R, typename E>
+__device__ __forceinline__ void corner_row(
+    E* out, int pitch, int lane, const float (&d)[16], float (&a)[16],
+    const float* gram, const float* b, int actual, float prev) {
+    const int odd = lane >> 4;
+    const float* g = gram + R * 33 + odd;
+    float p0 = 0.f, p2 = 0.f;
+    CUTE_UNROLL
+    for (int k = 0; k < R / 2; k += 2) {
+        p0 = fmaf(g[2 * k], a[k], p0);
+        if (k + 1 < R / 2) p2 = fmaf(g[2 * k + 2], a[k + 1], p2);
+    }
+    // Odd row: its immediate predecessor is the unpaired even pivot.
+    if constexpr (R % 4 == 1) {
+        if (!odd) p0 = fmaf(gram[R * 33 + R - 1], prev, p0);
+    } else if constexpr (R % 4 == 3) {
+        if (!odd) p2 = fmaf(gram[R * 33 + R - 1], prev, p2);
+    }
+    const float partial = p0 + p2;
+    const float other = __shfl_xor_sync(0xffffffff, partial, 16);
+    const float z = -((partial + other) * b[R]);
+    if constexpr (R % 2)
+        a[R / 2] = odd ? z : prev;
+    if (R < actual)
+        out[R * pitch + lane] = fq::float_to_element<E>(odd ? d[R - 16] : z);
+    if constexpr (R < 31)
+        corner_row<R + 1>(out, pitch, lane, d, a, gram, b, actual, z);
+}
 
 template <typename E>
+__device__ __forceinline__ void solve_half_pair(
+    E* out, int pitch, int lane, const float* gram, const float* b, int actual) {
+    // Skipping structural zeros in the second diagonal block is valid
+    // only for finite multipliers. Keep the original Inf * 0 / NaN * 0
+    // propagation if the lower-left Gram block overflows.
+    unsigned nonfinite = 0;
+    CUTE_UNROLL
+    for (int i = 0; i < 8; ++i) {
+        int row = 16 + (lane & 15), col = (lane >> 4) * 8 + i;
+        unsigned bits = __float_as_uint(gram[row * 33 + col]);
+        nonfinite |= (bits & 0x7f800000u) == 0x7f800000u;
+    }
+    if (__any_sync(0xffffffff, nonfinite)) {
+        float full[32];
+        solve_three_row<0>(out, pitch, lane, full, gram, b, actual);
+        return;
+    }
+
+    float d[16], a[16];
+    diag_pair<0>(out, pitch, lane, d, gram, b, actual);
+    CUTE_UNROLL
+    for (int k = 0; k < 8; ++k) {
+        const float odd = __shfl_sync(0xffffffff, d[2 * k + 1], lane & 15);
+        a[k] = (lane & 16) ? odd : d[2 * k];
+    }
+    corner_row<16>(out, pitch, lane, d, a, gram, b, actual, 0.f);
+}
+
+#endif
+
+template <typename E, int H>
 __global__ void __launch_bounds__(128, 6) kkt_solve_three_tc01_kernel(
     E* __restrict__ A, const E* __restrict__ K, const float* __restrict__ beta,
-    const int* __restrict__ cu, int H, int Hg, int tokens) {
+    const int* __restrict__ cu, int tokens) {
+    static_assert(H == 6 || H == 12);
+    constexpr int Hg = H / 3;
 #if defined(FLASHQLA_ARCH_100)
     const int tx = threadIdx.x, warp = tx >> 5, lane = tx & 31;
     const int kh = int(blockIdx.x) % Hg;
@@ -98,9 +187,8 @@ __global__ void __launch_bounds__(128, 6) kkt_solve_three_tc01_kernel(
     // publication barrier and does not touch either inverse pointer on tc01.
     kkt_compute_head<E>(tile, b, gram, nullptr, nullptr, actual, tx, warp, lane);
     if (warp < 3) {
-        float a[32];
-        solve_three_row<0>(A + (int64_t(start) * H + head) * 32,
-                           H * 32, lane, a, gram, b + warp * 32, actual);
+        E* out = A + (int64_t(start) * H + head) * 32;
+        solve_half_pair(out, H * 32, lane, gram, b + warp * 32, actual);
     }
 #endif
 }
@@ -115,11 +203,16 @@ void launch_kkt_solve_cute_tc01(
         ((H == 12 && Hg == 4) || (H == 6 && Hg == 2)) &&
         num_chunks > 0 && num_tokens >= 512 && num_tokens <= 131072 &&
         num_tokens % 32 == 0 && (reinterpret_cast<uintptr_t>(K) & 15u) == 0) {
-        flashqla_kkt_tc01::kkt_solve_three_tc01_kernel<__ppu_bfloat16>
-            <<<num_chunks * Hg, 128, flashqla_kkt_tc01::triple_smem_bytes, stream>>>(
-                reinterpret_cast<__ppu_bfloat16*>(A),
-                reinterpret_cast<const __ppu_bfloat16*>(K), beta, cu_seqlens,
-                H, Hg, num_tokens);
+        auto run = [&]<int Heads>() {
+            flashqla_kkt_tc01::kkt_solve_three_tc01_kernel<__ppu_bfloat16, Heads>
+                <<<num_chunks * Hg, 128, flashqla_kkt_tc01::triple_smem_bytes, stream>>>(
+                    reinterpret_cast<__ppu_bfloat16*>(A),
+                    reinterpret_cast<const __ppu_bfloat16*>(K), beta, cu_seqlens, num_tokens);
+        };
+        if (H == 6)
+            run.template operator()<6>();
+        else
+            run.template operator()<12>();
         return;
     }
     launch_kkt_solve_cute_tc01_baseline(

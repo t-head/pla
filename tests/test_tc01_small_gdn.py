@@ -10,7 +10,8 @@ import torch
 @pytest.mark.parametrize("heads,key_heads", [(6, 2), (12, 4)])
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("tokens,mixed", [
-    (8192, False), (1696, True), (1697, False), (8224, True), (16384, False),
+    (512, True), (544, False), (1696, True), (1697, False),
+    (8192, False), (8224, True), (16384, False),
 ])
 @torch.inference_mode()
 def test_tc01_small_gdn_indexed(monkeypatch, heads, key_heads, state_dtype, tokens, mixed):
@@ -57,7 +58,8 @@ def test_tc01_small_gdn_indexed(monkeypatch, heads, key_heads, state_dtype, toke
 
     # Padding forces an explicit chunk map for KKT and bypasses the small
     # fused forward. Also cover a one-row tail on the original path and
-    # both partial and full second windows on the fast path.
+    # both partial and full second windows on the fast path. The 512 and
+    # 544 cases exercise the two output slots on even and odd tile counts.
     ref_a, ref_out, ref_state = run(physical)
     a, out, state = run(tokens)
     assert torch.equal(a, ref_a)
@@ -99,3 +101,23 @@ def test_tc01_gva3_guard_last_window(key_heads, tokens):
     serial = _C._precision_guard(k, cu, False, beta, complete_layout=False)
     assert torch.equal(flags, serial)
     assert flags.tolist() == [[1] + [0] * (key_heads - 2) + [1]]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a PPU device")
+@pytest.mark.parametrize("key_heads", [2, 4])
+def test_tc01_gva3_kkt_overflow(key_heads):
+    device = torch.cuda.get_device_properties(0)
+    if (device.major, device.minor, device.multi_processor_count) != (8, 0, 64):
+        pytest.skip("requires 64-CU tc01")
+    from pla.prefill.flashqla import _C
+
+    # KKT also accepts unnormalized keys. Gram[17, 0] overflows in FP32,
+    # so multiplying by the structural zero at A[0, 16] must propagate NaN.
+    k = torch.zeros(1, 512, key_heads, 128, dtype=torch.bfloat16, device="cuda")
+    k[0, 0, 0, 0] = 2.0 ** 65
+    k[0, 17, 0, 0] = 2.0 ** 65
+    beta = torch.full((1, 512, 3 * key_heads), 0.5, device="cuda")
+    cu = torch.tensor([0, 512], dtype=torch.int32, device="cuda")
+    a = _C.kkt_solve(k, beta, cu, 3 * key_heads)
+    assert torch.isnan(a[0, 17, :3, 16]).all()
+    assert torch.isfinite(a[:, :, 3:]).all()

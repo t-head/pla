@@ -127,6 +127,105 @@ __global__ void prepare(Chunk *dst, const E *q, const E *k, const E *a, const fl
 #endif
 }
 
+#if defined(FLASHQLA_ARCH_100)
+// Each A/B fragment has four pairs of adjacent bfloat16 values. Row pitch 136
+// is a multiple of 8 and c is even, so each word load is aligned.
+CUTE_DEVICE uint4 read_ab(const E (&s)[32][136], int half, int j, int lane) {
+    const int r = half * 16 + (lane >> 2), c = j * 16 + 2 * (lane & 3);
+    const auto* lo = reinterpret_cast<const unsigned*>(&s[r][c]);
+    const auto* hi = reinterpret_cast<const unsigned*>(&s[r + 8][c]);
+    return make_uint4(lo[0], lo[4], hi[0], hi[4]);
+}
+#endif
+
+__global__ void prepare6(Chunk *dst, const E *q, const E *k, const E *a, const float *beta,
+                         const float *g, float scale) {
+#if defined(FLASHQLA_ARCH_100)
+    constexpr int H = 6, Hg = 2;
+    constexpr float log2e = 1.4426950408889634f;
+    const int tx = threadIdx.x, w = tx / 32, l = tx % 32;
+    const int kh = blockIdx.x % Hg, t = blockIdx.x / Hg * 32;
+    auto &d = dst[blockIdx.x];
+    __shared__ __align__(16) E sq[32][136], sk[32][136], sa[3][32][40];
+    __shared__ float gate[3][32], b[3][32];
+    CUTE_UNROLL
+    for (int j = 0; j < 4; ++j) {
+        int r = tx / 16 + 8 * j, c = tx % 16 * 8;
+        int off = ((t + r) * Hg + kh) * 128 + c;
+        *reinterpret_cast<uint4 *>(&sq[r][c]) = *reinterpret_cast<const uint4 *>(q + off);
+        *reinterpret_cast<uint4 *>(&sk[r][c]) = *reinterpret_cast<const uint4 *>(k + off);
+    }
+    CUTE_UNROLL
+    for (int h = 0; h < 3; ++h) {
+        int r = tx / 4, c = (tx % 4) * 8;
+        int off = ((t + r) * H + kh * 3 + h) * 32 + c;
+        *reinterpret_cast<uint4 *>(&sa[h][r][c]) = *reinterpret_cast<const uint4 *>(a + off);
+    }
+    if (w < 3) {
+        int i = (t + l) * H + kh * 3 + w;
+        gate[w][l] = g[i];
+        b[w][l] = beta[i];
+    }
+    __syncthreads();
+
+    Acc z = {};
+    CUTE_UNROLL
+    for (int j = 0; j < 8; ++j) {
+        const uint4 kv = read_ab(sk, w & 1, j, l);
+        if (w < 2) {
+            E u[8];
+            CUTE_UNROLL
+            for (int i = 0; i < 8; ++i) {
+                const int r = ar(l, i), c = (l & 3) + 4 * (i & 3);
+                u[i] = sk[w * 16 + c][j * 16 + p(r)];
+            }
+            d.k[j * 2 + w][l] = kv;
+            d.kt[j * 2 + w][l] = vec(u);
+        }
+        if (w != 1) {
+            const uint4 qv = read_ab(sq, w >> 1, j, l);
+            if ((w & 1) == 0)
+                d.q[j * 2 + (w >> 1)][l] = qv;
+            mma(z, qv, kv);
+        }
+    }
+    if (w < 3) {
+        float gi = gate[w][l];
+        d.h[w].ex[l] = exp2f(gi * log2e);
+        d.h[w].rev[l] = exp2f((gate[w][31] - gi) * log2e);
+    }
+    if (w == 1) {
+        // The top right quadrant is strictly upper triangular. Keep
+        // deterministic zeroes in the same packed layout as prepare().
+        CUTE_UNROLL
+        for (int h = 0; h < 3; ++h) {
+            d.h[h].ag[1][l] = make_uint4(0, 0, 0, 0);
+            d.h[h].pg[1][l] = make_uint4(0, 0, 0, 0);
+        }
+        return;
+    }
+    CUTE_UNROLL
+    for (int h = 0; h < 3; ++h) {
+        E ag[8], pg[8];
+        CUTE_UNROLL
+        for (int i = 0; i < 8; ++i) {
+            // inv(ac(l,i)) == (l & 3) + 4*(i & 3) is the same column
+            // as the C accumulator. No inter-warp exchange is needed.
+            const int r = 16 * (w / 2) + ar(l, i);
+            const int c = 16 * (w % 2) + (l & 3) + 4 * (i & 3);
+            const float diff = gate[h][r] - gate[h][c];
+            const float e = exp2f(diff * log2e);
+            const float decay = diff < 0.f ? e : 1.f;
+            const float av = fp(sa[h][r][c]);
+            pg[i] = bf(c <= r ? (scale * e) * z.x[i] : 0.f);
+            ag[i] = bf(c <= r ? (av * decay) * b[h][c] : 0.f);
+        }
+        d.h[h].ag[w][l] = vec(ag);
+        d.h[h].pg[w][l] = vec(pg);
+    }
+#endif
+}
+
 // A single linear AIU transfer loads the contiguous Q/K/KT triple.
 // The other two transfers fetch this head's coefficients and V slice.
 template <int Width> struct Stage {
@@ -134,6 +233,7 @@ template <int Width> struct Stage {
     Head h;
     E values[32][Width];
 };
+constexpr int OutputWords = 16 * 32 / 2;
 #if defined(FLASHQLA_ARCH_100)
 CUTE_DEVICE void load(void *dst, const void *src, int cols, int rows, int stride) {
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
@@ -145,7 +245,7 @@ CUTE_DEVICE void load(void *dst, const void *src, int cols, int rows, int stride
 }
 template <int Width>
 CUTE_DEVICE void prefetch(Stage<Width> &s, const Chunk &d, const E *v, int h, int H) {
-    const int tid = threadIdx.x;
+    const int tid = threadIdx.x - (Width == 16 ? 64 : 0);
     if (tid == 0)
         load(s.q, d.q, 128, 96, 128);
     if (tid == 32)
@@ -154,12 +254,43 @@ CUTE_DEVICE void prefetch(Stage<Width> &s, const Chunk &d, const E *v, int h, in
         load(s.values, v, Width, 32, H * 128);
     asm volatile("ppu.cp.async.commit_group;\n" ::: "memory");
 }
+
+// Two I/O warps have the same row mapping as the two split-K warps.
+// The result of a 32-token tile occupies 16 * 32 BF16s in shared memory.
+CUTE_DEVICE void drain_tile(E *o, const unsigned *results, int tile, int h, int H, int dv) {
+    const int lane = threadIdx.x & 31, part = (threadIdx.x >> 5) & 1;
+    CUTE_UNROLL
+    for (int j = 0; j < 4; ++j) {
+        const int t = tile * 32 + part * 16 + (lane & 3) + j * 4;
+        const int pos = (t * H + h) * 128 + dv;
+        *reinterpret_cast<unsigned *>(o + pos) =
+            results[(tile & 1) * OutputWords + part * 128 + lane + j * 32];
+    }
+}
+
+CUTE_DEVICE void io_loop(Stage<16> *stages, const Chunk *chunks, const E *src, E *o,
+                         const unsigned *results, int count, int h, int H, int Hg, int dv) {
+    // Rendezvous i publishes input i and result i-1. Before that rendezvous,
+    // drain i-2, so compute can safely overwrite its output slot after it.
+    // The extra rendezvous publishes the last tile, even for count == 1.
+#pragma unroll 1
+    for (int i = 0; i <= count; ++i) {
+        if (i < count)
+            prefetch(stages[i & 1], chunks[i * Hg + h / 3], src + i * 32 * H * 128, h, H);
+        if (i >= 2)
+            drain_tile(o, results, i - 2, h, H, dv);
+        asm volatile("ppu.cp.async.wait_all;\n" ::: "memory");
+        asm volatile("ppu.bar.sync 1, 128;\n" ::: "memory");
+    }
+    drain_tile(o, results, count - 1, h, H, dv);
+}
 #endif
 
-// Both grids have 48 two-warp CTAs. With twelve heads, a warp owns
+// Both grids have 48 CTAs. With twelve heads, a warp owns
 // [16,128] state and the CTA covers 32 values. With six heads the warps
-// split DK for one [16,128] state. The latter halves the dependency
-// chain for the H@K and H@Q products, at the cost of one FP32 reduction.
+// split DK for one [16,128] state and two more warps handle I/O.
+// Splitting DK halves the dependency chain for H@K and H@Q at the cost
+// of one FP32 reduction.
 template <bool BF, bool SplitK, bool Windowed>
 __global__ void fused_fwd_small(E *o, const E *v, const Chunk *chunks, void *pool, const int *ids,
                                 int T, int H, int Hg, float scale, const int *flags, const int *cu,
@@ -167,7 +298,8 @@ __global__ void fused_fwd_small(E *o, const E *v, const Chunk *chunks, void *poo
 #if defined(FLASHQLA_ARCH_100)
     constexpr int Width = SplitK ? 16 : 32;
     constexpr int Tiles = SplitK ? 4 : 8;
-    const int l = threadIdx.x % 32, warp = blockIdx.x * 2 + threadIdx.x / 32;
+    const int l = threadIdx.x % 32, local = threadIdx.x / 32;
+    const int warp = blockIdx.x * 2 + (SplitK ? local % 2 : local);
     const int shard = SplitK ? warp / 2 : warp;
     const int h = shard / 8, kh = h / 3, dv = shard % 8 * 16 + 2 * (l / 4);
     const int split = SplitK ? warp & 1 : 0, base = split * 4;
@@ -187,7 +319,15 @@ __global__ void fused_fwd_small(E *o, const E *v, const Chunk *chunks, void *poo
     extern __shared__ __align__(128) unsigned char sm[];
     auto *stages = reinterpret_cast<Stage<Width> *>(sm);
     const E *src = v + h * 128 + (dv & ~(Width - 1));
-    prefetch(stages[0], chunks[kh], src, h, H);
+    auto *results = reinterpret_cast<unsigned *>(stages + 2);
+    if constexpr (SplitK) {
+        if (threadIdx.x >= 64) {
+            io_loop(stages, chunks, src, o, results, T / 32, h, H, Hg, dv);
+            return;
+        }
+    } else {
+        prefetch(stages[0], chunks[kh], src, h, H);
+    }
     Acc st[Tiles];
 
     CUTE_UNROLL
@@ -204,11 +344,15 @@ __global__ void fused_fwd_small(E *o, const E *v, const Chunk *chunks, void *poo
     for (int t = 0; t < T; t += 32) {
         int slot = (t / 32) & 1;
         const auto &d = stages[slot];
-        asm volatile("ppu.cp.async.wait_all;\n" ::: "memory");
-        __syncthreads();
-        if (t + 32 < T)
-            prefetch(stages[1 - slot], chunks[(t / 32 + 1) * Hg + kh], src + (t + 32) * H * 128, h,
-                     H);
+        if constexpr (SplitK) {
+            asm volatile("ppu.bar.sync 1, 128;\n" ::: "memory");
+        } else {
+            asm volatile("ppu.cp.async.wait_all;\n" ::: "memory");
+            __syncthreads();
+            if (t + 32 < T)
+                prefetch(stages[1 - slot], chunks[(t / 32 + 1) * Hg + kh],
+                         src + (t + 32) * H * 128, h, H);
+        }
         const auto &head = d.h;
         const float decay = head.ex[31];
         Acc out[2] = {}, u[2] = {};
@@ -232,7 +376,8 @@ __global__ void fused_fwd_small(E *o, const E *v, const Chunk *chunks, void *poo
             own[l] = u[0];
             own[32 + l] = u[1];
             own[64 + l] = out[1];
-            __syncthreads();
+            // Only the two compute warps exchange partial projections.
+            asm volatile("ppu.bar.sync 2, 64;\n" ::: "memory");
             projected[0] = out[0];
             Acc other = peer[64 + l];
             CUTE_UNROLL
@@ -287,9 +432,15 @@ __global__ void fused_fwd_small(E *o, const E *v, const Chunk *chunks, void *poo
                 mma(myO, vd[1], head.pg[3][l]);
             CUTE_UNROLL
             for (int i = 0; i < 4; ++i) {
-                int c = part * 16 + (l & 3) + 4 * i;
-                int pos = ((t + c) * H + h) * 128 + dv;
-                *reinterpret_cast<unsigned *>(o + pos) = pair(bf(myO.x[i]), bf(myO.x[i + 4]));
+                if constexpr (SplitK) {
+                    results[slot * OutputWords + part * 128 + l + i * 32] =
+                        pair(bf(myO.x[i]), bf(myO.x[i + 4]));
+                } else {
+                    int c = part * 16 + (l & 3) + 4 * i;
+                    int pos = ((t + c) * H + h) * 128 + dv;
+                    *reinterpret_cast<unsigned *>(o + pos) =
+                        pair(bf(myO.x[i]), bf(myO.x[i + 4]));
+                }
             }
         }
         CUTE_UNROLL
@@ -301,6 +452,8 @@ __global__ void fused_fwd_small(E *o, const E *v, const Chunk *chunks, void *poo
             mma(st[j], gv[1], d.kt[(j + base) * 2 + 1][l]);
         }
     }
+    if constexpr (SplitK)
+        asm volatile("ppu.bar.sync 1, 128;\n" ::: "memory");
     if (id >= 0 || (Windowed && begin + T < full_length)) {
         CUTE_UNROLL
         for (int j = 0; j < Tiles; ++j) {
@@ -338,15 +491,24 @@ void launch_gdn_small_tc01(void *o, const void *q, const void *k, const void *v,
     for (int begin = 0; begin < T; begin += Window) {
         const int n = T - begin < Window ? T - begin : Window;
         const int qk_offset = begin * Hg * 128, v_offset = begin * H * 128;
-        prepare<<<n / 32 * Hg, 128, 0, stream>>>(chunks, static_cast<const E *>(q) + qk_offset,
-                                                 static_cast<const E *>(k) + qk_offset,
-                                                 static_cast<const E *>(a) + begin * H * 32,
-                                                 beta + begin * H, g + begin * H, H, Hg, scale);
+        if (H == 6 && (reinterpret_cast<uintptr_t>(a) & 15u) == 0) {
+            prepare6<<<n / 32 * Hg, 128, 0, stream>>>(
+                chunks, static_cast<const E *>(q) + qk_offset,
+                static_cast<const E *>(k) + qk_offset, static_cast<const E *>(a) + begin * H * 32,
+                beta + begin * H, g + begin * H, scale);
+        } else {
+            prepare<<<n / 32 * Hg, 128, 0, stream>>>(chunks, static_cast<const E *>(q) + qk_offset,
+                                                     static_cast<const E *>(k) + qk_offset,
+                                                     static_cast<const E *>(a) + begin * H * 32,
+                                                     beta + begin * H, g + begin * H, H, Hg, scale);
+        }
         auto run = [&]<bool BF, bool SplitK, bool Windowed>() {
             constexpr int width = SplitK ? 16 : 32;
-            constexpr int smem = 2 * sizeof(Stage<width>);
+            constexpr int threads = SplitK ? 128 : 64;
+            constexpr int smem = 2 * sizeof(Stage<width>) +
+                                 (SplitK ? 2 * OutputWords * sizeof(unsigned) : 0);
             static_assert(smem <= 64 * 1024);
-            fused_fwd_small<BF, SplitK, Windowed><<<48, 64, smem, stream>>>(
+            fused_fwd_small<BF, SplitK, Windowed><<<48, threads, smem, stream>>>(
                 static_cast<E *>(o) + v_offset, static_cast<const E *>(v) + v_offset, chunks, pool,
                 ids, n, H, Hg, scale, flags, cu, slots, T, begin, carry);
         };
